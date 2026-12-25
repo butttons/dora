@@ -1,0 +1,171 @@
+namespace dora
+
+@derive(std.Json)
+pub struct GuideResult {
+    pub topic: str,
+    pub text: str,
+}
+
+priv fn guide_overview() -> str {
+    """
+dora 3.0.1 - offline agent cheat sheet (zero index/network required)
+
+Workflow (token-saving order):
+  1. Orient:   dora map                     # langs, packages, entrypoints, hubs
+  2. Browse:   dora ls [dir]                # file/dir counts (defs, deps, rdeps)
+  3. Inspect:  dora inspect <file|symbol>   # signatures + 1-hop context
+  4. Usages:   dora refs <symbol>           # exact/likely prod + test refs
+  5. Blast:    dora impact <file|symbol>    # transitive reverse deps + tests
+  6. Changes:  dora impact --diff           # dirty working tree blast radius
+  7. Trace:    dora path <from> <to>        # shortest dependency chain
+  8. Health:   dora health --cycles         # --cycles|--dead|--smells|--unresolved
+
+Commands:
+  map                  Overview: languages, packages, entrypoints, hubs
+  ls [dir]             List files/subdirs with defs, deps, rdeps counts
+  inspect <target>     File or symbol definitions + 1-hop imports/dependents
+  refs <symbol>        Defs + exact/likely prod and test references
+  impact <target>      Transitive reverse dependents (--diff | --base <ref>)
+  rdeps <target>       Alias for impact
+  changes [ref]        Impact of dirty tree, or diff against <ref>
+  deps <file>          Forward dependencies (--depth N, default 1)
+  path <from> <to>     Shortest dependency path between two files
+  docs [search <q>]    List markdown docs or search across them
+  health               --cycles | --dead | --smells | --unresolved
+  status | index       Cache hit/miss, file/symbol/edge counts (re-indexes)
+  guide [topic]        Offline cheat sheet (overview|explore|impact|graph|index|list)
+  mcp                  Run JSON-RPC 2.0 MCP server over stdio
+
+Flags:
+  --root DIR           Repo root (default: .)
+  --limit N            Max list items (default: 25; 0 = unlimited)
+  --full               Disable truncation (same as --limit 0)
+  --depth N            Traversal depth for deps/impact
+  --dir P / --path P   Directory for ls
+  --diff / --base REF  Git working tree / merge-base impact targets
+  --json               Machine-readable JSON output (piped text is ANSI-free)
+  --no-cache           Bypass disk cache and reparse all files
+
+Tips:
+  - Pipe output directly; text mode has zero ANSI/padding and caps lists at 25.
+  - Pass --full or --limit N only when you need truncated items.
+  - Prefer inspect/refs/impact over grep to avoid false positives.
+"""
+}
+
+priv fn guide_explore() -> str {
+    """
+dora guide explore - orient and inspect unfamiliar code
+
+  dora map                       # languages, packages, entrypoints, top hubs
+  dora ls                        # top-level dirs/files with defs/deps/rdeps
+  dora ls src/query              # drill into a subdirectory
+  dora inspect src/main.blood    # all defs + 1-hop imports/dependents of file
+  dora inspect query_map         # symbol defs across repo + surrounding files
+  dora refs find_symbol_defs     # exact/likely prod + test call sites
+  dora docs                      # list indexed markdown files and links
+  dora docs search "cache"       # case-insensitive search across markdown docs
+
+Tips:
+  - inspect accepts a partial filename (e.g. service.ts) or exact symbol name.
+  - refs splits prod and test references and tags each [exact] or [likely].
+  - Bounded default is 25 items; add --full or --limit N for complete lists.
+"""
+}
+
+priv fn guide_impact() -> str {
+    """
+dora guide impact - blast radius and change review
+
+  dora impact <file|symbol>      # transitive reverse dependents (default depth 10)
+  dora rdeps <file|symbol>       # alias for impact
+  dora impact --depth 2 <target> # limit hop distance
+  dora impact --diff             # impact of dirty/untracked git files
+  dora impact --base origin/main # merge-base(origin/main, HEAD)..HEAD + dirty
+  dora changes                   # shorthand for impact --diff
+  dora changes HEAD~1            # shorthand for impact --base HEAD~1
+
+Output tags:
+  [entry]  affected entrypoint file
+  [test]   affected test file to run
+  d=N      dependency hop distance from target
+
+Tips:
+  - Use --json when feeding affected test paths to scripts or CI.
+  - If --diff shows 0 changed files, pass an explicit <file|symbol>.
+"""
+}
+
+priv fn guide_graph() -> str {
+    """
+dora guide graph - dependencies, paths, and structural health
+
+  dora deps <file>               # direct forward dependencies (depth 1)
+  dora deps <file> --depth 3     # transitive forward deps up to 3 hops
+  dora path <from> <to>          # shortest directed dependency path
+  dora health --unresolved       # internal imports that failed to resolve
+  dora health --cycles           # strongly connected file cycles (tarjan SCC)
+  dora health --dead             # exported defs with no cross-file refs
+  dora health --smells           # high complexity / long / high-param functions
+
+Tips:
+  - High unresolved count lowers deps/impact recall; inspect with --unresolved.
+  - Cycles ignore Rust `mod` declarations to avoid false positives.
+"""
+}
+
+priv fn guide_index() -> str {
+    """
+dora guide index - cache, freshness, and root selection
+
+  dora status                    # show cache hit/miss, reparsed count, graph stats
+  dora index                     # alias for status; ensures cache is built/updated
+  dora status --no-cache         # bypass disk cache and reparse every file
+  dora status --root /path/repo  # index/query a different repository
+
+Cache layout:
+  $$XDG_CACHE_HOME/dora/<fnv1a64>.bin      # incremental FileFacts cache
+  $$XDG_CACHE_HOME/dora/<fnv1a64>.bin.res  # resolved project cache
+
+Tips:
+  - Every query incrementally refreshes changed files by mtime/size.
+  - Re-run `dora index --no-cache` if manifest resolution looks stale.
+"""
+}
+
+priv fn guide_list() -> str {
+    """
+dora guide topics (offline, zero index required):
+  overview   Full cheat sheet (default)
+  explore    map, ls, inspect, refs, docs workflows
+  impact     impact, rdeps, changes, --diff, --base
+  graph      deps, path, health (--cycles|--dead|--smells|--unresolved)
+  index      status, index, cache layout, --no-cache
+  list       Show this topic list
+
+Usage: dora guide <topic>
+"""
+}
+
+pub fn query_guide(topic: str) -> Result<GuideResult, str> {
+    let t = topic.trim()
+    if (t.is_empty() || t == "overview") {
+        return .Ok(GuideResult { topic: "overview", text: guide_overview() })
+    }
+    if (t == "explore") {
+        return .Ok(GuideResult { topic: "explore", text: guide_explore() })
+    }
+    if (t == "impact") {
+        return .Ok(GuideResult { topic: "impact", text: guide_impact() })
+    }
+    if (t == "graph") {
+        return .Ok(GuideResult { topic: "graph", text: guide_graph() })
+    }
+    if (t == "index") {
+        return .Ok(GuideResult { topic: "index", text: guide_index() })
+    }
+    if (t == "list") {
+        return .Ok(GuideResult { topic: "list", text: guide_list() })
+    }
+    .Err("unknown guide topic: $t (try: dora guide list)")
+}

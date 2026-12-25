@@ -25,7 +25,7 @@ priv struct CliOpts {
 
 priv fn help_text() -> str {
     """
-dora 3.0.0 - codebase graph & query engine
+dora 3.0.1 - codebase graph & query engine
 
 Usage: dora <command> [args] [flags]
 
@@ -40,12 +40,14 @@ Commands:
   path <from> <to>   Shortest dependency path
   docs [search <q>]  List indexed markdown docs or search across them
   health             --cycles | --dead | --smells | --unresolved
-  status             Cache and index stats
+  status | index     Cache and index stats
+  guide [topic]      Offline cheat sheet (overview|explore|impact|graph|index|list)
   mcp                Run JSON-RPC 2.0 MCP server over stdio
 
 Flags:
   --root DIR         Repository root (default: .)
-  --limit N          Max list items (default: 25)
+  --limit N          Max list items (default: 25; 0 = unlimited)
+  --full             Disable output truncation (same as --limit 0)
   --depth N          Traversal depth
   --dir P / --path P Directory for ls
   --diff             Use dirty/untracked git files for impact
@@ -89,6 +91,9 @@ priv fn parse_cli(args: [str]) -> Result<CliOpts, str> {
             i += 1
         } else if (a == "--no-cache") {
             opts.no_cache = true
+            i += 1
+        } else if (a == "--full") {
+            opts.limit = 0
             i += 1
         } else if (a == "--diff") {
             opts.is_diff = true
@@ -134,31 +139,31 @@ priv fn parse_cli(args: [str]) -> Result<CliOpts, str> {
             i += 1
         } else if (a == "--limit" && i + 1 < args.len()) {
             let v = std.num.parse_u64(args[i + 1]) catch {
-                std.Malformed { .. } => return .Err("invalid --limit value: ${args[i + 1]}"),
-                std.Overflow { .. } => return .Err("invalid --limit value: ${args[i + 1]}"),
+                std.Malformed { .. } => return .Err("invalid --limit value: ${args[i + 1]} (pass a non-negative integer or --full)"),
+                std.Overflow { .. } => return .Err("invalid --limit value: ${args[i + 1]} (pass a non-negative integer or --full)"),
             }
             opts.limit = v
             i += 2
         } else if (a.starts_with("--limit=")) {
             let raw = a[8..a.len()].clone()
             let v = std.num.parse_u64(raw) catch {
-                std.Malformed { .. } => return .Err("invalid --limit value: $raw"),
-                std.Overflow { .. } => return .Err("invalid --limit value: $raw"),
+                std.Malformed { .. } => return .Err("invalid --limit value: $raw (pass a non-negative integer or --full)"),
+                std.Overflow { .. } => return .Err("invalid --limit value: $raw (pass a non-negative integer or --full)"),
             }
             opts.limit = v
             i += 2 - 1
         } else if (a == "--depth" && i + 1 < args.len()) {
             let v = std.num.parse_u64(args[i + 1]) catch {
-                std.Malformed { .. } => return .Err("invalid --depth value: ${args[i + 1]}"),
-                std.Overflow { .. } => return .Err("invalid --depth value: ${args[i + 1]}"),
+                std.Malformed { .. } => return .Err("invalid --depth value: ${args[i + 1]} (pass a non-negative integer)"),
+                std.Overflow { .. } => return .Err("invalid --depth value: ${args[i + 1]} (pass a non-negative integer)"),
             }
             opts.depth = v
             i += 2
         } else if (a.starts_with("--depth=")) {
             let raw = a[8..a.len()].clone()
             let v = std.num.parse_u64(raw) catch {
-                std.Malformed { .. } => return .Err("invalid --depth value: $raw"),
-                std.Overflow { .. } => return .Err("invalid --depth value: $raw"),
+                std.Malformed { .. } => return .Err("invalid --depth value: $raw (pass a non-negative integer)"),
+                std.Overflow { .. } => return .Err("invalid --depth value: $raw (pass a non-negative integer)"),
             }
             opts.depth = v
             i += 1
@@ -237,7 +242,7 @@ priv fn build_graph(root: str, no_cache: bool) -> CodeGraph needs { std.sys.Fs, 
 
 pub fn run_cli(opts: CliOpts) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     if (opts.is_version) {
-        return write_out("dora 3.0.0\n")
+        return write_out("dora 3.0.1\n")
     }
     if (opts.is_help || opts.cmd.is_empty()) {
         return write_out(help_text())
@@ -245,6 +250,22 @@ pub fn run_cli(opts: CliOpts) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
 
     let mode = opts.health_mode
     let cmd = normalize_cmd(opts.cmd, mut mode)
+    if (cmd == "guide") {
+        let topic = if (!opts.positionals.is_empty()) { opts.positionals[0].clone() } else { "overview" }
+        match (query_guide(topic)) {
+            .Ok(res) => {
+                let out = match (opts.format) {
+                    .Json => format_guide_json(res),
+                    .Text => format_guide_text(res),
+                }
+                return write_out(out)
+            },
+            .Err(msg) => {
+                write_err(msg)
+                return 1
+            },
+        }
+    }
     let g = build_graph(opts.root, opts.no_cache)
 
     if (cmd == "mcp") {
@@ -380,7 +401,7 @@ pub fn run_cli(opts: CliOpts) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
         return write_out(out)
     }
 
-    write_err("unknown command: ${opts.cmd}")
+    write_err("unknown command: ${opts.cmd} (try: dora guide list or dora --help)")
     1
 }
 
