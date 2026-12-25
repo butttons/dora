@@ -123,7 +123,7 @@ impl jsonrpc.Handler for McpHandler {
             },
         }
         if (method == "initialize") {
-            let init_json = r#"{"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"dora","version":"3.0.0-rc.1"}}"#
+            let init_json = r#"{"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"dora","version":"3.0.0"}}"#
             out.raw(init_json) catch {
                 jsonrpc.Error { .. } => fail jsonrpc.RpcError {
                     code: jsonrpc.ERR_INTERNAL_ERROR,

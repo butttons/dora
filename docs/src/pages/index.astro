@@ -88,10 +88,11 @@ Zero-config codebase graph CLI (\`~/.local/bin/dora\`, ~5–25 ms warm). Prefer 
 2. **Browse structure:** \`dora ls [dir]\` for symbol, dep, and reverse-dep counts.
 3. **Inspect target:** \`dora inspect <file|symbol>\` for definitions and 1-hop context.
 4. **Trace callers & refs:** \`dora refs <symbol>\` (splits exact vs likely, prod vs test).
-5. **Check blast radius before editing:** \`dora impact <file|symbol>\` or \`dora impact --diff\` for dirty git files.
+5. **Check blast radius before editing:** \`dora impact <file|symbol>\`, \`dora impact --diff\`, or \`dora changes [ref]\`.
 6. **Trace imports:** \`dora deps <file> --depth N\` and \`dora path <from> <to>\`.
-7. **Audit health:** \`dora health --cycles | --dead | --smells | --unresolved\`.
-8. **Cache stats:** \`dora status\` (add \`--no-cache\` only to force a full cold rebuild).
+7. **Search project docs:** \`dora docs [search <q>]\` to list or search indexed markdown docs.
+8. **Audit health:** \`dora health --cycles | --dead | --smells | --unresolved\`.
+9. **Cache stats:** \`dora status\` (add \`--no-cache\` only to force a full cold rebuild).
 
 ## Flags
 

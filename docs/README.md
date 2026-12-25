@@ -1,16 +1,17 @@
 # dora docs
 
-Documentation website for [dora-cli.dev](https://dora-cli.dev), built with Astro 5, Tailwind CSS 4, and deployed to Cloudflare Workers.
+Website for [dora-cli.dev](https://dora-cli.dev), built with Astro 5, Tailwind CSS 4, and deployed to Cloudflare Workers.
 
 ## Structure
 
 ```text
 docs/
-├── public/                # Static assets, demo GIFs, llm.txt, robots.txt
+├── public/                # install.sh, llm.txt, robots.txt, og-image.webp, favicon.*
 ├── src/
-│   ├── components/        # QuickStart.astro, TerminalCarousel.astro
+│   ├── components/        # CommandSwitcher.astro, ImpactChart.astro, InstallCard.astro
 │   ├── layouts/           # Layout.astro
-│   └── pages/             # index.astro, docs.astro, commands.astro, og-image.astro
+│   ├── pages/             # index.astro, og-image.astro
+│   └── styles/            # global.css
 └── package.json
 ```
 

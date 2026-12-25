@@ -2,135 +2,57 @@
 
 ## Development setup
 
-Requires [Bun](https://bun.sh) 1.0+.
+Requires [Blood](https://github.com/anomalyco/blood) `0.0.19+`.
 
-```bash
+```sh
 git clone https://github.com/butttons/dora.git
 cd dora
-bun install
-bun link          # makes `dora` point to src/index.ts via bun
+blood pkg fetch
+blood check
+blood test
 ```
 
-Run any command directly:
+## Building & installing locally
 
-```bash
-bun src/index.ts status
-bun src/index.ts symbol AuthService
+```sh
+blood build -o dora
+cp ./dora ~/.local/bin/dora
+chmod +x ~/.local/bin/dora
+dora --version
 ```
-
-## Testing
-
-```bash
-bun test ./test/              # full suite
-bun test test/tree-sitter/    # tree-sitter tests only
-bun run type-check            # tsc
-bun run biome:format          # format src/ and test/
-```
-
-Tests use real fixture data from `test/fixtures/`. The tree-sitter tests are pure unit tests — they mock `Parser.QueryCapture[]` objects and run against the actual parse functions without loading any wasm grammar.
-
-## Building
-
-```bash
-bun run build             # standalone binary for current platform → dist/dora
-bun run build:npm         # bun-target JS bundle → dist/index.js (used by npm package)
-bun run build:all         # all platform binaries (linux-x64, darwin-x64, darwin-arm64, windows-x64)
-```
-
-Binaries are ~57MB on macOS/Linux, ~58MB on Windows. They include the Bun runtime and have no external dependencies.
-
-## Debug logging
-
-```bash
-DEBUG=dora:* dora index              # all namespaces
-DEBUG=dora:converter dora index      # SCIP parsing and DB conversion
-DEBUG=dora:index dora index          # index command only
-DEBUG=dora:db dora symbol Foo        # database queries
-```
-
-Available namespaces: `dora:index`, `dora:converter`, `dora:db`, `dora:config`.
-
-Example output:
-
-```
-$ DEBUG=dora:* dora index
-  dora:index Loading configuration... +0ms
-  dora:index Config loaded: root=/path/to/project +2ms
-  dora:index Running SCIP indexer... +0ms
-  dora:converter Parsing SCIP file... +28s
-  dora:converter Parsed SCIP file: 412 documents +310ms
-  dora:converter Converting 412 files to database... +0ms
-  dora:converter Processing files: 412/412 (100%) +265ms
-```
-
-## Code conventions
-
-- Single object parameter — never multiple positional params
-- No inline comments, no section separators, no file headers
-- No `any` — use `unknown` or proper types
-- Boolean variables prefixed with `is` or `has`
-- Use `type` not `interface`
-- Output JSON to stdout, errors to stderr as `{"error": "message"}`, exit 1 on error
-
-## Adding a command
-
-1. Create `src/commands/mycommand.ts` and export a function
-2. Register it in `src/index.ts`
-3. Add MCP tool definition in `src/mcp/metadata.ts` and handler in `src/mcp/handlers.ts`
-4. Add tests in `test/commands/`
-
-## Adding a tree-sitter language
-
-1. Create `src/tree-sitter/languages/mylang.ts` — export `functionQueryString`, `classQueryString`, `parseFunctionCaptures`, `parseClassCaptures`
-2. Register it in `src/tree-sitter/languages/registry.ts` with its grammar name and file extensions
-3. Add tests in `test/tree-sitter/mylang-captures.test.ts` — mock `Parser.QueryCapture[]` objects, test all capture variants, deduplication, and edge cases. See `test/tree-sitter/function-captures.test.ts` as the reference implementation.
-
-The grammar wasm file is resolved automatically from local `node_modules`, global bun packages, or an explicit path in `.dora/config.json` under `treeSitter.grammars.<lang>`.
-
-## Adding a query
-
-1. Add the query function in `src/db/queries.ts`
-2. Add tests in `test/db/queries.test.ts`
-3. Use it in your command
-
-## Modifying the database schema
-
-1. Update `src/converter/schema.sql`
-2. Update conversion logic in `src/converter/convert.ts`
-3. Add migration logic if backward compatibility is required
 
 ## Architecture
 
-```
+```text
 src/
-├── commands/       # one file per CLI command
-├── converter/      # SCIP protobuf parser + SQLite converter
-├── db/             # schema and all SQL queries
-├── mcp/            # MCP server, tool definitions, handlers
-├── schemas/        # Zod schemas and inferred types
-├── tree-sitter/    # grammar discovery, parser, language implementations
-└── utils/          # config, errors, output formatting
+├── main.blood        # CLI parsing, dispatch, cache + graph orchestration
+├── mcp.blood         # JSON-RPC 2.0 MCP server over stdio
+├── lex.blood         # Shared tokenizer and O(1) line_slice_at helper
+├── model.blood       # FileFacts, SymbolDef, ImportEntry, RefSite, Lang
+├── index/
+│   ├── scan.blood    # Walk, mtime/size incremental refresh, par_map extraction
+│   ├── cache.blood   # Atomic binary cache (.bin + .bin.res)
+│   └── graph.blood   # CodeGraph, adjacency lists, symbol index, exact ref matching
+├── lang/             # Built-in extractors (ts, rust, go, python, swift, kotlin, blood, astro, sql, md)
+├── resolve/          # Workspace & import resolvers (ts, rust, go, python, jsonc, project)
+├── query/            # map, ls, inspect, refs, impact, deps, path, health, status
+├── format/           # Text and JSON formatters
+└── *_tests.blood     # Unit and end-to-end tests
 ```
 
-Key tables: `files`, `symbols`, `dependencies`, `symbol_references`, `packages`, `documents`, `metadata`.
+See [AGENTS.md](./AGENTS.md) for Blood conventions, performance guidelines, and caching details.
 
-Denormalized counts (`symbol_count`, `dependency_count`, `dependent_count`, `reference_count`) are updated after every index run and make most queries O(1) lookups.
+## Adding a language extractor
 
-For detailed schema and query patterns, see [CLAUDE.md](./CLAUDE.md).
-
-## Troubleshooting
-
-**Tests failing:** run `bun install` to sync deps, ensure `.dora/dora.db` exists (`dora index`).
-
-**Build issues:** clear `dist/` and retry. Check `bun --version` is 1.0+.
-
-**Local dev:** `bun link` points the `dora` binary at the source. `bun unlink` to restore.
+1. Add `src/lang/<lang>.blood` implementing symbol, import, and reference extraction using `lex.blood` and `line_slice_at`
+2. Wire the extension mapping in `src/model.blood` and dispatch in `src/index/scan.blood`
+3. Add resolver support under `src/resolve/` if the language has workspace/package manifests
+4. Add tests in `src/*_tests.blood` and update `README.md` / `docs/public/llm.txt`
 
 ## Pull request checklist
 
-- `bun test ./test/` passes
-- `bun run type-check` passes
-- `bun run biome:format` applied
-- New commands have tests
-- New tree-sitter languages have capture tests
-- [CLAUDE.md](./CLAUDE.md) updated if architecture changed
+- `blood check` passes
+- `blood lint` passes with 0 warnings
+- `blood test` passes
+- If CLI commands, flags, or install steps changed, keep `SKILL.md`, `README.md`, `docs/public/llm.txt`, and `docs/src/pages/index.astro` in sync
+- If `docs/` changed, `cd docs && bun run build` passes

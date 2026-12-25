@@ -10,6 +10,14 @@ No `init`, no `index`, no per-repo `.dora/` database.
 
 ## Installation
 
+Quick install (macOS ARM64, Linux x64/ARM64):
+
+```sh
+curl -fsSL https://dora-cli.dev/install.sh | sh
+```
+
+Override destination with `DORA_INSTALL_DIR` (default `~/.local/bin`) or pin a tag with `DORA_VERSION` (e.g. `v3.0.0`).
+
 Pre-built binaries (GitHub Releases):
 
 ```bash
@@ -95,9 +103,10 @@ Errors are written to stderr as `{"error":"..."}` with exit code `1`.
 4. Trace callers & refs: `dora refs <symbol>` (`exact` = import-verified, `likely` = name match; split prod vs test).
 5. Check blast radius before editing: `dora impact <file|symbol>`, `dora impact --diff`, or `dora changes [ref]`.
 6. Trace imports: `dora deps <file> --depth N` and `dora path <from> <to>`.
-7. Audit health: `dora health --cycles | --dead | --smells | --unresolved`.
-8. Do not assume `.dora/` exists; v3 caches automatically in `~/.cache/dora/`.
-9. Use `dora mcp` only when a host explicitly configures MCP over stdio.
+7. Search project docs: `dora docs [search <q>]` to list or search indexed markdown docs.
+8. Audit health: `dora health --cycles | --dead | --smells | --unresolved`.
+9. Do not assume `.dora/` exists; v3 caches automatically in `~/.cache/dora/`.
+10. Use `dora mcp` only when a host explicitly configures MCP over stdio.
 
 Full skill file: https://github.com/butttons/dora/blob/main/SKILL.md
 

@@ -1,4 +1,15 @@
-# @butttons/dora
+# dora
+
+## 3.0.0
+
+### Major Changes
+
+- **Pure Blood rewrite (`blood 0.0.19+`):** Rewrote `dora` from TypeScript/Bun/SCIP/SQLite/WASM Tree-sitter into a standalone ~2 MB native binary with zero runtime dependencies.
+- **Zero-config operation:** No `dora init`, no `dora index`, no SCIP indexers, and no per-repo `.dora/` database. Graphs are built on demand and cached atomically under `$XDG_CACHE_HOME/dora/` (default `~/.cache/dora/`) with incremental mtime/size refresh.
+- **10 built-in languages + fallback:** TypeScript/TSX, JavaScript/JSX, Rust, Go, Python, Swift, Kotlin, Blood, Astro, SQL, Markdown, plus a generic fallback extractor.
+- **Workspace & monorepo import resolvers:** Native resolution for TS/JS (`tsconfig*.json` JSONC, `jsconfig.json`, `pnpm-workspace.yaml`, `package.json` `exports`/`workspaces`, barrel re-exports), Rust (`Cargo.toml`), Go (`go.mod`/`go.work`), and Python (`pyproject.toml`).
+- **Streamlined CLI & MCP:** Core commands `map`, `ls`, `inspect`, `refs`, `impact` (`--diff`, `--base <ref>`), `changes [ref]`, `deps`, `path`, `docs [search <q>]`, `health` (`--cycles`, `--dead`, `--smells`, `--unresolved`), `status`, and `mcp` (JSON-RPC 2.0 over stdio), plus v2 compatibility aliases (`file`, `symbol`, `find`, `search`, `fn`, `class`, `rdeps`, `adventure`, `cycles`, `lost`, `smells`, `init`, `index`).
+- **Distribution & output format (breaking):** Distributed as pre-built native GitHub Release binaries (`darwin-arm64`, `linux-x64`, `linux-arm64`) and `curl -fsSL https://dora-cli.dev/install.sh | sh` instead of npm `@butttons/dora`. Default output is compact terse text (replacing TOON); `--json` outputs the v3 JSON schema.
 
 ## 2.0.0
 
