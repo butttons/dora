@@ -1,0 +1,129 @@
+# dora v3 - Zero-Config Codebase Graph CLI
+
+> Stop grepping. Query code structure in 5–25 ms from a single ~1.9 MB Blood binary.
+
+## Overview
+
+dora v3 is a standalone codebase graph & query CLI written in Blood (`0.0.19+`). It replaces SCIP indexers, SQLite, Bun, and WASM tree-sitter with 10 built-in language extractors, monorepo import resolvers, and an atomic binary cache under `~/.cache/dora`.
+
+No `init`, no `index`, no per-repo `.dora/` database.
+
+## Installation
+
+Quick install (macOS ARM64, Linux x64/ARM64):
+
+```sh
+curl -fsSL https://dora-cli.dev/install.sh | sh
+```
+
+Override destination with `DORA_INSTALL_DIR` (default `~/.local/bin`) or pin a tag with `DORA_VERSION` (e.g. `v3.0.0`).
+
+Pre-built binaries (GitHub Releases):
+
+```bash
+# macOS (ARM64)
+curl -fsSL https://github.com/butttons/dora/releases/latest/download/dora-darwin-arm64 -o dora
+chmod +x dora && mkdir -p ~/.local/bin && mv dora ~/.local/bin/dora
+
+# Linux (x64)
+curl -fsSL https://github.com/butttons/dora/releases/latest/download/dora-linux-x64 -o dora
+chmod +x dora && sudo mv dora /usr/local/bin/dora
+
+# Linux (ARM64)
+curl -fsSL https://github.com/butttons/dora/releases/latest/download/dora-linux-arm64 -o dora
+chmod +x dora && sudo mv dora /usr/local/bin/dora
+```
+
+Build from source (Blood `0.0.19+`):
+
+```bash
+git clone https://github.com/butttons/dora.git
+cd dora
+blood build -o dora
+mkdir -p ~/.local/bin && cp ./dora ~/.local/bin/dora
+dora --version
+```
+
+## Commands
+
+- `dora map` — Overview: languages, packages, entrypoints, hubs
+- `dora ls [dir]` — Files and subdirs with symbol/dep/rdep counts
+- `dora inspect <target>` — File or symbol defs + 1-hop context
+- `dora refs <symbol>` — Defs + exact/likely prod and test references
+- `dora impact <target>` — Transitive reverse dependents (`--depth N`, `--diff`, `--base <ref>`)
+- `dora changes [ref]` — Impact of working tree changes, or merge-base diff against `<ref>` + dirty files
+- `dora deps <file>` — Forward dependencies (`--depth N`)
+- `dora path <from> <to>` — Shortest dependency path
+- `dora health [mode]` — `--cycles` | `--dead` | `--smells` | `--unresolved` (default)
+- `dora docs [search <q>]` — List indexed markdown docs or search across them
+- `dora status` — Cache and index stats
+- `dora mcp` — Run JSON-RPC 2.0 MCP server over stdio
+
+v2 compatibility aliases:
+- `file`, `symbol`, `find`, `search`, `fn`, `class` -> `inspect`
+- `rdeps` -> `impact`
+- `adventure` -> `path`
+- `cycles`, `lost`, `smells` -> `health`
+- `init`, `index` -> `status`
+
+## Flags
+
+- `--root DIR` — Repository root (default: `.`)
+- `--limit N` — Max list items (default: `25`)
+- `--depth N` — Traversal depth
+- `--dir P` / `--path P` — Directory for `ls`
+- `--diff` — Use dirty/untracked git files for `impact`
+- `--base REF` — Diff `git merge-base(REF, HEAD)..HEAD` + dirty files
+- `--cycles | --dead | --smells | --unresolved` — Health check mode
+- `--json` — JSON output format (default is terse text)
+- `--no-cache` — Bypass disk cache
+- `--version` / `--help`
+
+Errors are written to stderr as `{"error":"..."}` with exit code `1`.
+
+## Built-in Languages (10 + fallback)
+
+- TypeScript / JavaScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) — workspace/tsconfig/jsconfig resolver
+- Rust (`.rs`) — `Cargo.toml` workspace resolver
+- Go (`.go`) — `go.mod` resolver
+- Python (`.py`) — `pyproject.toml` resolver
+- Swift (`.swift`)
+- Kotlin (`.kt`, `.kts`)
+- Blood (`.blood`)
+- Astro (`.astro`)
+- SQL (`.sql`)
+- Markdown (`.md`, `.mdx`)
+- Generic fallback tracks LOC, SLOC, and size for all other files.
+
+## Agent Skill (`SKILL.md`)
+
+1. Orient first: `dora map` (or `dora map --root <dir>`).
+2. Browse structure: `dora ls [dir]` for symbol, dep, and rdep counts.
+3. Inspect target: `dora inspect <file|symbol>` for defs and 1-hop context.
+4. Trace callers & refs: `dora refs <symbol>` (`exact` = import-verified, `likely` = name match; split prod vs test).
+5. Check blast radius before editing: `dora impact <file|symbol>`, `dora impact --diff`, or `dora changes [ref]`.
+6. Trace imports: `dora deps <file> --depth N` and `dora path <from> <to>`.
+7. Search project docs: `dora docs [search <q>]` to list or search indexed markdown docs.
+8. Audit health: `dora health --cycles | --dead | --smells | --unresolved`.
+9. Do not assume `.dora/` exists; v3 caches automatically in `~/.cache/dora/`.
+10. Use `dora mcp` only when a host explicitly configures MCP over stdio.
+
+Full skill file: https://github.com/butttons/dora/blob/main/SKILL.md
+
+## MCP Server
+
+```bash
+claude mcp add --transport stdio dora -- dora mcp
+```
+
+Tools exposed: `map`, `ls`, `inspect`, `refs`, `impact`, `path`, `health`.
+
+## Caching Architecture
+
+- Fact cache: `$XDG_CACHE_HOME/dora/<fnv1a64>.bin` (atomic write, incremental mtime/size refresh).
+- Resolution cache: sibling `.bin.res` keyed by manifest fingerprint (`package.json`, `pnpm-workspace.yaml`, `tsconfig*.json`, `jsconfig*.json`, `Cargo.toml`, `go.mod`, `pyproject.toml`, `package.blood`).
+- Skips `.git`, `node_modules`, `dist`, `target`, `.next`, `.expo`, `.wrangler`, `build`, `.turbo`, `.blood`, `.dora`.
+
+---
+
+Built by Yash (https://butttons.dev) — https://github.com/butttons/dora
