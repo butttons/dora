@@ -1,0 +1,57 @@
+namespace dora
+
+pub fn detect_lang(path: str) -> Lang {
+    if (path.ends_with(".tsx")) { return .Tsx }
+    if (path.ends_with(".ts") || path.ends_with(".mts") || path.ends_with(".cts")) { return .Ts }
+    if (path.ends_with(".jsx")) { return .Jsx }
+    if (path.ends_with(".js") || path.ends_with(".mjs") || path.ends_with(".cjs")) { return .Js }
+    if (path.ends_with(".rs")) { return .Rust }
+    if (path.ends_with(".go")) { return .Go }
+    if (path.ends_with(".py")) { return .Python }
+    if (path.ends_with(".swift")) { return .Swift }
+    if (path.ends_with(".kt") || path.ends_with(".kts")) { return .Kotlin }
+    if (path.ends_with(".blood")) { return .Blood }
+    if (path.ends_with(".astro")) { return .Astro }
+    if (path.ends_with(".sql")) { return .Sql }
+    if (path.ends_with(".md") || path.ends_with(".mdx")) { return .Markdown }
+    .Unknown
+}
+
+pub fn extract_file(path: str, src: str, mtime_ns: u64) -> FileFacts {
+    let lang = detect_lang(path)
+    let loc = count_lines(src)
+    let sloc = count_sloc(src, lang)
+    let size = src.len()
+    let (defs, imports, refs) = match (lang) {
+        .Ts => { let toks = lex(src, lang); extract_ts(src, toks, lang) },
+        .Tsx => { let toks = lex(src, lang); extract_ts(src, toks, lang) },
+        .Js => { let toks = lex(src, lang); extract_ts(src, toks, lang) },
+        .Jsx => { let toks = lex(src, lang); extract_ts(src, toks, lang) },
+        .Rust => { let toks = lex(src, lang); extract_rust(src, toks) },
+        .Go => { let toks = lex(src, lang); extract_go(src, toks) },
+        .Python => { let toks = lex(src, lang); extract_python(src, toks) },
+        .Swift => { let toks = lex(src, lang); extract_swift(src, toks) },
+        .Kotlin => { let toks = lex(src, lang); extract_kotlin(src, toks) },
+        .Blood => { let toks = lex(src, lang); extract_blood(src, toks) },
+        .Astro => extract_astro(src),
+        .Sql => { let toks = lex(src, lang); extract_sql(src, toks) },
+        .Markdown => extract_markdown(src),
+        .Unknown => {
+            let ed: Vec<SymbolDef> = []
+            let ei: Vec<ImportEntry> = []
+            let er: Vec<RefSite> = []
+            (ed, ei, er)
+        },
+    }
+    FileFacts {
+        path: path.clone(),
+        lang: lang,
+        mtime_ns: mtime_ns,
+        size: size,
+        loc: loc,
+        sloc: sloc,
+        defs: defs,
+        imports: imports,
+        refs: refs,
+    }
+}

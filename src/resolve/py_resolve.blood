@@ -1,0 +1,74 @@
+namespace dora
+
+pub struct PyResolver {
+    pub root: str,
+    pub src_root: str,
+    pub file_by_path: Map<str, u64>,
+}
+
+pub fn build_py_resolver(root: str, file_by_path: Map<str, u64>) -> PyResolver {
+    let norm_root = norm_path(root)
+    PyResolver {
+        root: norm_root.clone(),
+        src_root: join_norm(norm_root, "src"),
+        file_by_path: file_by_path.clone(),
+    }
+}
+
+priv fn try_py_module(file_by_path: Map<str, u64>, base: str, dotted: str) -> Option<u64> {
+    if (dotted.is_empty()) {
+        let init_py = join_norm(base, "__init__.py")
+        return file_by_path.lookup(init_py)
+    }
+    let rel = dotted.replace(".", "/")
+    let mod_file = join_norm(base, "$rel.py")
+    if (file_by_path.lookup(mod_file) is .Some(idx)) {
+        return .Some(idx)
+    }
+    let pkg_init = join_norm(base, "$rel/__init__.py")
+    if (file_by_path.lookup(pkg_init) is .Some(idx)) {
+        return .Some(idx)
+    }
+    let parts = dotted.split(".")
+    if (parts.len() > 1) {
+        let parent_rel = std.text.join(parts.slice(0, parts.len() - 1), "/")
+        let parent_file = join_norm(base, "$parent_rel.py")
+        if (file_by_path.lookup(parent_file) is .Some(idx)) {
+            return .Some(idx)
+        }
+        let parent_init = join_norm(base, "$parent_rel/__init__.py")
+        if (file_by_path.lookup(parent_init) is .Some(idx)) {
+            return .Some(idx)
+        }
+    }
+    .None
+}
+
+pub fn resolve_py_import(res: PyResolver, from_file: str, raw_spec: str) -> ResolveOutcome {
+    let spec = raw_spec.trim()
+    if (spec.is_empty()) {
+        return ResolveOutcome { status: .External, target_idx: 0 }
+    }
+    if (spec.starts_with(".")) {
+        let dots: u64 = 0
+        while (dots < spec.len() && spec.byte(dots) == '.') {
+            dots += 1
+        }
+        let rest = spec[dots..spec.len()].clone()
+        let base = dir_of(norm_path(from_file))
+        for _ in 1..dots {
+            base = dir_of(base)
+        }
+        if (try_py_module(res.file_by_path, base, rest) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+    }
+    if (try_py_module(res.file_by_path, res.src_root, spec) is .Some(idx)) {
+        return ResolveOutcome { status: .Resolved, target_idx: idx }
+    }
+    if (try_py_module(res.file_by_path, res.root, spec) is .Some(idx)) {
+        return ResolveOutcome { status: .Resolved, target_idx: idx }
+    }
+    ResolveOutcome { status: .External, target_idx: 0 }
+}

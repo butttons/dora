@@ -40,3 +40,7 @@ stress-test/*
 
 .beans/*
 .beans.yml
+
+# Blood store and built binary
+.blood/
+/dora

@@ -1,176 +1,128 @@
-# dora
+# dora v3
 
-A CLI that turns a SCIP index into a queryable SQLite database. Gives AI agents structured answers about your codebase instead of making them grep files and read imports.
+Fast, zero-config codebase graph & query CLI written in Blood (`0.0.19+`). Ships as a standalone ~1.9 MB binary with 10 built-in languages, monorepo import resolvers (TypeScript/JavaScript, Rust, Go, Python), and an atomic binary cache under `~/.cache/dora`.
 
-## Why
+No SCIP indexer, no tree-sitter WASM, no SQLite, no `init`/`index`, no per-repo `.dora/` database.
 
-When an AI agent needs to understand code, it typically reads files, searches for patterns, and traces imports manually. This is slow, burns tokens, and doesn't scale past a few hundred files.
+## Install
 
-dora pre-indexes your codebase into SQLite. Questions like "what depends on this file?", "where is this symbol used?", and "which files are most coupled?" become millisecond queries instead of multi-step explorations.
+### Quick install (macOS ARM64, Linux x64/ARM64)
 
-## Setup
-
-### Install
-
-Download the latest binary from the [releases page](https://github.com/butttons/dora/releases):
-
-```bash
-# macOS (ARM)
-curl -L https://github.com/butttons/dora/releases/latest/download/dora-darwin-arm64 -o dora
-chmod +x dora && sudo mv dora /usr/local/bin/
-
-# macOS (Intel)
-curl -L https://github.com/butttons/dora/releases/latest/download/dora-darwin-x64 -o dora
-chmod +x dora && sudo mv dora /usr/local/bin/
-
-# Linux
-curl -L https://github.com/butttons/dora/releases/latest/download/dora-linux-x64 -o dora
-chmod +x dora && sudo mv dora /usr/local/bin/
+```sh
+curl -fsSL https://dora-cli.dev/install.sh | sh
 ```
 
-Or via npm (requires [Bun](https://bun.sh)):
+Override the destination with `DORA_INSTALL_DIR` (defaults to `~/.local/bin`).
 
-```bash
-bun install -g @butttons/dora
+### Pre-built binaries (GitHub Releases)
+
+```sh
+# macOS (ARM64)
+curl -fsSL https://github.com/butttons/dora/releases/latest/download/dora-darwin-arm64 -o dora
+chmod +x dora && mkdir -p ~/.local/bin && mv dora ~/.local/bin/dora
+
+# Linux (x64)
+curl -fsSL https://github.com/butttons/dora/releases/latest/download/dora-linux-x64 -o dora
+chmod +x dora && sudo mv dora /usr/local/bin/dora
+
+# Linux (ARM64)
+curl -fsSL https://github.com/butttons/dora/releases/latest/download/dora-linux-arm64 -o dora
+chmod +x dora && sudo mv dora /usr/local/bin/dora
 ```
 
-### Install a SCIP indexer
+### Build from source
 
-dora needs a SCIP index to work. Install one for your language:
+Requires Blood `0.0.19+`:
 
-```bash
-# TypeScript / JavaScript
-npm install -g @sourcegraph/scip-typescript
+```sh
+blood build -o dora
+cp ./dora ~/.local/bin/dora
+chmod +x ~/.local/bin/dora
+dora --version
 ```
 
-Other languages: [scip-java](https://github.com/sourcegraph/scip-java), [rust-analyzer](https://github.com/rust-lang/rust-analyzer), [scip-python](https://github.com/sourcegraph/scip-python), [scip-ruby](https://github.com/sourcegraph/scip-ruby), [scip-clang](https://github.com/sourcegraph/scip-clang), [scip-dotnet](https://github.com/sourcegraph/scip-dotnet), [scip-dart](https://github.com/Workiva/scip-dart).
+## Commands
 
-### Initialize
-
-```bash
-cd your-project
-dora init
-dora index
+```text
+dora map                  Overview: languages, packages, entrypoints, hubs
+dora ls [dir]             Files and subdirs with symbol/dep/rdep counts
+dora inspect <target>     File or symbol defs + 1-hop context
+dora refs <symbol>        Defs + exact/likely prod and test references
+dora impact <target>      Transitive reverse dependents (--diff or --base <ref>)
+dora changes [ref]        Impact of working tree changes, or diff against <ref>
+dora deps <file>          Forward dependencies (--depth N)
+dora path <from> <to>     Shortest dependency path
+dora docs [search <q>]    List indexed markdown docs or search across them
+dora health [mode]        --cycles | --dead | --smells | --unresolved
+dora status               Cache and index stats
+dora mcp                  Run JSON-RPC 2.0 MCP server over stdio
 ```
 
-`dora init` creates `.dora/config.json`. `dora index` runs the SCIP indexer and converts the output to SQLite.
+v2 compatibility aliases: `file`/`symbol`/`find`/`search`/`fn`/`class` -> `inspect`, `rdeps` -> `impact`, `adventure` -> `path`, `cycles`/`lost`/`smells` -> `health`, `init`/`index` -> `status`.
 
-## Usage
+## Flags
 
-### Exploring a codebase
+- `--root DIR` — Repository root (default: `.`)
+- `--limit N` — Max list items (default: `25`)
+- `--depth N` — Traversal depth
+- `--dir P` / `--path P` — Directory for `ls`
+- `--diff` — Use dirty/untracked git files for `impact`
+- `--base REF` — Diff `git merge-base(REF, HEAD)..HEAD` + dirty files
+- `--cycles | --dead | --smells | --unresolved` — Health check mode
+- `--json` — JSON output format (default is terse text)
+- `--no-cache` — Bypass disk cache
+- `--version` / `--help`
 
-```bash
-dora map                          # file count, symbol count, packages
-dora ls src/                      # files in a directory with symbol/dep counts
-dora status                       # index health and grammar availability
-```
+Errors are written to stderr as `{"error":"..."}` with exit code `1`.
 
-### Finding code
+## Built-in Languages
 
-```bash
-dora symbol AuthService           # find symbols by name
-dora file src/auth/service.ts     # symbols, dependencies, dependents for a file
-dora refs validateToken           # all references to a symbol across the codebase
-```
+10 built-in extractors plus a generic file fallback (tracking LOC, SLOC, and size):
 
-### Understanding dependencies
+- **TypeScript / JavaScript** (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) — workspace/tsconfig/jsconfig resolver
+- **Rust** (`.rs`) — `Cargo.toml` workspace resolver
+- **Go** (`.go`) — `go.mod` resolver
+- **Python** (`.py`) — `pyproject.toml` resolver
+- **Swift** (`.swift`)
+- **Kotlin** (`.kt`, `.kts`)
+- **Blood** (`.blood`)
+- **Astro** (`.astro`)
+- **SQL** (`.sql`)
+- **Markdown** (`.md`, `.mdx`)
 
-```bash
-dora deps src/auth/service.ts --depth 2    # what this file imports
-dora rdeps src/auth/service.ts --depth 2   # what imports this file
-dora adventure src/a.ts src/b.ts           # shortest path between two files
-```
+## Agent Setup
 
-### Tree-sitter analysis (TypeScript / JavaScript)
+See [SKILL.md](SKILL.md) for concise instructions to give coding agents (`~/.claude/skills/dora/SKILL.md` or equivalent).
 
-These commands parse source directly without needing an index:
+For hosts that explicitly require MCP over stdio:
 
-```bash
-dora fn src/auth/service.ts       # functions with complexity, params, return type, LOC
-dora class src/auth/service.ts    # classes with methods, implements, decorators
-dora smells src/auth/service.ts   # high complexity, long functions, too many params, TODOs
-```
-
-Install a grammar to enable these:
-
-```bash
-bun add -g tree-sitter-typescript
-```
-
-### Architecture
-
-```bash
-dora cycles                        # bidirectional dependencies (A imports B, B imports A)
-dora coupling --threshold 5        # file pairs with high symbol sharing
-dora complexity --sort complexity  # files ranked by change risk
-dora treasure                      # most imported files
-dora lost                          # symbols with zero references
-```
-
-### Documentation
-
-```bash
-dora docs                          # list indexed markdown/text files
-dora docs search "authentication"  # full-text search across docs
-dora docs show docs/api.md         # which symbols and files a doc references
-```
-
-### Custom queries
-
-```bash
-dora schema                        # database schema
-dora cookbook show quickstart      # walkthrough with real SQL examples
-dora cookbook show methods         # query patterns for finding methods
-dora query "SELECT path, symbol_count FROM files ORDER BY symbol_count DESC LIMIT 10"
-```
-
-### MCP server
-
-```bash
-dora mcp                           # start MCP server (stdio)
-
-# Claude Code
+```sh
 claude mcp add --transport stdio dora -- dora mcp
 ```
 
-### Output format
+Exposed MCP tools: `map`, `ls`, `inspect`, `refs`, `impact`, `path`, `health`.
 
-All commands output [TOON](https://github.com/toon-format/toon) by default — a compact JSON encoding optimized for LLM token usage. Pass `--json` for standard JSON.
+## Performance
 
-```bash
-dora status --json
+Typical macOS arm64 timings (warm OS page cache):
+
+| Codebase | Files | Cold (`--no-cache`) | Warm |
+| --- | ---: | ---: | ---: |
+| 27-package TS monorepo (575k LOC) | 1,514 | ~60 ms | ~25 ms |
+| 13-package TS monorepo | 1,269 | ~49 ms | ~20 ms |
+| React Native / Expo app | 313 | ~19 ms | ~9 ms |
+| TypeScript service repo | 225 | ~14 ms | ~7 ms |
+| `dora` (self) | 117 | ~9 ms | ~5 ms |
+| Rust workspace (5 crates) | 44 | ~9 ms | ~5 ms |
+
+## Development
+
+```sh
+blood check
+blood lint
+blood test
+blood build -o dora
 ```
-
-## AI agent integration
-
-For agent-specific setup (hooks, skills, AGENTS.md snippets) for Claude Code, OpenCode, Cursor, and Windsurf:
-
-```bash
-dora cookbook show agent-setup
-```
-
-Or see [AGENTS.README.md](./AGENTS.README.md).
-
-## How it works
-
-dora has two layers:
-
-**SCIP layer** — runs your configured indexer (e.g. `scip-typescript`) to produce a `.scip` protobuf file, then parses it and loads it into SQLite. This gives you symbol definitions, references, and file-to-file dependencies derived from actual import resolution.
-
-**Tree-sitter layer** — parses source files directly using WebAssembly grammars. This runs on-demand per file and extracts things SCIP doesn't cover: function signatures, cyclomatic complexity, class hierarchy details, and code smells.
-
-The SQLite schema uses denormalized counts (`symbol_count`, `dependency_count`, `dependent_count`, `reference_count`) so most queries are index lookups rather than aggregations.
-
-```
-.dora/
-├── config.json      # indexer command, ignore patterns, grammar paths
-├── index.scip       # raw SCIP protobuf output
-└── dora.db          # SQLite database (the thing dora actually queries)
-```
-
-## Contributing
-
-See [CONTRIBUTING.md](./CONTRIBUTING.md).
 
 ## License
 

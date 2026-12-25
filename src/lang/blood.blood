@@ -1,0 +1,228 @@
+namespace dora
+
+priv fn bl_complexity(src: str, toks: [Token], start_idx: u64, end_idx: u64) -> u64 {
+    let c: u64 = 1
+    let i = start_idx
+    while (i <= end_idx && i < toks.len()) {
+        let t = toks[i]
+        if (t.kind == .Ident) {
+            if (tok_is(src, t, "if") || tok_is(src, t, "match") || tok_is(src, t, "for") ||
+                tok_is(src, t, "while") || tok_is(src, t, "loop")) {
+                c += 1
+            }
+        } else if (t.kind == .AmpAmp || t.kind == .PipePipe || t.kind == .QuestionQuestion) {
+            c += 1
+        }
+        i += 1
+    }
+    c
+}
+
+priv fn bl_is_control_kw(src: str, tok: Token) -> bool {
+    tok_is(src, tok, "if") || tok_is(src, tok, "for") || tok_is(src, tok, "while") ||
+    tok_is(src, tok, "match") || tok_is(src, tok, "return") || tok_is(src, tok, "fn") ||
+    tok_is(src, tok, "loop") || tok_is(src, tok, "let") || tok_is(src, tok, "Some") ||
+    tok_is(src, tok, "None") || tok_is(src, tok, "Ok") || tok_is(src, tok, "Err") ||
+    tok_is(src, tok, "continue") || tok_is(src, tok, "break")
+}
+
+pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
+    let n = toks.len()
+    let defs: Vec<SymbolDef> = []
+    let imports: Vec<ImportEntry> = []
+    let refs: Vec<RefSite> = []
+    let brace_depth: u64 = 0
+    let scope_names: Vec<str> = []
+    let scope_depths: Vec<u64> = []
+    let i: u64 = 0
+
+    while (i < n) {
+        let t = toks[i]
+        let cur_enclosing = if (scope_names.is_empty()) { "" } else { scope_names[scope_names.len() - 1].clone() }
+
+        if (t.kind == .LBrace) {
+            brace_depth += 1
+            i += 1
+            continue
+        }
+        if (t.kind == .RBrace) {
+            if (brace_depth > 0) { brace_depth -= 1 }
+            while (!scope_depths.is_empty() && brace_depth < scope_depths[scope_depths.len() - 1]) {
+                scope_depths.pop() catch { NotFound => break }
+                scope_names.pop() catch { NotFound => break }
+            }
+            i += 1
+            continue
+        }
+
+        if (t.kind == .Ident && tok_is(src, t, "namespace") && i + 1 < n) {
+            let p = i + 1
+            let ns_s = ""
+            while (p < n && toks[p].line == t.line && (toks[p].kind == .Ident || toks[p].kind == .Dot)) {
+                ns_s.push(tok_text(src, toks[p]))
+                p += 1
+            }
+            if (!ns_s.is_empty()) {
+                defs.push(SymbolDef {
+                    name: ns_s,
+                    kind: .Module,
+                    exported: true,
+                    start_line: t.line,
+                    end_line: t.line,
+                    signature: line_slice(src, t.line),
+                    enclosing: "",
+                    complexity: 1,
+                    param_count: 0,
+                })
+            }
+            i = p
+            continue
+        }
+
+        if (t.kind == .Ident && tok_is(src, t, "import") && i + 1 < n) {
+            let p = i + 1
+            let path_s = ""
+            while (p < n && toks[p].line == t.line && (toks[p].kind == .Ident || toks[p].kind == .Dot)) {
+                path_s.push(tok_text(src, toks[p]))
+                p += 1
+            }
+            if (!path_s.is_empty()) {
+                imports.push(ImportEntry {
+                    specifier: path_s,
+                    names: [],
+                    is_reexport: false,
+                    is_star: false,
+                    is_type_only: false,
+                    is_mod_decl: false,
+                    line: t.line,
+                })
+            }
+            i = p
+            continue
+        }
+
+        let is_pub = false
+        let is_priv = false
+        let start_line = t.line
+        let p = i
+        if (t.kind == .Ident && tok_is(src, t, "pub")) {
+            is_pub = true
+            p += 1
+        } else if (t.kind == .Ident && tok_is(src, t, "priv")) {
+            is_priv = true
+            p += 1
+        }
+
+        if (p < n && toks[p].kind == .Ident && tok_is(src, toks[p], "fn") && p + 1 < n && toks[p + 1].kind == .Ident) {
+            let fname = tok_text(src, toks[p + 1])
+            let pcount: u64 = 0
+            let k = p + 2
+            while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi) {
+                if (toks[k].kind == .LParen) {
+                    let close_p = match_delim(toks, k, .LParen, .RParen) ?? k
+                    pcount = count_params(toks, k, close_p)
+                    k = close_p + 1
+                } else {
+                    k += 1
+                }
+            }
+            let end_line = start_line
+            let comp: u64 = 1
+            if (k < n && toks[k].kind == .LBrace) {
+                let close = match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)
+                end_line = toks[close].line
+                comp = bl_complexity(src, toks, k, close)
+            }
+            defs.push(SymbolDef {
+                name: fname,
+                kind: if (cur_enclosing.is_empty()) { .Function } else { .Method },
+                exported: is_pub && !is_priv,
+                start_line: start_line,
+                end_line: end_line,
+                signature: line_slice(src, start_line),
+                enclosing: cur_enclosing,
+                complexity: comp,
+                param_count: pcount,
+            })
+            i = p + 2
+            continue
+        }
+
+        if (p < n && toks[p].kind == .Ident && p + 1 < n && toks[p + 1].kind == .Ident) {
+            let sk_opt: Option<SymbolKind> = if (tok_is(src, toks[p], "struct")) { .Some(.Struct) }
+                else if (tok_is(src, toks[p], "enum")) { .Some(.Enum) }
+                else if (tok_is(src, toks[p], "trait")) { .Some(.Trait) }
+                else if (tok_is(src, toks[p], "const")) { .Some(.Const) }
+                else { .None }
+            if (sk_opt is .Some(sk)) {
+                let name = tok_text(src, toks[p + 1])
+                let k = p + 2
+                while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi && toks[k].line <= start_line + 3) { k += 1 }
+                let end_line = start_line
+                if (k < n && toks[k].kind == .LBrace) {
+                    end_line = toks[match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)].line
+                }
+                defs.push(SymbolDef {
+                    name: name,
+                    kind: sk,
+                    exported: is_pub && !is_priv,
+                    start_line: start_line,
+                    end_line: end_line,
+                    signature: line_slice(src, start_line),
+                    enclosing: cur_enclosing,
+                    complexity: 1,
+                    param_count: 0,
+                })
+                i = p + 2
+                continue
+            }
+        }
+
+        if (p < n && toks[p].kind == .Ident && tok_is(src, toks[p], "impl")) {
+            let k = p + 1
+            if (k < n && toks[k].kind == .LAngle) {
+                k = (match_delim(toks, k, .LAngle, .RAngle) ?? k) + 1
+            }
+            let impl_name = if (k < n && toks[k].kind == .Ident) { tok_text(src, toks[k]) } else { "impl" }
+            while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi) {
+                if (tok_is(src, toks[k], "for") && k + 1 < n && toks[k + 1].kind == .Ident) {
+                    impl_name = tok_text(src, toks[k + 1])
+                }
+                k += 1
+            }
+            let end_line = start_line
+            if (k < n && toks[k].kind == .LBrace) {
+                end_line = toks[match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)].line
+                scope_names.push(impl_name.clone())
+                scope_depths.push(brace_depth + 1)
+            }
+            defs.push(SymbolDef {
+                name: impl_name,
+                kind: .Impl,
+                exported: false,
+                start_line: start_line,
+                end_line: end_line,
+                signature: line_slice(src, start_line),
+                enclosing: cur_enclosing,
+                complexity: 1,
+                param_count: 0,
+            })
+            i = p + 1
+            continue
+        }
+
+        if (t.kind == .Ident && i + 1 < n && toks[i + 1].kind == .LParen && !bl_is_control_kw(src, t)) {
+            let qual = if (i >= 2 && toks[i - 1].kind == .Dot && toks[i - 2].kind == .Ident) { tok_text(src, toks[i - 2]) } else { "" }
+            refs.push(RefSite {
+                name: tok_text(src, t),
+                qualifier: qual,
+                line: t.line,
+                enclosing: cur_enclosing,
+            })
+        }
+
+        i += 1
+    }
+
+    (defs, imports, refs)
+}

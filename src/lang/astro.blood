@@ -1,0 +1,85 @@
+namespace dora
+
+priv fn astro_find_fence(src: str, start: u64, n: u64) -> Option<u64> {
+    let i = start
+    while (i + 2 < n) {
+        if (src.byte(i) == 45 && src.byte(i + 1) == 45 && src.byte(i + 2) == 45) {
+            if (i == start || src.byte(i - 1) == 10) {
+                return .Some(i)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn astro_skip_to_next_line(src: str, pos: u64, n: u64) -> u64 {
+    let i = pos
+    while (i < n && src.byte(i) != 10) {
+        i += 1
+    }
+    if (i < n) { i + 1 } else { i }
+}
+
+pub fn extract_astro(src: str) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
+    let n = src.len()
+    let defs: Vec<SymbolDef> = []
+    let imports: Vec<ImportEntry> = []
+    let refs: Vec<RefSite> = []
+    let body_start: u64 = 0
+    let body_line: u64 = 1
+
+    if (n >= 3 && src.byte(0) == 45 && src.byte(1) == 45 && src.byte(2) == 45) {
+        let fm_start = astro_skip_to_next_line(src, 3, n)
+        if (astro_find_fence(src, fm_start, n) is .Some(fm_end)) {
+            let fm_src = src[fm_start..fm_end].clone()
+            let fm_toks = lex(fm_src, .Ts)
+            let (fm_defs, fm_imps, fm_refs) = extract_ts(fm_src, fm_toks, .Ts)
+            defs = fm_defs
+            imports = fm_imps
+            refs = fm_refs
+            body_start = astro_skip_to_next_line(src, fm_end + 3, n)
+            let ln: u64 = 1
+            for k in 0..body_start {
+                if (src.byte(k) == 10) { ln += 1 }
+            }
+            body_line = ln
+        }
+    }
+
+    let i = body_start
+    let line = body_line
+    while (i < n) {
+        let b = src.byte(i)
+        if (b == 10) {
+            line += 1
+            i += 1
+            continue
+        }
+        if (b == 60 && i + 1 < n) {
+            let nb = src.byte(i + 1)
+            if (nb >= 65 && nb <= 90) {
+                let start = i + 1
+                let p = start + 1
+                while (p < n) {
+                    let cb = src.byte(p)
+                    let is_ok = (cb >= 65 && cb <= 90) || (cb >= 97 && cb <= 122) || (cb >= 48 && cb <= 57) || cb == 95 || cb == 46
+                    if (!is_ok) { break }
+                    p += 1
+                }
+                let tag_name = src[start..p].clone()
+                refs.push(RefSite {
+                    name: tag_name,
+                    qualifier: "",
+                    line: line,
+                    enclosing: "",
+                })
+                i = p
+                continue
+            }
+        }
+        i += 1
+    }
+
+    (defs, imports, refs)
+}

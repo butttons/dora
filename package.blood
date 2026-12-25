@@ -1,0 +1,16 @@
+Package {
+    name: "dora"
+    version: "3.0.0"
+    entry: "dora.main"
+    src: "src"
+    deps: [
+        Dep { name: "walk", source: .Blood, caps: [.Env, .Fs], allow_ffi: true }
+        Dep { name: "git", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "graph", source: .Blood }
+        Dep { name: "yaml", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+    grants: [
+        Grant { via: ["git", "diff"], allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+    ]
+}

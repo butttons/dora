@@ -1,0 +1,398 @@
+namespace dora
+
+@derive(std.Eq, Copy)
+priv enum OutFormat {
+    Text,
+    Json,
+}
+
+priv struct CliOpts {
+    pub cmd: str,
+    pub positionals: Vec<str>,
+    pub root: str,
+    pub dir: str,
+    pub base_ref: str,
+    pub ignores: Vec<str>,
+    pub limit: u64,
+    pub depth: u64,
+    pub is_diff: bool,
+    pub health_mode: HealthMode,
+    pub format: OutFormat,
+    pub no_cache: bool,
+    pub is_help: bool,
+    pub is_version: bool,
+}
+
+priv fn help_text() -> str {
+    """
+dora 3.0.0 - codebase graph & query engine
+
+Usage: dora <command> [args] [flags]
+
+Commands:
+  map                Overview: languages, packages, entrypoints, hubs
+  ls [dir]           Files and subdirs with symbol/dep/rdep counts
+  inspect <target>   File or symbol defs + 1-hop context
+  refs <symbol>      Defs + exact/likely prod and test references
+  impact <target>    Transitive reverse dependents (--diff or --base <ref>)
+  changes [ref]      Impact of working tree changes, or diff against <ref>
+  deps <file>        Forward dependencies (--depth N)
+  path <from> <to>   Shortest dependency path
+  docs [search <q>]  List indexed markdown docs or search across them
+  health             --cycles | --dead | --smells | --unresolved
+  status             Cache and index stats
+  mcp                Run JSON-RPC 2.0 MCP server over stdio
+
+Flags:
+  --root DIR         Repository root (default: .)
+  --limit N          Max list items (default: 25)
+  --depth N          Traversal depth
+  --dir P / --path P Directory for ls
+  --diff             Use dirty/untracked git files for impact
+  --base REF         Diff git merge-base(REF, HEAD)..HEAD + dirty files
+  --ignore PAT       Legacy ignore pattern (accepted as a no-op)
+  --cycles | --dead | --smells | --unresolved
+  --json             JSON output format
+  --no-cache         Bypass disk cache
+  --version | --help
+"""
+}
+
+priv fn parse_cli(args: [str]) -> Result<CliOpts, str> {
+    let opts = CliOpts {
+        cmd: "",
+        positionals: [],
+        root: ".",
+        dir: ".",
+        base_ref: "",
+        ignores: [],
+        limit: 25,
+        depth: 0,
+        is_diff: false,
+        health_mode: .Unresolved,
+        format: .Text,
+        no_cache: false,
+        is_help: false,
+        is_version: false,
+    }
+    let i: u64 = 0
+    while (i < args.len()) {
+        let a = args[i]
+        if (a == "--help" || a == "-h") {
+            opts.is_help = true
+            i += 1
+        } else if (a == "--version" || a == "-v") {
+            opts.is_version = true
+            i += 1
+        } else if (a == "--json") {
+            opts.format = .Json
+            i += 1
+        } else if (a == "--no-cache") {
+            opts.no_cache = true
+            i += 1
+        } else if (a == "--diff") {
+            opts.is_diff = true
+            i += 1
+        } else if (a == "--base" && i + 1 < args.len()) {
+            opts.base_ref = args[i + 1].clone()
+            i += 2
+        } else if (a.starts_with("--base=")) {
+            opts.base_ref = a[7..a.len()].clone()
+            i += 1
+        } else if (a == "--ignore" && i + 1 < args.len()) {
+            opts.ignores.push(args[i + 1].clone())
+            i += 2
+        } else if (a.starts_with("--ignore=")) {
+            opts.ignores.push(a[9..a.len()].clone())
+            i += 1
+        } else if (a == "--cycles") {
+            opts.health_mode = .Cycles
+            i += 1
+        } else if (a == "--dead") {
+            opts.health_mode = .Dead
+            i += 1
+        } else if (a == "--smells") {
+            opts.health_mode = .Smells
+            i += 1
+        } else if (a == "--unresolved") {
+            opts.health_mode = .Unresolved
+            i += 1
+        } else if (a == "--root" && i + 1 < args.len()) {
+            opts.root = args[i + 1].clone()
+            i += 2
+        } else if (a.starts_with("--root=")) {
+            opts.root = a[7..a.len()].clone()
+            i += 1
+        } else if ((a == "--dir" || a == "--path") && i + 1 < args.len()) {
+            opts.dir = args[i + 1].clone()
+            i += 2
+        } else if (a.starts_with("--dir=")) {
+            opts.dir = a[6..a.len()].clone()
+            i += 1
+        } else if (a.starts_with("--path=")) {
+            opts.dir = a[7..a.len()].clone()
+            i += 1
+        } else if (a == "--limit" && i + 1 < args.len()) {
+            let v = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => return .Err("invalid --limit value: ${args[i + 1]}"),
+                std.Overflow { .. } => return .Err("invalid --limit value: ${args[i + 1]}"),
+            }
+            opts.limit = v
+            i += 2
+        } else if (a.starts_with("--limit=")) {
+            let raw = a[8..a.len()].clone()
+            let v = std.num.parse_u64(raw) catch {
+                std.Malformed { .. } => return .Err("invalid --limit value: $raw"),
+                std.Overflow { .. } => return .Err("invalid --limit value: $raw"),
+            }
+            opts.limit = v
+            i += 2 - 1
+        } else if (a == "--depth" && i + 1 < args.len()) {
+            let v = std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => return .Err("invalid --depth value: ${args[i + 1]}"),
+                std.Overflow { .. } => return .Err("invalid --depth value: ${args[i + 1]}"),
+            }
+            opts.depth = v
+            i += 2
+        } else if (a.starts_with("--depth=")) {
+            let raw = a[8..a.len()].clone()
+            let v = std.num.parse_u64(raw) catch {
+                std.Malformed { .. } => return .Err("invalid --depth value: $raw"),
+                std.Overflow { .. } => return .Err("invalid --depth value: $raw"),
+            }
+            opts.depth = v
+            i += 1
+        } else if (opts.cmd.is_empty()) {
+            opts.cmd = a.clone()
+            i += 1
+        } else {
+            opts.positionals.push(a.clone())
+            i += 1
+        }
+    }
+    .Ok(opts)
+}
+
+priv fn write_err(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("{\"error\":\"$msg\"}")
+}
+
+priv fn write_out(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(s) catch {
+        std.sys.IoError { .. } => {
+            write_err("stdout write failed")
+            return 1
+        },
+    }
+    0
+}
+
+priv fn normalize_cmd(raw: str, mut mode: HealthMode) -> str {
+    if (raw == "file" || raw == "symbol" || raw == "find" || raw == "search" || raw == "fn" || raw == "class") {
+        return "inspect"
+    }
+    if (raw == "rdeps") {
+        return "impact"
+    }
+    if (raw == "adventure") {
+        return "path"
+    }
+    if (raw == "cycles") {
+        mode = .Cycles
+        return "health"
+    }
+    if (raw == "lost") {
+        mode = .Dead
+        return "health"
+    }
+    if (raw == "smells") {
+        mode = .Smells
+        return "health"
+    }
+    if (raw == "init" || raw == "index") {
+        return "status"
+    }
+    raw.clone()
+}
+
+priv fn build_graph(root: str, no_cache: bool) -> CodeGraph needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let scan = load_or_refresh(root, no_cache)
+    let cached_res: Option<ResolvedProject> = if (!no_cache && scan.cache_hit && !scan.is_dirty && !scan.cache_path.is_empty()) {
+        load_resolved_cache(scan.cache_path, scan.manifest_sig)
+    } else {
+        .None
+    }
+    let resolved = match (cached_res) {
+        .Some(r) => r,
+        .None => {
+            let r = resolve_project(root, scan.files)
+            if (!scan.cache_path.is_empty()) {
+                let _ = try { save_resolved_cache(scan.cache_path, scan.manifest_sig, r)? }
+            }
+            r
+        },
+    }
+    build_code_graph(root, move scan, move resolved)
+}
+
+pub fn run_cli(opts: CliOpts) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+    if (opts.is_version) {
+        return write_out("dora 3.0.0\n")
+    }
+    if (opts.is_help || opts.cmd.is_empty()) {
+        return write_out(help_text())
+    }
+
+    let mode = opts.health_mode
+    let cmd = normalize_cmd(opts.cmd, mut mode)
+    let g = build_graph(opts.root, opts.no_cache)
+
+    if (cmd == "mcp") {
+        return run_mcp_stdio(move g)
+    }
+    if (cmd == "map") {
+        let res = query_map(g)
+        let out = match (opts.format) {
+            .Json => format_map_json(res),
+            .Text => format_map_text(res, opts.limit),
+        }
+        return write_out(out)
+    }
+    if (cmd == "ls") {
+        let dir = if (!opts.positionals.is_empty()) { opts.positionals[0].clone() } else { opts.dir.clone() }
+        let res = query_ls(g, dir)
+        let out = match (opts.format) {
+            .Json => format_ls_json(res),
+            .Text => format_ls_text(res, opts.limit),
+        }
+        return write_out(out)
+    }
+    if (cmd == "status") {
+        let res = query_status(g)
+        let out = match (opts.format) {
+            .Json => format_status_json(res),
+            .Text => format_status_text(res),
+        }
+        return write_out(out)
+    }
+    if (cmd == "inspect") {
+        if (opts.positionals.is_empty()) {
+            write_err("usage: dora inspect <file|symbol>")
+            return 1
+        }
+        let res = query_inspect(g, opts.positionals[0])
+        let out = match (opts.format) {
+            .Json => format_inspect_json(res),
+            .Text => format_inspect_text(res, opts.limit),
+        }
+        return write_out(out)
+    }
+    if (cmd == "refs") {
+        if (opts.positionals.is_empty()) {
+            write_err("usage: dora refs <symbol>")
+            return 1
+        }
+        let res = query_refs(g, opts.positionals[0])
+        let out = match (opts.format) {
+            .Json => format_refs_json(res),
+            .Text => format_refs_text(res, opts.limit),
+        }
+        return write_out(out)
+    }
+    if (cmd == "changes") {
+        let res = if (!opts.base_ref.is_empty()) {
+            query_impact_base(g, opts.base_ref, opts.depth)
+        } else if (!opts.positionals.is_empty()) {
+            query_impact_base(g, opts.positionals[0], opts.depth)
+        } else {
+            query_impact_diff(g, opts.depth)
+        }
+        let out = match (opts.format) {
+            .Json => format_impact_json(res),
+            .Text => format_impact_text(res, opts.limit),
+        }
+        return write_out(out)
+    }
+    if (cmd == "impact") {
+        let res = if (!opts.base_ref.is_empty()) {
+            query_impact_base(g, opts.base_ref, opts.depth)
+        } else if (opts.is_diff) {
+            query_impact_diff(g, opts.depth)
+        } else {
+            if (opts.positionals.is_empty()) {
+                write_err("usage: dora impact <file|symbol> | --diff | --base <ref>")
+                return 1
+            }
+            query_impact(g, opts.positionals[0], opts.depth)
+        }
+        let out = match (opts.format) {
+            .Json => format_impact_json(res),
+            .Text => format_impact_text(res, opts.limit),
+        }
+        return write_out(out)
+    }
+    if (cmd == "docs") {
+        let res = if (!opts.positionals.is_empty() && opts.positionals[0] == "search") {
+            if (opts.positionals.len() < 2) {
+                write_err("usage: dora docs search <term>")
+                return 1
+            }
+            query_docs_search(g, opts.positionals[1])
+        } else {
+            query_docs_list(g)
+        }
+        let out = match (opts.format) {
+            .Json => format_docs_json(res),
+            .Text => format_docs_text(res, opts.limit),
+        }
+        return write_out(out)
+    }
+    if (cmd == "deps") {
+        if (opts.positionals.is_empty()) {
+            write_err("usage: dora deps <file>")
+            return 1
+        }
+        let res = query_deps(g, opts.positionals[0], opts.depth)
+        let out = match (opts.format) {
+            .Json => format_deps_json(res),
+            .Text => format_deps_text(res, opts.limit),
+        }
+        return write_out(out)
+    }
+    if (cmd == "path") {
+        if (opts.positionals.len() < 2) {
+            write_err("usage: dora path <from> <to>")
+            return 1
+        }
+        let res = query_path(g, opts.positionals[0], opts.positionals[1])
+        let out = match (opts.format) {
+            .Json => format_path_json(res),
+            .Text => format_path_text(res),
+        }
+        return write_out(out)
+    }
+    if (cmd == "health") {
+        let res = query_health(g, mode)
+        let out = match (opts.format) {
+            .Json => format_health_json(res),
+            .Text => format_health_text(res, opts.limit),
+        }
+        return write_out(out)
+    }
+
+    write_err("unknown command: ${opts.cmd}")
+    1
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        match (parse_cli(args)) {
+            .Ok(opts) => run_cli(opts),
+            .Err(msg) => {
+                write_err(msg)
+                1
+            },
+        }
+    }
+}

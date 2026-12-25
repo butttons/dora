@@ -1,0 +1,177 @@
+---
+const platforms = [
+	{
+		id: "script",
+		label: "Install script",
+		mobileLabel: "Script",
+		copyText: "curl -fsSL https://dora-cli.dev/install.sh | sh",
+		lines: [
+			{ text: "curl -fsSL https://dora-cli.dev/install.sh | sh", tone: "code" },
+			{ text: "", tone: "blank" },
+			{ text: "# auto-detects macOS arm64, Linux x64, and Linux arm64", tone: "muted" },
+			{ text: "# then, in any repo", tone: "muted" },
+			{ text: "dora map", tone: "accent" },
+		],
+	},
+	{
+		id: "darwin-arm64",
+		label: "macOS arm64",
+		mobileLabel: "macOS",
+		copyText:
+			"curl -fsSL --create-dirs -o ~/.local/bin/dora https://github.com/butttons/dora/releases/latest/download/dora-darwin-arm64 && chmod +x ~/.local/bin/dora",
+		lines: [
+			{ text: "curl -fsSL --create-dirs -o ~/.local/bin/dora \\", tone: "code" },
+			{ text: "  https://github.com/butttons/dora/releases/latest/download/dora-darwin-arm64 \\", tone: "code" },
+			{ text: "  && chmod +x ~/.local/bin/dora", tone: "code" },
+			{ text: "", tone: "blank" },
+			{ text: "# then, in any repo", tone: "muted" },
+			{ text: "dora map", tone: "accent" },
+		],
+	},
+	{
+		id: "linux-x64",
+		label: "Linux x64",
+		mobileLabel: "Linux x64",
+		copyText:
+			"curl -fsSL --create-dirs -o ~/.local/bin/dora https://github.com/butttons/dora/releases/latest/download/dora-linux-x64 && chmod +x ~/.local/bin/dora",
+		lines: [
+			{ text: "curl -fsSL --create-dirs -o ~/.local/bin/dora \\", tone: "code" },
+			{ text: "  https://github.com/butttons/dora/releases/latest/download/dora-linux-x64 \\", tone: "code" },
+			{ text: "  && chmod +x ~/.local/bin/dora", tone: "code" },
+			{ text: "", tone: "blank" },
+			{ text: "# then, in any repo", tone: "muted" },
+			{ text: "dora map", tone: "accent" },
+		],
+	},
+	{
+		id: "linux-arm64",
+		label: "Linux arm64",
+		mobileLabel: "Linux arm64",
+		copyText:
+			"curl -fsSL --create-dirs -o ~/.local/bin/dora https://github.com/butttons/dora/releases/latest/download/dora-linux-arm64 && chmod +x ~/.local/bin/dora",
+		lines: [
+			{ text: "curl -fsSL --create-dirs -o ~/.local/bin/dora \\", tone: "code" },
+			{ text: "  https://github.com/butttons/dora/releases/latest/download/dora-linux-arm64 \\", tone: "code" },
+			{ text: "  && chmod +x ~/.local/bin/dora", tone: "code" },
+			{ text: "", tone: "blank" },
+			{ text: "# then, in any repo", tone: "muted" },
+			{ text: "dora map", tone: "accent" },
+		],
+	},
+	{
+		id: "source",
+		label: "Build from source",
+		mobileLabel: "Source",
+		copyText:
+			"git clone https://github.com/butttons/dora.git && cd dora && blood build -o dora && cp ./dora ~/.local/bin/dora",
+		lines: [
+			{ text: "git clone https://github.com/butttons/dora.git && cd dora", tone: "code" },
+			{ text: "blood build -o dora", tone: "code" },
+			{ text: "mkdir -p ~/.local/bin && cp ./dora ~/.local/bin/dora", tone: "code" },
+			{ text: "", tone: "blank" },
+			{ text: "# requires Blood 0.0.19+", tone: "muted" },
+			{ text: "dora --version", tone: "accent" },
+		],
+	},
+];
+---
+
+<div class="w-full max-w-[880px] overflow-hidden rounded-[var(--radius-lg)] border border-ring bg-hull">
+    <!-- Platform tabs -->
+    <div
+        class="flex h-[52px] items-center gap-5 overflow-x-auto border-b border-ring px-4 sm:gap-8 lg:h-14 lg:px-7"
+        role="tablist"
+        aria-label="Install method"
+    >
+        {platforms.map((platform, idx) => (
+            <button
+                type="button"
+                role="tab"
+                aria-selected={idx === 0 ? "true" : "false"}
+                data-install-tab={platform.id}
+                class:list={[
+                    "install-tab flex h-full shrink-0 cursor-pointer items-center border-b-2 text-[14px] font-semibold leading-5 transition-colors lg:text-[15px]",
+                    idx === 0
+                        ? "border-needle text-paper"
+                        : "border-transparent text-fog hover:text-paper",
+                ]}
+            >
+                <span class="hidden sm:inline">{platform.label}</span>
+                <span class="sm:hidden">{platform.mobileLabel}</span>
+            </button>
+        ))}
+    </div>
+
+    <!-- Command panes -->
+    {platforms.map((platform, idx) => (
+        <div
+            data-install-panel={platform.id}
+            role="tabpanel"
+            class:list={[
+                "install-panel flex-col items-stretch justify-between gap-5 p-4 lg:flex-row lg:items-start lg:p-7",
+                idx === 0 ? "flex" : "hidden",
+            ]}
+        >
+            <pre class="min-w-0 flex-1 overflow-x-auto font-mono text-[13px] leading-[26px] text-code lg:text-[14px] lg:leading-7"><code>{platform.lines.map((line) => {
+                if (line.tone === "blank") return "\n";
+                if (line.tone === "muted") return <span class="text-haze">{line.text + "\n"}</span>;
+                if (line.tone === "accent") return <span class="text-needle">{line.text}</span>;
+                return line.text + "\n";
+            })}</code></pre>
+
+            <button
+                type="button"
+                data-copy-text={platform.copyText}
+                class="copy-install-btn flex h-[46px] w-full shrink-0 cursor-pointer items-center justify-center rounded-[var(--radius-sm)] border border-border-strong px-4 text-[15px] font-semibold leading-5 text-paper transition-colors hover:border-needle hover:text-needle lg:h-10 lg:w-auto"
+            >
+                <span class="copy-label hidden lg:inline">Copy</span>
+                <span class="copy-label-mobile lg:hidden">Copy command</span>
+            </button>
+        </div>
+    ))}
+</div>
+
+<script>
+    const tabs = document.querySelectorAll<HTMLButtonElement>("[data-install-tab]");
+    const panels = document.querySelectorAll<HTMLElement>("[data-install-panel]");
+
+    tabs.forEach((tab) => {
+        tab.addEventListener("click", () => {
+            const target = tab.dataset.installTab;
+            tabs.forEach((t) => {
+                const active = t.dataset.installTab === target;
+                t.setAttribute("aria-selected", String(active));
+                t.classList.toggle("border-needle", active);
+                t.classList.toggle("text-paper", active);
+                t.classList.toggle("border-transparent", !active);
+                t.classList.toggle("text-fog", !active);
+            });
+            panels.forEach((p) => {
+                const active = p.dataset.installPanel === target;
+                p.classList.toggle("flex", active);
+                p.classList.toggle("hidden", !active);
+            });
+        });
+    });
+
+    document.querySelectorAll<HTMLButtonElement>(".copy-install-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+            const text = btn.dataset.copyText ?? "";
+            const desktopLabel = btn.querySelector(".copy-label");
+            const mobileLabel = btn.querySelector(".copy-label-mobile");
+            try {
+                await navigator.clipboard.writeText(text);
+                if (desktopLabel) desktopLabel.textContent = "Copied";
+                if (mobileLabel) mobileLabel.textContent = "Copied";
+                btn.classList.add("border-needle", "text-needle");
+                setTimeout(() => {
+                    if (desktopLabel) desktopLabel.textContent = "Copy";
+                    if (mobileLabel) mobileLabel.textContent = "Copy command";
+                    btn.classList.remove("border-needle", "text-needle");
+                }, 1800);
+            } catch {
+                // ignore clipboard failure
+            }
+        });
+    });
+</script>

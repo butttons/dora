@@ -1,270 +1,120 @@
-# dora - Code Context CLI for AI Agents
+# dora v3 - Zero-Config Codebase Graph CLI
 
-> Stop grepping. Query code structure instantly.
+> Stop grepping. Query code structure in 5–25 ms from a single ~1.9 MB Blood binary.
 
 ## Overview
 
-dora is a command-line tool that helps AI agents understand large codebases by querying SCIP (SCIP Code Intelligence Protocol) indexes. It converts SCIP protobuf indexes into an optimized SQLite database for instant code intelligence queries.
+dora v3 is a standalone codebase graph & query CLI written in Blood (`0.0.19+`). It replaces SCIP indexers, SQLite, Bun, and WASM tree-sitter with 10 built-in language extractors, monorepo import resolvers, and an atomic binary cache under `~/.cache/dora`.
 
-## Key Features
-
-- **Fast Queries**: Optimized SQLite database with denormalized fields for instant lookups
-- **SCIP Powered**: Built on SCIP protobuf indexes for accurate symbol information
-- **Symbol Search**: Find symbols, definitions, and references across your entire codebase
-- **Dependency Analysis**: Understand file dependencies, reverse dependencies, and impact analysis
-- **Architecture Queries**: Detect cycles, coupling, complexity, and architectural smells
-- **Custom Queries**: Write arbitrary SQL queries for advanced codebase analysis
+No `init`, no `index`, no per-repo `.dora/` database.
 
 ## Installation
 
-**Download Pre-built Binary:**
+Pre-built binaries (GitHub Releases):
 
 ```bash
 # macOS (ARM64)
-curl -L https://github.com/butttons/dora/releases/latest/download/dora-darwin-arm64 -o dora
-chmod +x dora
-sudo mv dora /usr/local/bin/
+curl -fsSL https://github.com/butttons/dora/releases/latest/download/dora-darwin-arm64 -o dora
+chmod +x dora && mkdir -p ~/.local/bin && mv dora ~/.local/bin/dora
 
-# macOS (Intel)
-curl -L https://github.com/butttons/dora/releases/latest/download/dora-darwin-x64 -o dora
-chmod +x dora
-sudo mv dora /usr/local/bin/
+# Linux (x64)
+curl -fsSL https://github.com/butttons/dora/releases/latest/download/dora-linux-x64 -o dora
+chmod +x dora && sudo mv dora /usr/local/bin/dora
 
-# Linux
-curl -L https://github.com/butttons/dora/releases/latest/download/dora-linux-x64 -o dora
-chmod +x dora
-sudo mv dora /usr/local/bin/
-
-# Windows
-# Download dora-windows-x64.exe from releases page and add to PATH
+# Linux (ARM64)
+curl -fsSL https://github.com/butttons/dora/releases/latest/download/dora-linux-arm64 -o dora
+chmod +x dora && sudo mv dora /usr/local/bin/dora
 ```
 
-**Install SCIP Indexer:**
-
-You'll need a SCIP indexer for your language. For TypeScript/JavaScript:
+Build from source (Blood `0.0.19+`):
 
 ```bash
-npm install -g @sourcegraph/scip-typescript
+git clone https://github.com/butttons/dora.git
+cd dora
+blood build -o dora
+mkdir -p ~/.local/bin && cp ./dora ~/.local/bin/dora
+dora --version
 ```
 
-For other languages, see https://github.com/sourcegraph/scip?tab=readme-ov-file#tools-using-scip
+## Commands
 
-## Quick Start
+- `dora map` — Overview: languages, packages, entrypoints, hubs
+- `dora ls [dir]` — Files and subdirs with symbol/dep/rdep counts
+- `dora inspect <target>` — File or symbol defs + 1-hop context
+- `dora refs <symbol>` — Defs + exact/likely prod and test references
+- `dora impact <target>` — Transitive reverse dependents (`--depth N`, `--diff`, `--base <ref>`)
+- `dora changes [ref]` — Impact of working tree changes, or merge-base diff against `<ref>` + dirty files
+- `dora deps <file>` — Forward dependencies (`--depth N`)
+- `dora path <from> <to>` — Shortest dependency path
+- `dora health [mode]` — `--cycles` | `--dead` | `--smells` | `--unresolved` (default)
+- `dora docs [search <q>]` — List indexed markdown docs or search across them
+- `dora status` — Cache and index stats
+- `dora mcp` — Run JSON-RPC 2.0 MCP server over stdio
 
-```bash
-dora init
-dora index
-dora symbol Logger
-```
+v2 compatibility aliases:
+- `file`, `symbol`, `find`, `search`, `fn`, `class` -> `inspect`
+- `rdeps` -> `impact`
+- `adventure` -> `path`
+- `cycles`, `lost`, `smells` -> `health`
+- `init`, `index` -> `status`
 
-## Claude Code Integration
+## Flags
 
-Add these files to enable auto-indexing and pre-approved permissions:
+- `--root DIR` — Repository root (default: `.`)
+- `--limit N` — Max list items (default: `25`)
+- `--depth N` — Traversal depth
+- `--dir P` / `--path P` — Directory for `ls`
+- `--diff` — Use dirty/untracked git files for `impact`
+- `--base REF` — Diff `git merge-base(REF, HEAD)..HEAD` + dirty files
+- `--cycles | --dead | --smells | --unresolved` — Health check mode
+- `--json` — JSON output format (default is terse text)
+- `--no-cache` — Bypass disk cache
+- `--version` / `--help`
 
-**1. Create `.claude/settings.json`:**
+Errors are written to stderr as `{"error":"..."}` with exit code `1`.
 
-```json
-{
-  "permissions": {
-    "allow": [
-      "Bash(dora:*)",
-      "Skill(dora)"
-    ]
-  },
-  "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "dora status 2>/dev/null && (dora index > /tmp/dora-index.log 2>&1 &) || echo 'dora not initialized. Run: dora init && dora index'"
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "(dora index > /tmp/dora-index.log 2>&1 &) || true"
-          }
-        ]
-      }
-    ]
-  }
-}
-```
+## Built-in Languages (10 + fallback)
 
-**2. (Optional) Add skill at `.claude/skills/dora/SKILL.md`:**
+- TypeScript / JavaScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) — workspace/tsconfig/jsconfig resolver
+- Rust (`.rs`) — `Cargo.toml` workspace resolver
+- Go (`.go`) — `go.mod` resolver
+- Python (`.py`) — `pyproject.toml` resolver
+- Swift (`.swift`)
+- Kotlin (`.kt`, `.kts`)
+- Blood (`.blood`)
+- Astro (`.astro`)
+- SQL (`.sql`)
+- Markdown (`.md`, `.mdx`)
+- Generic fallback tracks LOC, SLOC, and size for all other files.
 
-After running `dora init`, create a symlink:
+## Agent Skill (`SKILL.md`)
 
-```bash
-mkdir -p .claude/skills/dora
-ln -s ../../../.dora/docs/SKILL.md .claude/skills/dora/SKILL.md
-```
+1. Orient first: `dora map` (or `dora map --root <dir>`).
+2. Browse structure: `dora ls [dir]` for symbol, dep, and rdep counts.
+3. Inspect target: `dora inspect <file|symbol>` for defs and 1-hop context.
+4. Trace callers & refs: `dora refs <symbol>` (`exact` = import-verified, `likely` = name match; split prod vs test).
+5. Check blast radius before editing: `dora impact <file|symbol>`, `dora impact --diff`, or `dora changes [ref]`.
+6. Trace imports: `dora deps <file> --depth N` and `dora path <from> <to>`.
+7. Audit health: `dora health --cycles | --dead | --smells | --unresolved`.
+8. Do not assume `.dora/` exists; v3 caches automatically in `~/.cache/dora/`.
+9. Use `dora mcp` only when a host explicitly configures MCP over stdio.
 
-This enables the `/dora` command. View the skill file: https://github.com/butttons/dora/blob/main/src/templates/docs/SKILL.md
-
-**What you get:** Auto-indexing after each turn, pre-approved permissions, session startup checks.
+Full skill file: https://github.com/butttons/dora/blob/main/SKILL.md
 
 ## MCP Server
-
-dora can run as an MCP (Model Context Protocol) server for AI assistants:
-
-```bash
-dora mcp
-```
-
-**Claude Code:**
 
 ```bash
 claude mcp add --transport stdio dora -- dora mcp
 ```
 
-**Other MCP Clients:**
+Tools exposed: `map`, `ls`, `inspect`, `refs`, `impact`, `path`, `health`.
 
-```json
-{
-  "mcpServers": {
-    "dora": {
-      "type": "stdio",
-      "command": "dora",
-      "args": ["mcp"]
-    }
-  }
-}
-```
+## Caching Architecture
 
-All dora commands become available as MCP tools (dora_status, dora_map, dora_symbol, dora_file, etc.).
-
-## Commands
-
-### Setup
-- `dora init` - Initialize dora in your project
-- `dora index` - Index the codebase (supports --full, --skip-scip, --ignore <pattern>)
-- `dora status` - Check index health and statistics
-
-### Code Exploration
-- `dora map` - High-level overview: packages, files, symbols
-- `dora ls [dir]` - List files with metadata (supports --limit, --sort)
-- `dora symbol <query>` - Search for symbols (supports --kind, --limit)
-- `dora file <path>` - Analyze a specific file's symbols and dependencies
-- `dora refs <symbol>` - Find all references to a symbol
-
-### Documentation
-- `dora docs` - List all documentation files (supports --type for filtering by md/txt)
-- `dora docs search <query>` - Search through documentation content (supports --limit)
-- `dora docs show <path>` - Show document metadata and references (supports --content)
-
-### Dependencies
-- `dora deps <path>` - Show dependencies (supports --depth)
-- `dora rdeps <path>` - Show reverse dependencies (supports --depth)
-- `dora adventure <from> <to>` - Find shortest path between files
-- `dora exports <path>` - List exported symbols
-- `dora imports <path>` - Show file imports
-
-### Architecture Analysis
-- `dora cycles` - Find circular dependencies (supports --limit)
-- `dora coupling` - Find tightly coupled files (supports --threshold)
-- `dora complexity` - Show complexity metrics (supports --sort)
-- `dora treasure` - Find most referenced files and hub files
-- `dora lost` - Find potentially unused symbols (supports --limit)
-- `dora leaves` - Find leaf nodes (supports --max-dependents)
-
-### Advanced
-- `dora schema` - Show database schema for custom queries
-- `dora query "<sql>"` - Execute custom SQL queries (read-only)
-- `dora changes [ref]` - Show changed files and impact
-- `dora graph <path>` - Generate dependency graph data
-- `dora cookbook list` - Show existing cookbooks
-- `dora cookbook show [name]` - Show cookbook contents
-
-## Architecture & Philosophy
-
-### The Problem
-
-AI coding assistants struggle with large codebases. They can't read every file, it's too slow and exceeds token limits. Without context, they make uninformed changes that break dependencies, miss important patterns, and create architectural debt.
-
-Traditional approaches like vector search or AST parsing are either imprecise or too slow. What AI agents need is fast, accurate code intelligence; the ability to understand symbols, dependencies, and architecture without reading source code.
-
-### The Solution
-
-dora builds a queryable index of your codebase using SCIP (SCIP Code Intelligence Protocol). SCIP is a language-agnostic format for code navigation data, developed at Sourcegraph.
-
-Instead of using grep/find/glob or parsing syntax trees, dora converts SCIP indexes into an optimized SQLite database. This gives AI agents instant access to:
-
-- Symbol definitions and their locations
-- File dependencies and reverse dependencies
-- Symbol references across the entire codebase
-- Architectural metrics like coupling and complexity
-
-### Design Principles
-
-1. **Speed Over Everything**: AI agents need instant answers. dora uses denormalized SQLite tables with pre-computed aggregates. Queries that would normally require expensive JOINs and COUNTs run in milliseconds.
-
-2. **No Source Code in Database**: dora stores metadata only; symbol names, locations, dependencies. The actual source code stays in your files. This keeps the database small and queries fast. AI agents can use dora to find the right code, then read only what they need.
-
-3. **Incremental by Default**: dora only reindexes files that changed. On subsequent runs, it's 10-50x faster than a full rebuild. This makes it practical to keep indexes up-to-date without waiting.
-
-4. **Queryable, Not Opinionated**: Built-in commands cover common cases, but dora exposes the full SQLite database. AI agents can write custom SQL queries for advanced analysis. The schema is simple and well-documented.
-
-5. **JSON All the Way**: All output is valid JSON. No pretty-printing, no colors, no extra formatting. This makes dora trivial to integrate with AI agents, scripts, and other tools.
-
-### Performance Optimizations
-
-- **Denormalized Fields**: Pre-computed counts stored directly on rows: symbol_count, dependency_count, reference_count. No expensive aggregations at query time.
-- **Local Symbol Filtering**: Function parameters and closure variables are flagged as "local" and filtered by default. Reduces noise by ~20% in symbol searches.
-- **Indexed Lookups**: Strategic indexes on file_id, symbol_id, path, and kind enable instant filtering and joins.
-- **Single-Query References**: Symbol references use a single JOIN with GROUP_CONCAT. No N+1 queries, no multiple round-trips.
-
-## Use Cases
-
-- **Refactoring**: Find all references to a symbol before renaming it. Understand the impact of moving a file.
-- **Code Review**: Detect new circular dependencies. Flag files with high coupling or complexity.
-- **Onboarding**: Explore the codebase structure. Find entry points and understand dependencies.
-- **Dead Code Detection**: Find symbols with zero references. Identify unused exports and leaf files.
-- **AI-Assisted Development**: Give AI agents the context they need to make informed changes without reading every file.
-
-## Common Workflows
-
-### Initial Setup
-```bash
-dora init
-dora index
-```
-
-### Find and Understand Code
-```bash
-dora symbol AuthService
-dora file src/auth/service.ts
-dora refs validateToken
-```
-
-### Impact Analysis
-```bash
-dora rdeps src/types.ts --depth 2
-dora lost --limit 50
-```
-
-### Architecture Health
-```bash
-dora cycles
-dora coupling --threshold 10
-dora complexity --sort complexity
-```
-
-### Custom Analysis
-```bash
-dora query "SELECT kind, COUNT(*) FROM symbols GROUP BY kind"
-```
-
-## Output Format
-
-All commands output valid JSON to stdout. Errors are sent to stderr. This makes dora easy to integrate with AI agents and scripts.
+- Fact cache: `$XDG_CACHE_HOME/dora/<fnv1a64>.bin` (atomic write, incremental mtime/size refresh).
+- Resolution cache: sibling `.bin.res` keyed by manifest fingerprint (`package.json`, `pnpm-workspace.yaml`, `tsconfig*.json`, `jsconfig*.json`, `Cargo.toml`, `go.mod`, `pyproject.toml`, `package.blood`).
+- Skips `.git`, `node_modules`, `dist`, `target`, `.next`, `.expo`, `.wrangler`, `build`, `.turbo`, `.blood`, `.dora`.
 
 ---
 
-Built for AI agents. Open source.
-Built by Yash (https://butttons.dev)
+Built by Yash (https://butttons.dev) — https://github.com/butttons/dora

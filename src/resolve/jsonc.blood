@@ -1,0 +1,96 @@
+namespace dora
+
+priv fn is_jsonc_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+pub fn strip_jsonc(src: str) -> str {
+    let bytes = std.bytes.of_str(src)
+    let n = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let is_in_str = false
+    let is_escaped = false
+    let i: u64 = 0
+    while (i < n) {
+        let b = bytes[i]
+        if (is_in_str) {
+            out.push_byte(b)
+            if (is_escaped) {
+                is_escaped = false
+            } else if (b == '\\') {
+                is_escaped = true
+            } else if (b == '"') {
+                is_in_str = false
+            }
+            i += 1
+            continue
+        }
+        if (b == '"') {
+            is_in_str = true
+            out.push_byte(b)
+            i += 1
+            continue
+        }
+        if (b == '/' && i + 1 < n) {
+            let next = bytes[i + 1]
+            if (next == '/') {
+                i += 2
+                while (i < n && bytes[i] != '\n') {
+                    i += 1
+                }
+                continue
+            }
+            if (next == '*') {
+                i += 2
+                while (i + 1 < n && !(bytes[i] == '*' && bytes[i + 1] == '/')) {
+                    i += 1
+                }
+                if (i + 1 < n) {
+                    i += 2
+                } else {
+                    i = n
+                }
+                continue
+            }
+        }
+        if (b == ',') {
+            let j: u64 = i + 1
+            while (j < n) {
+                let c = bytes[j]
+                if (is_jsonc_ws(c)) {
+                    j += 1
+                    continue
+                }
+                if (c == '/' && j + 1 < n && bytes[j + 1] == '/') {
+                    j += 2
+                    while (j < n && bytes[j] != '\n') {
+                        j += 1
+                    }
+                    continue
+                }
+                if (c == '/' && j + 1 < n && bytes[j + 1] == '*') {
+                    j += 2
+                    while (j + 1 < n && !(bytes[j] == '*' && bytes[j + 1] == '/')) {
+                        j += 1
+                    }
+                    if (j + 1 < n) {
+                        j += 2
+                    } else {
+                        j = n
+                    }
+                    continue
+                }
+                break
+            }
+            if (j < n && (bytes[j] == '}' || bytes[j] == ']')) {
+                i += 1
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => src.clone(),
+    }
+}

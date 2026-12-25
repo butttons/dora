@@ -1,0 +1,201 @@
+namespace dora
+
+@derive(std.Eq, std.Show, Copy)
+pub enum HealthMode {
+    Cycles,
+    Dead,
+    Smells,
+    Unresolved,
+}
+
+@derive(std.Json)
+pub struct CycleEntry {
+    pub files: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct DeadDefEntry {
+    pub file: str,
+    pub name: str,
+    pub kind: str,
+    pub line: u64,
+}
+
+@derive(std.Json)
+pub struct SmellEntry {
+    pub file: str,
+    pub name: str,
+    pub line: u64,
+    pub complexity: u64,
+    pub lines: u64,
+    pub params: u64,
+    pub reason: str,
+}
+
+@derive(std.Json)
+pub struct UnresolvedEntry {
+    pub file: str,
+    pub line: u64,
+    pub specifier: str,
+}
+
+@derive(std.Json)
+pub struct HealthResult {
+    pub mode: str,
+    pub internal_resolved: u64,
+    pub internal_total: u64,
+    pub resolution_pct: f64,
+    pub cycles: Vec<CycleEntry>,
+    pub dead: Vec<DeadDefEntry>,
+    pub smells: Vec<SmellEntry>,
+    pub unresolved: Vec<UnresolvedEntry>,
+}
+
+priv fn health_mode_name(mode: HealthMode) -> str {
+    match (mode) {
+        .Cycles => "cycles",
+        .Dead => "dead",
+        .Smells => "smells",
+        .Unresolved => "unresolved",
+    }
+}
+
+pub fn query_health(g: CodeGraph, mode: HealthMode) -> HealthResult {
+    let internal_resolved = g.resolved.internal_resolved
+    let internal_total = g.resolved.internal_total
+    let resolution_pct = if (internal_total > 0) {
+        (internal_resolved.to_f64() * 100.0) / internal_total.to_f64()
+    } else {
+        100.0
+    }
+
+    let cycles: Vec<CycleEntry> = []
+    let dead: Vec<DeadDefEntry> = []
+    let smells: Vec<SmellEntry> = []
+    let unresolved: Vec<UnresolvedEntry> = []
+
+    match (mode) {
+        .Cycles => {
+            let n = g.files.len()
+            let cycle_graph: graph.DiGraph<u64, u64> = graph.DiGraph.new()
+            for i in 0..n {
+                let _: Option<graph.NodeId> = try { cycle_graph.add_node(i)? }
+            }
+            for e in g.resolved.edges {
+                if (e.is_mod_decl || e.from_idx >= n || e.to_idx >= n || e.from_idx == e.to_idx) {
+                    continue
+                }
+                let from_id = graph.NodeId.from_u32(e.from_idx.to_u32())
+                let to_id = graph.NodeId.from_u32(e.to_idx.to_u32())
+                let _: Option<graph.EdgeId> = try { cycle_graph.add_edge(from_id, to_id, 1)? }
+            }
+            let comps = cycle_graph.tarjan_scc()
+            for ci in 0..comps.len() {
+                let comp = comps.component(ci)
+                if (comp.len() > 1) {
+                    let cfiles: Vec<str> = []
+                    for nid in comp {
+                        cfiles.push(g.files[nid.index()].path.clone())
+                    }
+                    cfiles.sort_by { a, b => cmp_text(a, b) }
+                    cycles.push(CycleEntry { files: cfiles })
+                }
+            }
+            cycles.sort_by { a, b =>
+                if (a.files.len() > b.files.len()) { .Less }
+                else if (a.files.len() < b.files.len()) { .Greater }
+                else if (!a.files.is_empty() && !b.files.is_empty()) { cmp_text(a.files[0], b.files[0]) }
+                else { .Equal }
+            }
+        },
+        .Dead => {
+            for i in 0..g.files.len() {
+                let f = g.files[i]
+                if (is_test_path(f.path) || is_entrypoint_path(f.path)) {
+                    continue
+                }
+                for d in f.defs {
+                    if (!d.exported || d.kind == .Module || d.kind == .Impl || d.kind == .Heading) {
+                        continue
+                    }
+                    if (!has_cross_file_ref(g, i, d.name)) {
+                        dead.push(DeadDefEntry {
+                            file: f.path.clone(),
+                            name: d.name.clone(),
+                            kind: symbol_kind_name(d.kind),
+                            line: d.start_line,
+                        })
+                    }
+                }
+            }
+        },
+        .Smells => {
+            for f in g.files {
+                if (is_test_path(f.path)) {
+                    continue
+                }
+                for d in f.defs {
+                    if (d.kind != .Function && d.kind != .Method && d.kind != .ArrowFn && d.kind != .Component) {
+                        continue
+                    }
+                    let span = if (d.end_line >= d.start_line) { d.end_line - d.start_line + 1 } else { 1 }
+                    let reasons: Vec<str> = []
+                    if (d.complexity >= 10) {
+                        reasons.push("cc=${d.complexity}")
+                    }
+                    if (span >= 80) {
+                        reasons.push("lines=$span")
+                    }
+                    if (d.param_count >= 6) {
+                        reasons.push("params=${d.param_count}")
+                    }
+                    if (!reasons.is_empty()) {
+                        smells.push(SmellEntry {
+                            file: f.path.clone(),
+                            name: d.name.clone(),
+                            line: d.start_line,
+                            complexity: d.complexity,
+                            lines: span,
+                            params: d.param_count,
+                            reason: std.text.join(reasons, ","),
+                        })
+                    }
+                }
+            }
+            smells.sort_by { a, b =>
+                if (a.complexity > b.complexity) { .Less }
+                else if (a.complexity < b.complexity) { .Greater }
+                else if (a.lines > b.lines) { .Less }
+                else if (a.lines < b.lines) { .Greater }
+                else { cmp_text(a.file, b.file) }
+            }
+        },
+        .Unresolved => {
+            for u in g.resolved.unresolved_internal {
+                unresolved.push(UnresolvedEntry {
+                    file: u.file.clone(),
+                    line: u.line,
+                    specifier: u.specifier.clone(),
+                })
+            }
+            unresolved.sort_by { a, b =>
+                let c = cmp_text(a.file, b.file)
+                if (c != .Equal) { c }
+                else if (a.line < b.line) { .Less }
+                else if (a.line > b.line) { .Greater }
+                else { cmp_text(a.specifier, b.specifier) }
+            }
+        },
+    }
+
+    HealthResult {
+        mode: health_mode_name(mode),
+        internal_resolved: internal_resolved,
+        internal_total: internal_total,
+        resolution_pct: resolution_pct,
+        cycles: cycles,
+        dead: dead,
+        smells: smells,
+        unresolved: unresolved,
+    }
+}

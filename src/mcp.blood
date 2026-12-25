@@ -1,0 +1,225 @@
+namespace dora
+
+@derive(std.Json)
+priv struct McpTextContent {
+    pub r#type: str,
+    pub text: str,
+}
+
+@derive(std.Json)
+priv struct McpToolResult {
+    pub content: Vec<McpTextContent>,
+}
+
+pub struct McpHandler {
+    pub graph: CodeGraph,
+}
+
+priv fn mcp_parse_health_mode(raw: str) -> HealthMode {
+    if (raw == "cycles") { .Cycles }
+    else if (raw == "dead") { .Dead }
+    else if (raw == "smells") { .Smells }
+    else { .Unresolved }
+}
+
+priv fn mcp_dispatch_tool(g: CodeGraph, name: str, args_cur: Option<std.json.Cursor>) -> str fails { jsonrpc.RpcError } {
+    let limit: u64 = 25
+    let depth: u64 = 0
+    let target = ""
+    let dir = "."
+    let from_t = ""
+    let to_t = ""
+    let mode_s = "unresolved"
+    let is_diff = false
+
+    if (args_cur is .Some(ac)) {
+        let lim_opt = ac.opt_u64("limit") catch { std.json.Bad { .. } => .None }
+        if lim_opt is .Some(v) {
+            limit = v
+        }
+        let dep_opt = ac.opt_u64("depth") catch { std.json.Bad { .. } => .None }
+        if dep_opt is .Some(v) {
+            depth = v
+        }
+        let tgt_opt = ac.opt_str("target") catch { std.json.Bad { .. } => .None }
+        if tgt_opt is .Some(v) {
+            target = v
+        }
+        if (target.is_empty()) {
+            let sym_opt = ac.opt_str("symbol") catch { std.json.Bad { .. } => .None }
+            if sym_opt is .Some(v) {
+                target = v
+            }
+        }
+        if (target.is_empty()) {
+            let f_opt = ac.opt_str("file") catch { std.json.Bad { .. } => .None }
+            if f_opt is .Some(v) {
+                target = v
+            }
+        }
+        let dir_opt = ac.opt_str("dir") catch { std.json.Bad { .. } => .None }
+        let path_opt = ac.opt_str("path") catch { std.json.Bad { .. } => .None }
+        if dir_opt is .Some(v) {
+            dir = v
+        } else if path_opt is .Some(v) {
+            dir = v
+        }
+        let from_opt = ac.opt_str("from") catch { std.json.Bad { .. } => .None }
+        if from_opt is .Some(v) {
+            from_t = v
+        }
+        let to_opt = ac.opt_str("to") catch { std.json.Bad { .. } => .None }
+        if to_opt is .Some(v) {
+            to_t = v
+        }
+        let mode_opt = ac.opt_str("mode") catch { std.json.Bad { .. } => .None }
+        if mode_opt is .Some(v) {
+            mode_s = v
+        }
+        let diff_opt = ac.opt_bool("diff") catch { std.json.Bad { .. } => .None }
+        if diff_opt is .Some(v) {
+            is_diff = v
+        }
+    }
+
+    if (name == "map") {
+        return format_map_text(query_map(g), limit)
+    }
+    if (name == "ls") {
+        return format_ls_text(query_ls(g, dir), limit)
+    }
+    if (name == "inspect") {
+        return format_inspect_text(query_inspect(g, target), limit)
+    }
+    if (name == "refs") {
+        return format_refs_text(query_refs(g, target), limit)
+    }
+    if (name == "impact") {
+        if (is_diff) {
+            return format_impact_text(query_impact(g, target, depth), limit)
+        }
+        return format_impact_text(query_impact(g, target, depth), limit)
+    }
+    if (name == "path") {
+        return format_path_text(query_path(g, from_t, to_t))
+    }
+    if (name == "health") {
+        return format_health_text(query_health(g, mcp_parse_health_mode(mode_s)), limit)
+    }
+    fail jsonrpc.RpcError {
+        code: jsonrpc.ERR_METHOD_NOT_FOUND,
+        message: "unknown tool: $name",
+    }
+}
+
+priv const MCP_TOOLS_JSON: str = r#"{"tools":[{"name":"map","description":"Codebase overview: languages, packages, entrypoints, hubs","inputSchema":{"type":"object","properties":{"limit":{"type":"number"}}}},{"name":"ls","description":"List files and immediate subdirectories with symbol/dep/rdep counts","inputSchema":{"type":"object","properties":{"dir":{"type":"string"},"limit":{"type":"number"}}}},{"name":"inspect","description":"Inspect a file path or symbol name with defs and 1-hop context","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"limit":{"type":"number"}},"required":["target"]}},{"name":"refs","description":"Find exact and likely prod/test references to a symbol","inputSchema":{"type":"object","properties":{"symbol":{"type":"string"},"limit":{"type":"number"}},"required":["symbol"]}},{"name":"impact","description":"Transitive reverse-dependent blast radius for a file or symbol","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"depth":{"type":"number"},"limit":{"type":"number"}},"required":["target"]}},{"name":"path","description":"Shortest dependency path between two files","inputSchema":{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"}},"required":["from","to"]}},{"name":"health","description":"Code health checks: cycles, dead, smells, unresolved","inputSchema":{"type":"object","properties":{"mode":{"type":"string"},"limit":{"type":"number"}}}}]}"#
+
+impl jsonrpc.Handler for McpHandler {
+    fn call(mut h: McpHandler, req: jsonrpc.RequestView, mut out: jsonrpc.ResultWriter) fails { jsonrpc.RpcError } {
+        let method = std.text.from_utf8_slice(req.method_raw) catch {
+            std.Malformed { .. } => fail jsonrpc.RpcError {
+                code: jsonrpc.ERR_INVALID_REQUEST,
+                message: "invalid utf-8 method",
+            },
+        }
+        if (method == "initialize") {
+            let init_json = r#"{"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"dora","version":"3.0.0"}}"#
+            out.raw(init_json) catch {
+                jsonrpc.Error { .. } => fail jsonrpc.RpcError {
+                    code: jsonrpc.ERR_INTERNAL_ERROR,
+                    message: "failed to encode initialize",
+                },
+            }
+            return
+        }
+        if (method == "tools/list") {
+            out.raw(MCP_TOOLS_JSON) catch {
+                jsonrpc.Error { .. } => fail jsonrpc.RpcError {
+                    code: jsonrpc.ERR_INTERNAL_ERROR,
+                    message: "failed to encode tools/list",
+                },
+            }
+            return
+        }
+        if (method == "tools/call") {
+            if (!req.has_params) {
+                fail jsonrpc.RpcError {
+                    code: jsonrpc.ERR_INVALID_PARAMS,
+                    message: "missing params",
+                }
+            }
+            let cur = std.json.Cursor.new(req.params_raw)
+            let name = cur.opt_str("name") catch {
+                std.json.Bad { .. } => fail jsonrpc.RpcError {
+                    code: jsonrpc.ERR_INVALID_PARAMS,
+                    message: "invalid params",
+                },
+            } ?? ""
+            if (name.is_empty()) {
+                fail jsonrpc.RpcError {
+                    code: jsonrpc.ERR_INVALID_PARAMS,
+                    message: "missing tool name",
+                }
+            }
+            let args_cur = cur.opt_field("arguments") catch {
+                std.json.Bad { .. } => .None,
+            }
+            let text = mcp_dispatch_tool(h.graph, name, args_cur)?
+            let res = McpToolResult {
+                content: [McpTextContent {
+                    r#type: "text",
+                    text: text,
+                }],
+            }
+            out.value<McpToolResult>(res)
+            return
+        }
+        fail jsonrpc.RpcError {
+            code: jsonrpc.ERR_METHOD_NOT_FOUND,
+            message: "method not found: $method",
+        }
+    }
+
+    fn notify(mut h: McpHandler, req: jsonrpc.RequestView) {
+        let _ = h.graph.root.len()
+        let _ = req
+    }
+}
+
+pub fn run_mcp_stdio(move g: CodeGraph) -> u8 needs { std.sys.Stdio } {
+    let server = jsonrpc.Server.new<McpHandler>(McpHandler { graph: g })
+    let raw_in = std.bytes.Bytes.new()
+    try {
+        while (std.sys.Stdio.read_in(mut raw_in)? > 0) {}
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("{\"error\":\"stdin read failed\"}")
+            return 1
+        },
+    }
+    let text = raw_in.to_str() catch {
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("{\"error\":\"stdin invalid utf-8\"}")
+            return 1
+        },
+    }
+    for line in text.lines() {
+        let trimmed = line.trim()
+        if (trimmed.is_empty()) {
+            continue
+        }
+        let resp = server.handle_str(trimmed)
+        if (resp is .Some(out)) {
+            try {
+                std.sys.Stdio.write_out(out)?
+                std.sys.Stdio.write_out("\n")?
+            } catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("{\"error\":\"stdout write failed\"}")
+                    return 1
+                },
+            }
+        }
+    }
+    0
+}

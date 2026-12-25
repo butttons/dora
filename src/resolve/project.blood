@@ -1,0 +1,208 @@
+namespace dora
+
+pub struct ResolvedEdge {
+    pub from_idx: u64,
+    pub to_idx: u64,
+    pub specifier: str,
+    pub names: Vec<str>,
+    pub is_reexport: bool,
+    pub is_star: bool,
+    pub is_mod_decl: bool,
+    pub line: u64,
+}
+
+pub struct UnresolvedImport {
+    pub file: str,
+    pub specifier: str,
+    pub line: u64,
+}
+
+pub struct ResolvedProject {
+    pub edges: Vec<ResolvedEdge>,
+    pub unresolved_internal: Vec<UnresolvedImport>,
+    pub internal_total: u64,
+    pub internal_resolved: u64,
+    pub external_count: u64,
+    pub workspace_packages: Vec<str>,
+}
+
+priv fn clone_strs(items: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in items {
+        out.push(s.clone())
+    }
+    out
+}
+
+priv fn file_abs_path(norm_root: str, p: str) -> str {
+    let np = norm_path(p)
+    if (np.starts_with("/") || norm_root.is_empty() || norm_root == ".") {
+        np
+    } else {
+        join_norm(norm_root, np)
+    }
+}
+
+pub fn resolve_project(root: str, files: [FileFacts]) -> ResolvedProject needs { std.sys.Fs } {
+    let norm_root = norm_path(root)
+    let file_by_path: Map<str, u64> = Map.new()
+    let abs_paths: Vec<str> = Vec.with_capacity(files.len())
+    for i in 0..files.len() {
+        let p = file_abs_path(norm_root, files[i].path)
+        file_by_path.insert(p.clone(), i)
+        abs_paths.push(p)
+    }
+
+    let ts_res = build_ts_resolver(norm_root, files, file_by_path)
+    let rust_res = build_rust_resolver(norm_root, file_by_path)
+    let go_res = build_go_resolver(norm_root, files)
+    let py_res = build_py_resolver(norm_root, file_by_path)
+
+    let workspace_packages: Vec<str> = []
+    for p in ts_res.packages {
+        workspace_packages.push(p.name.clone())
+    }
+    for c in rust_res.crates {
+        workspace_packages.push(c.name.clone())
+    }
+    for m in go_res.modules {
+        workspace_packages.push(m.path.clone())
+    }
+
+    let edges: Vec<ResolvedEdge> = []
+    let unresolved_internal: Vec<UnresolvedImport> = []
+    let internal_total: u64 = 0
+    let internal_resolved: u64 = 0
+    let external_count: u64 = 0
+
+    for i in 0..files.len() {
+        let f = files[i]
+        let abs_p = abs_paths[i]
+        let lang = f.lang
+        for im in f.imports {
+            let outcome = if (is_js_family(lang)) {
+                resolve_ts_import(ts_res, abs_p, im.specifier)
+            } else if (lang == .Rust) {
+                resolve_rust_import(rust_res, abs_p, im.specifier)
+            } else if (lang == .Go) {
+                resolve_go_import(go_res, im.specifier)
+            } else if (lang == .Python) {
+                resolve_py_import(py_res, abs_p, im.specifier)
+            } else {
+                ResolveOutcome { status: .External, target_idx: 0 }
+            }
+            match (outcome.status) {
+                .Resolved => {
+                    internal_total += 1
+                    internal_resolved += 1
+                    edges.push(ResolvedEdge {
+                        from_idx: i,
+                        to_idx: outcome.target_idx,
+                        specifier: im.specifier.clone(),
+                        names: clone_strs(im.names),
+                        is_reexport: im.is_reexport,
+                        is_star: im.is_star,
+                        is_mod_decl: im.is_mod_decl,
+                        line: im.line,
+                    })
+                },
+                .UnresolvedInternal => {
+                    internal_total += 1
+                    unresolved_internal.push(UnresolvedImport {
+                        file: f.path.clone(),
+                        specifier: im.specifier.clone(),
+                        line: im.line,
+                    })
+                },
+                .External => {
+                    external_count += 1
+                },
+            }
+        }
+    }
+
+    ResolvedProject {
+        edges: edges,
+        unresolved_internal: unresolved_internal,
+        internal_total: internal_total,
+        internal_resolved: internal_resolved,
+        external_count: external_count,
+        workspace_packages: workspace_packages,
+    }
+}
+
+priv fn find_def_idx(defs: [SymbolDef], sym_name: str) -> Option<u64> {
+    let fallback: Option<u64> = .None
+    for i in 0..defs.len() {
+        if (defs[i].name == sym_name) {
+            if (defs[i].exported) {
+                return .Some(i)
+            }
+            if (fallback.is_none()) {
+                fallback = .Some(i)
+            }
+        }
+    }
+    fallback
+}
+
+priv fn edge_carries_symbol(edge: ResolvedEdge, sym_name: str) -> bool {
+    if (edge.is_star) {
+        return true
+    }
+    for n in edge.names {
+        if (n == sym_name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn trace_origin_dfs(
+    files: [FileFacts],
+    edges: [ResolvedEdge],
+    cur_idx: u64,
+    sym_name: str,
+    depth: u64,
+    mut visited: Set<u64>,
+) -> Option<(u64, u64)> {
+    if (cur_idx >= files.len() || depth > 8) {
+        return .None
+    }
+    if (!visited.insert(cur_idx)) {
+        return .None
+    }
+    if (find_def_idx(files[cur_idx].defs, sym_name) is .Some(def_idx)) {
+        return .Some((cur_idx, def_idx))
+    }
+    for e in edges {
+        if (e.from_idx != cur_idx) {
+            continue
+        }
+        let is_hop_allowed = if (depth == 0) {
+            e.is_reexport || e.is_star || edge_carries_symbol(e, sym_name)
+        } else {
+            e.is_reexport || e.is_star
+        }
+        if (!is_hop_allowed) {
+            continue
+        }
+        if (!edge_carries_symbol(e, sym_name)) {
+            continue
+        }
+        if (trace_origin_dfs(files, edges, e.to_idx, sym_name, depth + 1, mut visited) is .Some(found)) {
+            return .Some(found)
+        }
+    }
+    .None
+}
+
+pub fn trace_symbol_origin(
+    files: [FileFacts],
+    resolved: ResolvedProject,
+    start_file_idx: u64,
+    sym_name: str,
+) -> Option<(u64, u64)> {
+    let visited: Set<u64> = Set.new()
+    trace_origin_dfs(files, resolved.edges, start_file_idx, sym_name, 0, mut visited)
+}

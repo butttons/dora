@@ -1,0 +1,74 @@
+namespace dora
+
+pub fn extract_sql(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
+    let n = toks.len()
+    let defs: Vec<SymbolDef> = []
+    let imports: Vec<ImportEntry> = []
+    let refs: Vec<RefSite> = []
+    let i: u64 = 0
+
+    while (i < n) {
+        let t = toks[i]
+        if (tok_is_ci(src, t, "CREATE")) {
+            let start_line = t.line
+            let p = i + 1
+            if (p + 1 < n && tok_is_ci(src, toks[p], "OR") && tok_is_ci(src, toks[p + 1], "REPLACE")) {
+                p += 2
+            }
+            if (p < n && (tok_is_ci(src, toks[p], "TEMP") || tok_is_ci(src, toks[p], "TEMPORARY") || tok_is_ci(src, toks[p], "UNIQUE") || tok_is_ci(src, toks[p], "VIRTUAL"))) {
+                p += 1
+            }
+            if (p < n) {
+                let sk_opt: Option<SymbolKind> = if (tok_is_ci(src, toks[p], "TABLE")) { .Some(.Table) }
+                    else if (tok_is_ci(src, toks[p], "VIEW")) { .Some(.View) }
+                    else if (tok_is_ci(src, toks[p], "INDEX")) { .Some(.Index) }
+                    else if (tok_is_ci(src, toks[p], "TRIGGER")) { .Some(.Trigger) }
+                    else if (tok_is_ci(src, toks[p], "FUNCTION")) { .Some(.Function) }
+                    else { .None }
+                if (sk_opt is .Some(sk)) {
+                    p += 1
+                    if (p + 2 < n && tok_is_ci(src, toks[p], "IF") && tok_is_ci(src, toks[p + 1], "NOT") && tok_is_ci(src, toks[p + 2], "EXISTS")) {
+                        p += 3
+                    }
+                    if (p < n) {
+                        let name = ""
+                        if (toks[p].kind == .Str) {
+                            name = unquote_str(src, toks[p])
+                        } else if (toks[p].kind == .Ident) {
+                            name = tok_text(src, toks[p])
+                            if (p + 2 < n && toks[p + 1].kind == .Dot && toks[p + 2].kind == .Ident) {
+                                name.push(".")
+                                name.push(tok_text(src, toks[p + 2]))
+                                p += 2
+                            }
+                        }
+                        if (!name.is_empty()) {
+                            let q = p + 1
+                            let end_line = start_line
+                            while (q < n && toks[q].kind != .Semi) {
+                                end_line = toks[q].line
+                                q += 1
+                            }
+                            defs.push(SymbolDef {
+                                name: name,
+                                kind: sk,
+                                exported: true,
+                                start_line: start_line,
+                                end_line: end_line,
+                                signature: line_slice(src, start_line),
+                                enclosing: "",
+                                complexity: 1,
+                                param_count: 0,
+                            })
+                            i = q + 1
+                            continue
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+
+    (defs, imports, refs)
+}

@@ -1,0 +1,141 @@
+namespace dora
+
+pub struct GoModule {
+    pub path: str,
+    pub dir: str,
+}
+
+pub struct GoResolver {
+    pub root: str,
+    pub modules: Vec<GoModule>,
+    pub dir_to_file: Map<str, u64>,
+}
+
+priv fn go_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(res)
+}
+
+priv fn parse_go_mod(mod_path: str, dir: str) -> Option<GoModule> needs { std.sys.Fs } {
+    let .Some(text) = go_read_text_opt(mod_path) else { return .None }
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if (line.starts_with("module ")) {
+            let mod_name = line[7..line.len()].trim()
+            if (mod_name.starts_with("\"") && mod_name.ends_with("\"") && mod_name.len() >= 2) {
+                mod_name = mod_name[1..mod_name.len() - 1].clone()
+            }
+            if (!mod_name.is_empty()) {
+                return .Some(GoModule { path: mod_name, dir: dir.clone() })
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_go_work_dirs(work_path: str, root: str) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    let .Some(text) = go_read_text_opt(work_path) else { return dirs }
+    let in_use = false
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if (line.is_empty() || line.starts_with("//")) {
+            continue
+        }
+        if (line.starts_with("use (")) {
+            in_use = true
+            continue
+        }
+        if (in_use) {
+            if (line == ")") {
+                in_use = false
+                continue
+            }
+            let d = line.replace("\"", "")
+            if (!d.is_empty()) {
+                dirs.push(join_norm(root, d))
+            }
+            continue
+        }
+        if (line.starts_with("use ")) {
+            let d = line[4..line.len()].trim().replace("\"", "")
+            if (!d.is_empty()) {
+                dirs.push(join_norm(root, d))
+            }
+        }
+    }
+    dirs
+}
+
+pub fn build_go_resolver(root: str, files: [FileFacts]) -> GoResolver needs { std.sys.Fs } {
+    let norm_root = norm_path(root)
+    let modules: Vec<GoModule> = []
+    let seen_mod_dirs: Set<str> = Set.new()
+    let work_path = join_norm(norm_root, "go.work")
+    let work_dirs = parse_go_work_dirs(work_path, norm_root)
+    for wd in work_dirs {
+        let mp = join_norm(wd, "go.mod")
+        if (parse_go_mod(mp, wd) is .Some(gm)) {
+            if (seen_mod_dirs.insert(gm.dir.clone())) {
+                modules.push(gm)
+            }
+        }
+    }
+    let root_mod = join_norm(norm_root, "go.mod")
+    if (parse_go_mod(root_mod, norm_root) is .Some(gm)) {
+        if (seen_mod_dirs.insert(gm.dir.clone())) {
+            modules.push(gm)
+        }
+    }
+    let dir_to_file: Map<str, u64> = Map.new()
+    for i in 0..files.len() {
+        let f = files[i]
+        if (f.lang != .Go) {
+            continue
+        }
+        let d = dir_of(norm_path(f.path))
+        let is_test = f.path.ends_with("_test.go")
+        if (!dir_to_file.contains(d)) {
+            dir_to_file.insert(d, i)
+        } else if (!is_test) {
+            if (dir_to_file.lookup(d) is .Some(prev_idx)) {
+                if (files[prev_idx].path.ends_with("_test.go")) {
+                    dir_to_file.insert(d, i)
+                }
+            }
+        }
+    }
+    GoResolver {
+        root: norm_root,
+        modules: modules,
+        dir_to_file: dir_to_file,
+    }
+}
+
+pub fn resolve_go_import(res: GoResolver, raw_spec: str) -> ResolveOutcome {
+    let spec = raw_spec.trim()
+    if (spec.is_empty()) {
+        return ResolveOutcome { status: .External, target_idx: 0 }
+    }
+    for m in res.modules {
+        if (spec == m.path) {
+            if (res.dir_to_file.lookup(m.dir) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+            return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+        }
+        let prefix = "${m.path}/"
+        if (spec.starts_with(prefix)) {
+            let sub = spec[prefix.len()..spec.len()].clone()
+            let target_dir = join_norm(m.dir, sub)
+            if (res.dir_to_file.lookup(target_dir) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+            return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+        }
+    }
+    ResolveOutcome { status: .External, target_idx: 0 }
+}

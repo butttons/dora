@@ -1,0 +1,230 @@
+namespace dora
+
+pub struct ScanSummary {
+    pub files: Vec<FileFacts>,
+    pub total_files: u64,
+    pub reparsed: u64,
+    pub cached: u64,
+    pub cache_path: str,
+    pub cache_hit: bool,
+    pub manifest_sig: str,
+    pub is_dirty: bool,
+}
+
+priv fn is_manifest_name(rel: str) -> bool {
+    let base = basename_of(rel)
+    base == "package.json" ||
+    base == "pnpm-workspace.yaml" ||
+    base == "Cargo.toml" ||
+    base == "go.mod" ||
+    base == "pyproject.toml" ||
+    base == "package.blood" ||
+    ((base.starts_with("tsconfig") || base.starts_with("jsconfig")) && base.ends_with(".json"))
+}
+
+priv struct DiscoveredFile {
+    pub abs_path: str,
+    pub rel_path: str,
+    pub mtime_ns: u64,
+    pub size: u64,
+}
+
+priv fn is_skipped_dir(seg: str) -> bool {
+    seg == ".git" ||
+    seg == "node_modules" ||
+    seg == "dist" ||
+    seg == "target" ||
+    seg == ".next" ||
+    seg == ".expo" ||
+    seg == ".wrangler" ||
+    seg == "build" ||
+    seg == ".turbo" ||
+    seg == ".blood" ||
+    seg == ".dora"
+}
+
+priv fn should_skip_rel(rel: str) -> bool {
+    let n = rel.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if (rel.byte(i) == 47) {
+            if (i > start && is_skipped_dir(rel[start..i])) {
+                return true
+            }
+            start = i + 1
+        }
+    }
+    false
+}
+
+priv fn cmp_str(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let m = if (al < bl) { al } else { bl }
+    for i in 0..m {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if (ab < bb) { return .Less }
+        if (ab > bb) { return .Greater }
+    }
+    if (al < bl) { return .Less }
+    if (al > bl) { return .Greater }
+    .Equal
+}
+
+pub fn load_or_refresh(root: str, no_cache: bool) -> ScanSummary needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let opts = walk.Options.new([root.clone()])
+    let w = walk.Walk.new(opts)
+    let discovered: Vec<DiscoveredFile> = []
+    let manifest_entries: Vec<str> = []
+    loop {
+        match (w.next()) {
+            .Some(entry) => {
+                if (entry.kind != .File) {
+                    continue
+                }
+                if (should_skip_rel(entry.rel)) {
+                    continue
+                }
+                if (is_manifest_name(entry.rel)) {
+                    let st = std.sys.Fs.stat(entry.path) catch {
+                        std.sys.IoError { .. } => { continue },
+                    }
+                    let mtime_ns: u64 = if (st.modified.ns < 0) { 0 } else { st.modified.ns.to_u64() }
+                    manifest_entries.push("${entry.rel}:${mtime_ns}:${st.len}")
+                    continue
+                }
+                if (detect_lang(entry.rel) == .Unknown) {
+                    continue
+                }
+                let st = std.sys.Fs.stat(entry.path) catch {
+                    std.sys.IoError { .. } => { continue },
+                }
+                let mtime_ns: u64 = if (st.modified.ns < 0) { 0 } else { st.modified.ns.to_u64() }
+                discovered.push(DiscoveredFile {
+                    abs_path: entry.path,
+                    rel_path: entry.rel,
+                    mtime_ns: mtime_ns,
+                    size: st.len,
+                })
+            },
+            .None => break,
+        }
+    }
+
+    let cache_path_opt: Option<str> = try { cache_path_for(root)? }
+    let cache_path = cache_path_opt ?? ""
+    let loaded: Option<Vec<FileFacts>> = if (no_cache || cache_path.is_empty()) {
+        .None
+    } else {
+        load_cache(cache_path)
+    }
+    let cache_hit = loaded.is_some()
+    let cache_slots: Vec<Option<FileFacts>> = []
+    let cache_index: Map<str, u64> = Map.new()
+    match (loaded) {
+        .Some(prev_files) => {
+            for i in 0..prev_files.len() {
+                let f = std.mem.replace(mut prev_files[i], FileFacts {
+                    path: "",
+                    lang: .Unknown,
+                    mtime_ns: 0,
+                    size: 0,
+                    loc: 0,
+                    sloc: 0,
+                    defs: [],
+                    imports: [],
+                    refs: [],
+                })
+                let idx = cache_slots.len()
+                cache_index.insert(f.path.clone(), idx)
+                cache_slots.push(.Some(f))
+            }
+        },
+        .None => {},
+    }
+
+    let kept_indices: Vec<u64> = []
+    let dirty: Vec<DiscoveredFile> = []
+    for df in discovered {
+        let is_cached = false
+        match (cache_index.lookup(df.rel_path)) {
+            .Some(idx) => {
+                match (cache_slots.get_view(idx)) {
+                    .Some(slot_view) => {
+                        match (slot_view) {
+                            .Some(cf) => {
+                                if (cf.mtime_ns == df.mtime_ns && cf.size == df.size) {
+                                    kept_indices.push(idx)
+                                    is_cached = true
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            },
+            .None => {},
+        }
+        if (!is_cached) {
+            dirty.push(DiscoveredFile {
+                abs_path: df.abs_path.clone(),
+                rel_path: df.rel_path.clone(),
+                mtime_ns: df.mtime_ns,
+                size: df.size,
+            })
+        }
+    }
+
+    let parsed_opts: Vec<Option<FileFacts>> = if (dirty.is_empty()) {
+        []
+    } else {
+        std.tasks.par_map(dirty) { df =>
+            let src = std.sys.Fs.read_text(df.abs_path) catch {
+                std.sys.IoError { .. } => { return .None },
+                std.Malformed { .. } => { return .None },
+            }
+            .Some(extract_file(df.rel_path, src, df.mtime_ns))
+        }
+    }
+
+    let cached_count = kept_indices.len()
+    let had_deleted = cached_count != cache_slots.len()
+    let merged: Vec<FileFacts> = Vec.with_capacity(cached_count + parsed_opts.len())
+    for idx in kept_indices {
+        let taken = std.mem.replace(mut cache_slots[idx], .None)
+        if (taken is .Some(cf)) {
+            merged.push(cf)
+        }
+    }
+    let reparsed_count: u64 = 0
+    for i in 0..parsed_opts.len() {
+        let taken = std.mem.replace(mut parsed_opts[i], .None)
+        if (taken is .Some(nf)) {
+            merged.push(nf)
+            reparsed_count += 1
+        }
+    }
+    merged.sort_by { a, b => cmp_str(a.path, b.path) }
+
+    let need_save = !cache_hit || reparsed_count > 0 || had_deleted
+    if (need_save && !cache_path.is_empty()) {
+        let _ = try { save_cache(cache_path, merged)? }
+    }
+
+    manifest_entries.sort_by { a, b => cmp_str(a, b) }
+    let manifest_sig = hex_fnv1a64(std.text.join(manifest_entries, "\n"))
+
+    let total = merged.len()
+    ScanSummary {
+        files: merged,
+        total_files: total,
+        reparsed: reparsed_count,
+        cached: cached_count,
+        cache_path: cache_path,
+        cache_hit: cache_hit,
+        manifest_sig: manifest_sig,
+        is_dirty: need_save,
+    }
+}

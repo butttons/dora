@@ -1,23 +1,51 @@
 @import "tailwindcss";
 
 @theme {
-    --color-blue-50: oklch(97.1% 0.013 250);
-    --color-blue-100: oklch(93.3% 0.038 250);
-    --color-blue-200: oklch(87.1% 0.072 250);
-    --color-blue-300: oklch(78.9% 0.115 250);
-    --color-blue-400: oklch(68.9% 0.165 250);
-    --color-blue-500: oklch(60.8% 0.197 250);
-    --color-blue-600: oklch(54.5% 0.206 250);
-    --color-blue-700: oklch(47.9% 0.183 250);
-    --color-blue-800: oklch(41.5% 0.149 250);
-    --color-blue-900: oklch(36.9% 0.118 250);
-    --color-blue-950: oklch(25.3% 0.075 250);
+    --color-ink: #0f181d;
+    --color-hull: #0a1115;
+    --color-deck: #16232a;
+    --color-ring: #243842;
+    --color-paper: #f1f5f9;
+    --color-fog: #9db0ba;
+    --color-haze: #7c929d;
+    --color-needle: #2dd4bf;
+    --color-on-needle: #0a2623;
+
+    --color-chart: #0c1419;
+    --color-edge: #4c6a78;
+    --color-border-strong: #3a5563;
+    --color-code: #c6d3da;
+    --color-sheet-muted: #40545e;
+    --color-sheet-num: #5a6f7a;
+    --color-sheet-rule: #d3dde4;
+    --color-sheet-teal: #0b6b60;
+
+    --font-sans: "Instrument Sans", system-ui, -apple-system, sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+    --radius-sm: 6px;
+    --radius-lg: 10px;
 }
 
-html {
-    scroll-behavior: smooth;
-}
+@layer base {
+    html {
+        scroll-behavior: smooth;
+        background-color: var(--color-ink);
+        color: var(--color-paper);
+        font-family: var(--font-sans);
+        -webkit-font-smoothing: antialiased;
+        -moz-osx-font-smoothing: grayscale;
+    }
 
-body {
-    font-family: "DM Sans", sans-serif;
+    body {
+        margin: 0;
+        min-height: 100vh;
+        background-color: var(--color-ink);
+        color: var(--color-paper);
+    }
+
+    ::selection {
+        background-color: rgba(45, 212, 191, 0.25);
+        color: #f1f5f9;
+    }
 }
