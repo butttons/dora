@@ -25,7 +25,7 @@ priv struct CliOpts {
 
 priv fn help_text() -> str {
     """
-dora 3.0.0 - codebase graph & query engine
+dora 3.0.0-rc.1 - codebase graph & query engine
 
 Usage: dora <command> [args] [flags]
 
@@ -237,7 +237,7 @@ priv fn build_graph(root: str, no_cache: bool) -> CodeGraph needs { std.sys.Fs, 
 
 pub fn run_cli(opts: CliOpts) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
     if (opts.is_version) {
-        return write_out("dora 3.0.0\n")
+        return write_out("dora 3.0.0-rc.1\n")
     }
     if (opts.is_help || opts.cmd.is_empty()) {
         return write_out(help_text())

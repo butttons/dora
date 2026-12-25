@@ -39,7 +39,15 @@ detect_asset() {
 }
 
 asset="$(detect_asset)"
-url="https://github.com/${REPO}/releases/latest/download/${asset}"
+if [ -n "${DORA_VERSION:-}" ] && [ "$DORA_VERSION" != "latest" ]; then
+  case "$DORA_VERSION" in
+    v*) tag="$DORA_VERSION" ;;
+    *) tag="v${DORA_VERSION}" ;;
+  esac
+  url="https://github.com/${REPO}/releases/download/${tag}/${asset}"
+else
+  url="https://github.com/${REPO}/releases/latest/download/${asset}"
+fi
 
 mkdir -p "$INSTALL_DIR"
 tmp_file="${INSTALL_DIR}/.dora.tmp.$$"
