@@ -49,3 +49,8 @@ pub fn format_docs_json(r: DocsResult) -> str {
     let s = std.json.encode<DocsResult>(r)
     "$s\n"
 }
+
+pub fn format_guide_json(r: GuideResult) -> str {
+    let s = std.json.encode<GuideResult>(r)
+    "$s\n"
+}

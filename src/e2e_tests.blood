@@ -580,3 +580,98 @@ test "e2e rust inline mod super imports stay scoped to enclosing file" {
         assert(d_snap.deps[0].path == "src/sibling.rs")
     }
 }
+
+test "e2e guide topics json and unknown error" {
+    let topics: Vec<str> = ["overview", "explore", "impact", "graph", "index", "list"]
+    assert(topics.len() == 6)
+
+    let ov = query_guide("")
+    assert(ov is .Ok(r) && r.topic == "overview")
+    if (ov is .Ok(r)) {
+        let lines = r.text.trim().lines()
+        assert(lines.len() >= 30 && lines.len() <= 50)
+        assert(r.text.contains("dora map"))
+        assert(r.text.contains("inspect"))
+        assert(r.text.contains("refs"))
+        assert(r.text.contains("impact"))
+        assert(r.text.contains("rdeps"))
+        assert(r.text.contains("deps"))
+        assert(r.text.contains("path"))
+        assert(r.text.contains("status"))
+        assert(r.text.contains("index"))
+        assert(r.text.contains("--full"))
+        let txt = format_guide_text(r)
+        assert(txt.ends_with("\n"))
+        let js = format_guide_json(r)
+        assert(js.contains("\"topic\":\"overview\""))
+    }
+
+    for t in topics {
+        let res = query_guide(t)
+        assert(res is .Ok(r) && r.topic == t && !r.text.is_empty())
+    }
+
+    let bad = query_guide("nonexistent")
+    assert(bad is .Err(msg) && msg.contains("dora guide list"))
+
+    let p_guide = parse_cli(["guide", "impact"])
+    assert(p_guide is .Ok(o) && o.cmd == "guide" && o.positionals.len() == 1 && o.positionals[0] == "impact")
+
+    let p_full = parse_cli(["map", "--full"])
+    assert(p_full is .Ok(o) && o.cmd == "map" && o.limit == 0)
+}
+
+test "e2e self-teaching empty hints and bounded output" {
+    let g = make_e2e_graph()
+
+    let insp_miss = query_inspect(g, "does_not_exist_xyz")
+    assert(!insp_miss.found)
+    let insp_txt = format_inspect_text(insp_miss, 25)
+    assert(insp_txt.contains("No matches. Try: dora ls . or dora map"))
+
+    let refs_miss = query_refs(g, "noSuchSymbol")
+    let refs_txt = format_refs_text(refs_miss, 25)
+    assert(refs_txt.contains("No matches. Try: dora inspect noSuchSymbol or dora map"))
+
+    let deps_miss = query_deps(g, "missing/file.ts", 1)
+    assert(!deps_miss.found)
+    let deps_txt = format_deps_text(deps_miss, 25)
+    assert(deps_txt.contains("No matches. Try: dora ls . or dora map"))
+
+    let path_miss = query_path(g, "src/main.ts", "src/other.ts")
+    assert(!path_miss.found)
+    let path_txt = format_path_text(path_miss)
+    assert(path_txt.contains("Try: dora deps src/main.ts or dora ls ."))
+
+    let ls_miss = query_ls(g, "nonexistent_dir")
+    let ls_miss_txt = format_ls_text(ls_miss, 25)
+    assert(ls_miss_txt.contains("No matches. Try: dora ls . or dora map"))
+
+    let ls_src = query_ls(g, "src")
+    let ls_trunc = format_ls_text(ls_src, 2)
+    assert(ls_trunc.contains("... +3 more (pass --limit 5) [--full]"))
+    let ls_full = format_ls_text(ls_src, 0)
+    assert(!ls_full.contains("... +"))
+
+    let empty_imp = ImpactResult { targets: [], depth: 10, affected: [], entrypoints: [], tests: [] }
+    assert(format_impact_text(empty_imp, 25).contains("dora impact <file|symbol>"))
+
+    let target_imp = ImpactResult { targets: ["src/other.ts"], depth: 10, affected: [], entrypoints: [], tests: [] }
+    assert(format_impact_text(target_imp, 25).contains("dora inspect src/other.ts"))
+
+    let empty_docs = DocsResult { mode: "search", query: "zzz", files: [], matches: [] }
+    assert(format_docs_text(empty_docs, 25).contains("Try: dora docs or dora map"))
+
+    let empty_status = StatusResult {
+        root: "/empty", cache_path: "", cache_hit: false, files: 0, cached: 0, reparsed: 0,
+        symbols: 0, edges: 0, internal_resolved: 0, internal_total: 0, unresolved: 0, unresolved_pct: 0.0,
+    }
+    assert(format_status_text(empty_status).contains("Run: dora index"))
+
+    let empty_map = MapResult {
+        root: "/empty", total_files: 0, total_symbols: 0, total_edges: 0,
+        internal_resolved: 0, internal_total: 0, unresolved_count: 0, resolution_pct: 100.0,
+        languages: [], packages: [], entrypoints: [], hubs: [],
+    }
+    assert(format_map_text(empty_map, 25).contains("Run: dora index"))
+}

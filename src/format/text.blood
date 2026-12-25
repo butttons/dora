@@ -7,8 +7,12 @@ priv fn cap_len(total: u64, limit: u64) -> u64 {
 priv fn push_more(mut out: str, total: u64, shown: u64) {
     if (total > shown) {
         let rem = total - shown
-        out.push("... +$rem more (pass --limit $total)\n")
+        out.push("... +$rem more (pass --limit $total) [--full]\n")
     }
+}
+
+pub fn format_guide_text(r: GuideResult) -> str {
+    if (r.text.ends_with("\n")) { r.text.clone() } else { "${r.text}\n" }
 }
 
 priv fn fmt_pct1(v: f64) -> str {
@@ -55,11 +59,18 @@ pub fn format_map_text(r: MapResult, limit: u64) -> str {
         }
         push_more(mut out, r.hubs.len(), shown)
     }
+    if (r.total_files == 0) {
+        out.push("No indexed files. Run: dora index\n")
+    }
     out
 }
 
 pub fn format_ls_text(r: LsResult, limit: u64) -> str {
     let out = "ls ${r.dir} (${r.entries.len()}):\n"
+    if (r.entries.is_empty()) {
+        out.push("No matches. Try: dora ls . or dora map\n")
+        return out
+    }
     let shown = cap_len(r.entries.len(), limit)
     for i in 0..shown {
         let e = r.entries[i]
@@ -78,12 +89,15 @@ pub fn format_status_text(r: StatusResult) -> str {
     let out = "status ${r.root}\n"
     out.push("cache=${hit} cached=${r.cached} reparsed=${r.reparsed} path=${r.cache_path}\n")
     out.push("files=${r.files} symbols=${r.symbols} edges=${r.edges} resolved=${r.internal_resolved}/${r.internal_total} unresolved=${r.unresolved} (${fmt_pct1(r.unresolved_pct)})\n")
+    if (r.files == 0) {
+        out.push("No indexed files. Run: dora index\n")
+    }
     out
 }
 
 pub fn format_inspect_text(r: InspectResult, limit: u64) -> str {
     if (!r.found) {
-        return "not found: ${r.target}\n"
+        return "not found: ${r.target}\nNo matches. Try: dora ls . or dora map\n"
     }
     let out = "${r.mode} ${r.target}\n"
     if (!r.defs.is_empty()) {
@@ -149,12 +163,23 @@ pub fn format_refs_text(r: RefsResult, limit: u64) -> str {
         }
         push_more(mut out, r.test_refs.len(), shown)
     }
+    if (r.defs.is_empty() && r.prod_refs.is_empty() && r.test_refs.is_empty()) {
+        out.push("No matches. Try: dora inspect ${r.symbol} or dora map\n")
+    }
     out
 }
 
 pub fn format_impact_text(r: ImpactResult, limit: u64) -> str {
     let tstr = std.text.join(r.targets, ", ")
     let out = "impact [$tstr] depth=${r.depth} affected=${r.affected.len()} entrypoints=${r.entrypoints.len()} tests=${r.tests.len()}\n"
+    if (r.affected.is_empty()) {
+        if (r.targets.is_empty()) {
+            out.push("No changed files. Try: dora impact <file|symbol> or dora map\n")
+        } else {
+            out.push("No affected dependents. Try: dora inspect ${r.targets[0]} or dora map\n")
+        }
+        return out
+    }
     if (!r.affected.is_empty()) {
         out.push("affected:\n")
         let shown = cap_len(r.affected.len(), limit)
@@ -186,7 +211,7 @@ pub fn format_impact_text(r: ImpactResult, limit: u64) -> str {
 
 pub fn format_deps_text(r: DepsResult, limit: u64) -> str {
     if (!r.found) {
-        return "not found: ${r.file}\n"
+        return "not found: ${r.file}\nNo matches. Try: dora ls . or dora map\n"
     }
     let out = "deps ${r.file} depth=${r.depth} count=${r.deps.len()}\n"
     let shown = cap_len(r.deps.len(), limit)
@@ -200,7 +225,7 @@ pub fn format_deps_text(r: DepsResult, limit: u64) -> str {
 
 pub fn format_path_text(r: PathResult) -> str {
     if (!r.found) {
-        return "no path: ${r.from} -> ${r.to}\n"
+        return "no path: ${r.from} -> ${r.to}\nTry: dora deps ${r.from} or dora ls .\n"
     }
     let out = "path ${r.from} -> ${r.to} (${r.hops} hops)\n"
     for i in 0..r.nodes.len() {
@@ -253,6 +278,10 @@ pub fn format_health_text(r: HealthResult, limit: u64) -> str {
 pub fn format_docs_text(r: DocsResult, limit: u64) -> str {
     if (r.mode == "search") {
         let out = "docs search \"${r.query}\" matches=${r.matches.len()}\n"
+        if (r.matches.is_empty()) {
+            out.push("No matches. Try: dora docs or dora map\n")
+            return out
+        }
         let shown = cap_len(r.matches.len(), limit)
         for i in 0..shown {
             let m = r.matches[i]

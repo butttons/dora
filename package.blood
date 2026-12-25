@@ -1,6 +1,6 @@
 Package {
     name: "dora"
-    version: "3.0.0"
+    version: "3.0.1"
     entry: "dora.main"
     src: "src"
     deps: [
