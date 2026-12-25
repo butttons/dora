@@ -6,7 +6,7 @@ Website for [dora-cli.dev](https://dora-cli.dev), built with Astro 5, Tailwind C
 
 ```text
 docs/
-├── public/                # install.sh, llms.txt, llm.txt, robots.txt, og-image.webp, favicon.*
+├── public/                # install.sh, llms.txt, robots.txt, og-image.webp, favicon.*
 ├── src/
 │   ├── components/        # CommandSwitcher.astro, ImpactChart.astro, InstallCard.astro
 │   ├── layouts/           # Layout.astro

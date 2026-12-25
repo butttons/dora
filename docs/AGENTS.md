@@ -10,7 +10,7 @@ Website for dora v3 at https://dora-cli.dev. Built with Astro 5 + Tailwind CSS 4
 docs/
 ├── public/
 │   ├── install.sh           # POSIX installer (macOS ARM64, Linux x64/ARM64; supports DORA_INSTALL_DIR, DORA_VERSION)
-│   ├── llms.txt             # Plain-text reference for LLM agents (mirrored at llm.txt)
+│   ├── llms.txt             # Plain-text reference for LLM agents
 │   └── robots.txt, og-image.webp, favicon.*
 └── src/
     ├── pages/
@@ -42,5 +42,5 @@ When changing CLI commands, flags, install steps, or workflow rules, keep these 
 
 1. `../SKILL.md`
 2. `src/pages/index.astro` (`skillMarkdown` constant)
-3. `public/llms.txt` (and `public/llm.txt` mirror)
+3. `public/llms.txt`
 4. `../README.md`

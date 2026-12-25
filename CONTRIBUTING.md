@@ -47,12 +47,12 @@ See [AGENTS.md](./AGENTS.md) for Blood conventions, performance guidelines, and 
 1. Add `src/lang/<lang>.blood` implementing symbol, import, and reference extraction using `lex.blood` and `line_slice_at`
 2. Wire the extension mapping in `src/model.blood` and dispatch in `src/index/scan.blood`
 3. Add resolver support under `src/resolve/` if the language has workspace/package manifests
-4. Add tests in `src/*_tests.blood` and update `README.md` / `docs/public/llm.txt`
+4. Add tests in `src/*_tests.blood` and update `README.md` / `docs/public/llms.txt`
 
 ## Pull request checklist
 
 - `blood check` passes
 - `blood lint` passes with 0 warnings
 - `blood test` passes
-- If CLI commands, flags, or install steps changed, keep `SKILL.md`, `README.md`, `docs/public/llm.txt`, and `docs/src/pages/index.astro` in sync
+- If CLI commands, flags, or install steps changed, keep `SKILL.md`, `README.md`, `docs/public/llms.txt`, and `docs/src/pages/index.astro` in sync
 - If `docs/` changed, `cd docs && bun run build` passes
