@@ -1,0 +1,83 @@
+namespace dora
+
+pub fn extract_markdown(src: str) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
+    let defs: Vec<SymbolDef> = []
+    let imports: Vec<ImportEntry> = []
+    let refs: Vec<RefSite> = []
+    let n = src.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let in_fence = false
+
+    while (i < n) {
+        let line_start = i
+        while (i < n && src.byte(i) != 10 && src.byte(i) != 13) {
+            i += 1
+        }
+        let line_end = i
+        let ln_str = src[line_start..line_end].clone()
+        let trimmed = ln_str.trim()
+
+        if (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
+            in_fence = !in_fence
+        } else if (!in_fence) {
+            if (trimmed.starts_with("#")) {
+                let hashes: u64 = 0
+                while (hashes < trimmed.len() && trimmed.byte(hashes) == 35) {
+                    hashes += 1
+                }
+                if (hashes >= 1 && hashes <= 6 && hashes < trimmed.len() && trimmed.byte(hashes) == 32) {
+                    let heading = trimmed[(hashes + 1)..trimmed.len()].trim()
+                    if (!heading.is_empty()) {
+                        defs.push(SymbolDef {
+                            name: heading,
+                            kind: .Heading,
+                            exported: true,
+                            start_line: line,
+                            end_line: line,
+                            signature: trimmed,
+                            enclosing: "",
+                            complexity: 1,
+                            param_count: 0,
+                        })
+                    }
+                }
+            }
+            let p: u64 = 0
+            let l = ln_str.len()
+            while (p + 3 < l) {
+                if (ln_str.byte(p) == 93 && ln_str.byte(p + 1) == 40) {
+                    let url_start = p + 2
+                    let q = url_start
+                    while (q < l && ln_str.byte(q) != 41 && ln_str.byte(q) != 32) {
+                        q += 1
+                    }
+                    if (q > url_start && q < l && ln_str.byte(q) == 41) {
+                        let url = ln_str[url_start..q].trim()
+                        let is_external = url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") || url.starts_with("#")
+                        if (!url.is_empty() && !is_external) {
+                            imports.push(ImportEntry {
+                                specifier: url,
+                                names: [],
+                                is_reexport: false,
+                                is_star: false,
+                                is_type_only: false,
+                                is_mod_decl: false,
+                                line: line,
+                            })
+                        }
+                        p = q + 1
+                        continue
+                    }
+                }
+                p += 1
+            }
+        }
+
+        if (i < n && src.byte(i) == 13) { i += 1 }
+        if (i < n && src.byte(i) == 10) { i += 1 }
+        line += 1
+    }
+
+    (defs, imports, refs)
+}

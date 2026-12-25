@@ -1,0 +1,329 @@
+namespace dora
+
+priv fn sample_files() -> Vec<FileFacts> {
+    let defs1: Vec<SymbolDef> = [
+        SymbolDef {
+            name: "greet",
+            kind: .Function,
+            exported: true,
+            start_line: 1,
+            end_line: 5,
+            signature: "export function greet(name: string): string",
+            enclosing: "",
+            complexity: 3,
+            param_count: 1,
+        },
+        SymbolDef {
+            name: "Greeter",
+            kind: .Class,
+            exported: true,
+            start_line: 7,
+            end_line: 20,
+            signature: "export class Greeter",
+            enclosing: "",
+            complexity: 1,
+            param_count: 0,
+        },
+    ]
+    let imports1: Vec<ImportEntry> = [
+        ImportEntry {
+            specifier: "./types",
+            names: ["Foo", "Bar"],
+            is_reexport: false,
+            is_star: false,
+            is_type_only: true,
+            is_mod_decl: false,
+            line: 1,
+        },
+        ImportEntry {
+            specifier: "./all",
+            names: [],
+            is_reexport: true,
+            is_star: true,
+            is_type_only: false,
+            is_mod_decl: false,
+            line: 2,
+        },
+    ]
+    let refs1: Vec<RefSite> = [
+        RefSite {
+            name: "log",
+            qualifier: "console",
+            line: 4,
+            enclosing: "greet",
+        },
+    ]
+    let f1 = FileFacts {
+        path: "src/greet.ts",
+        lang: .Ts,
+        mtime_ns: 1700000000123456789,
+        size: 512,
+        loc: 20,
+        sloc: 16,
+        defs: defs1,
+        imports: imports1,
+        refs: refs1,
+    }
+    let f2 = FileFacts {
+        path: "src/schema.sql",
+        lang: .Sql,
+        mtime_ns: 1700000001987654321,
+        size: 128,
+        loc: 8,
+        sloc: 6,
+        defs: [
+            SymbolDef {
+                name: "users",
+                kind: .Table,
+                exported: true,
+                start_line: 1,
+                end_line: 6,
+                signature: "CREATE TABLE users",
+                enclosing: "",
+                complexity: 1,
+                param_count: 0,
+            },
+        ],
+        imports: [],
+        refs: [],
+    }
+    [f1, f2]
+}
+
+test "cache round-trip preserves all FileFacts fields" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-cache-rt") catch {
+            std.sys.IoError { .. } => { assert(false); return },
+        }
+        let cache_file = tmp.join("index.bin") catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert(false); return },
+        }
+        let orig = sample_files()
+        let ok_save = true
+        save_cache(cache_file, orig) catch {
+            std.sys.IoError { .. } => { ok_save = false },
+        }
+        assert(ok_save)
+
+        let loaded = load_cache(cache_file)
+        let .Some(files) = loaded else {
+            tmp.close_quiet()
+            assert(false)
+            return
+        }
+        assert(files.len() == 2)
+
+        assert(files[0].path == "src/greet.ts")
+        assert(files[0].lang == .Ts)
+        assert(files[0].mtime_ns == 1700000000123456789)
+        assert(files[0].size == 512)
+        assert(files[0].loc == 20)
+        assert(files[0].sloc == 16)
+        assert(files[0].defs.len() == 2)
+        assert(files[0].defs[0].name == "greet")
+        assert(files[0].defs[0].kind == .Function)
+        assert(files[0].defs[0].exported)
+        assert(files[0].defs[0].start_line == 1)
+        assert(files[0].defs[0].end_line == 5)
+        assert(files[0].defs[0].signature == "export function greet(name: string): string")
+        assert(files[0].defs[0].enclosing == "")
+        assert(files[0].defs[0].complexity == 3)
+        assert(files[0].defs[0].param_count == 1)
+        assert(files[0].defs[1].name == "Greeter")
+        assert(files[0].defs[1].kind == .Class)
+        assert(files[0].imports.len() == 2)
+        assert(files[0].imports[0].specifier == "./types")
+        assert(files[0].imports[0].names.len() == 2)
+        assert(files[0].imports[0].names[0] == "Foo")
+        assert(files[0].imports[0].names[1] == "Bar")
+        assert(!files[0].imports[0].is_reexport)
+        assert(!files[0].imports[0].is_star)
+        assert(files[0].imports[0].is_type_only)
+        assert(files[0].imports[0].line == 1)
+        assert(files[0].imports[1].specifier == "./all")
+        assert(files[0].imports[1].is_reexport)
+        assert(files[0].imports[1].is_star)
+        assert(!files[0].imports[1].is_type_only)
+        assert(files[0].imports[1].line == 2)
+        assert(files[0].refs.len() == 1)
+        assert(files[0].refs[0].name == "log")
+        assert(files[0].refs[0].qualifier == "console")
+        assert(files[0].refs[0].line == 4)
+        assert(files[0].refs[0].enclosing == "greet")
+
+        assert(files[1].path == "src/schema.sql")
+        assert(files[1].lang == .Sql)
+        assert(files[1].mtime_ns == 1700000001987654321)
+        assert(files[1].size == 128)
+        assert(files[1].defs.len() == 1)
+        assert(files[1].defs[0].kind == .Table)
+
+        let missing = tmp.join("missing.bin") catch {
+            std.sys.IoError { .. } => { tmp.close_quiet(); assert(false); return },
+        }
+        assert(load_cache(missing).is_none())
+
+        let encoded = encode_cache(orig)
+        assert(decode_cache(encoded[0..3]).is_none())
+        assert(decode_cache(encoded[0..10]).is_none())
+
+        let bad_magic = encoded.clone()
+        bad_magic[0] = 88
+        assert(decode_cache(bad_magic).is_none())
+
+        let bad_version = encoded.clone()
+        bad_version[4] = 99
+        assert(decode_cache(bad_version).is_none())
+
+        let trailing = encoded.clone()
+        trailing.push(0)
+        assert(decode_cache(trailing).is_none())
+
+        tmp.close_quiet()
+    }
+}
+
+test "cache_path_for is deterministic and respects XDG_CACHE_HOME" {
+    provide { std.sys.Host } {
+        let h1 = hex_fnv1a64("/tmp/my-repo")
+        let h2 = hex_fnv1a64("/tmp/my-repo")
+        let h3 = hex_fnv1a64("/tmp/other-repo")
+        assert(h1.len() == 16)
+        assert(h1 == h2)
+        assert(h1 != h3)
+
+        let cache_root = std.r#test.TempDir.with_prefix("dora-xdg") catch {
+            std.sys.IoError { .. } => { assert(false); return },
+        }
+        let patch = std.sys.EnvPatch.new().set("XDG_CACHE_HOME", cache_root.path()) catch {
+            std.Malformed { .. } => { cache_root.close_quiet(); assert(false); return },
+        }
+        let p = provide { std.sys.Env.Overlay(move patch) } {
+            cache_path_for("/tmp/my-repo") catch {
+                std.sys.IoError { .. } => {
+                    cache_root.close_quiet()
+                    assert(false)
+                    return
+                },
+            }
+        }
+        assert(p.starts_with(cache_root.path()))
+        assert(p.ends_with(".bin"))
+        assert(p.contains("/dora/"))
+        let dir_exists = std.sys.Fs.exists(std.path.join(cache_root.path(), "dora")) catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert(dir_exists)
+
+        cache_root.close_quiet()
+    }
+}
+
+test "incremental load_or_refresh cold warm edit delete" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+        let repo = std.r#test.TempDir.with_prefix("dora-inc-repo") catch {
+            std.sys.IoError { .. } => { assert(false); return },
+        }
+        let cache_root = std.r#test.TempDir.with_prefix("dora-inc-cache") catch {
+            std.sys.IoError { .. } => { repo.close_quiet(); assert(false); return },
+        }
+        let nm = std.path.join(repo.path(), "node_modules")
+        let _ = try { std.sys.Fs.make_dir_all(nm)? }
+        let p_a = std.path.join(repo.path(), "a.ts")
+        let p_b = std.path.join(repo.path(), "b.rs")
+        let p_c = std.path.join(repo.path(), "c.py")
+        let p_ignored = std.path.join(nm, "ignored.ts")
+        let _ = try { std.sys.write_text(p_a, "export function alpha() { return 1; }\n")? }
+        let _ = try { std.sys.write_text(p_b, "pub fn beta() -> u32 { 2 }\n")? }
+        let _ = try { std.sys.write_text(p_c, "def gamma():\n    return 3\n")? }
+        let _ = try { std.sys.write_text(p_ignored, "export function skipMe() {}\n")? }
+
+        let patch = std.sys.EnvPatch.new().set("XDG_CACHE_HOME", cache_root.path()) catch {
+            std.Malformed { .. } => {
+                repo.close_quiet()
+                cache_root.close_quiet()
+                assert(false)
+                return
+            },
+        }
+
+        provide { std.sys.Env.Overlay(move patch) } {
+            let cold = load_or_refresh(repo.path(), false)
+            assert(!cold.cache_hit)
+            assert(cold.total_files == 3)
+            assert(cold.reparsed == 3)
+            assert(cold.cached == 0)
+            assert(cold.files[0].path == "a.ts")
+            assert(cold.files[1].path == "b.rs")
+            assert(cold.files[2].path == "c.py")
+
+            let warm = load_or_refresh(repo.path(), false)
+            assert(warm.cache_hit)
+            assert(warm.total_files == 3)
+            assert(warm.reparsed == 0)
+            assert(warm.cached == 3)
+
+            let _ = try { std.sys.write_text(p_b, "pub fn beta() -> u32 { 2 }\npub fn beta_two() -> u32 { 4 }\n")? }
+            let edited = load_or_refresh(repo.path(), false)
+            assert(edited.cache_hit)
+            assert(edited.total_files == 3)
+            assert(edited.reparsed == 1)
+            assert(edited.cached == 2)
+            assert(edited.files[1].path == "b.rs")
+            assert(edited.files[1].defs.len() == 2)
+
+            let _ = try { std.sys.Fs.remove_os(std.path.OsPath.from_str(p_c))? }
+            let deleted = load_or_refresh(repo.path(), false)
+            assert(deleted.cache_hit)
+            assert(deleted.total_files == 2)
+            assert(deleted.reparsed == 0)
+            assert(deleted.cached == 2)
+            assert(deleted.files[0].path == "a.ts")
+            assert(deleted.files[1].path == "b.rs")
+        }
+
+        repo.close_quiet()
+        cache_root.close_quiet()
+        }
+    }
+}
+
+test "real repo cold and warm timing smoke" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+        let cache_root = std.r#test.TempDir.with_prefix("dora-smoke-cache") catch {
+            std.sys.IoError { .. } => { assert(false); return },
+        }
+        let patch = std.sys.EnvPatch.new().set("XDG_CACHE_HOME", cache_root.path()) catch {
+            std.Malformed { .. } => { cache_root.close_quiet(); assert(false); return },
+        }
+        let repo_root = "."
+        let repo_exists = std.sys.Fs.exists(repo_root) catch {
+            std.sys.IoError { .. } => false,
+        }
+        if (!repo_exists) {
+            cache_root.close_quiet()
+            return
+        }
+        provide { std.sys.Env.Overlay(move patch) } {
+            let t0 = std.sys.Clock.now()
+            let cold = load_or_refresh(repo_root, true)
+            let t1 = std.sys.Clock.now()
+            let warm = load_or_refresh(repo_root, false)
+            let t2 = std.sys.Clock.now()
+            let cold_ms = (t1 - t0).to_f64() / 1000000.0
+            let warm_ms = (t2 - t1).to_f64() / 1000000.0
+            dbg("dora smoke: files=${cold.total_files} cold=${cold_ms}ms warm=${warm_ms}ms")
+            assert(cold.total_files > 0)
+            assert(!cold.cache_hit)
+            assert(cold.reparsed == cold.total_files)
+            assert(warm.cache_hit)
+            assert(warm.total_files == cold.total_files)
+            assert(warm.reparsed == 0)
+            assert(warm.cached == warm.total_files)
+        }
+        cache_root.close_quiet()
+        }
+    }
+}

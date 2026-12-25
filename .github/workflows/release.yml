@@ -6,49 +6,66 @@ on:
       - 'v*'
 
 permissions:
-  id-token: write
   contents: write
+
+env:
+  BLOOD_VERSION: "0.0.19"
 
 jobs:
   build:
-    name: Build binaries
+    name: Build (${{ matrix.artifact }})
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
         include:
           - os: ubuntu-latest
-            target: linux-x64
-            build-script: build:linux
+            blood_host: linux-x86_64
+            artifact: dora-linux-x64
+          - os: ubuntu-24.04-arm
+            blood_host: linux-arm64
+            artifact: dora-linux-arm64
           - os: macos-latest
-            target: darwin-x64
-            build-script: build:macos
-          - os: macos-latest
-            target: darwin-arm64
-            build-script: build:macos-arm
-          - os: windows-latest
-            target: windows-x64
-            build-script: build:windows
+            blood_host: macos-arm64
+            artifact: dora-darwin-arm64
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v1
-        with:
-          bun-version: latest
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-${{ matrix.blood_host }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp=$(mktemp -d)
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (
+            cd "$tmp"
+            grep "  $archive\$" SHA256SUMS.txt > archive.sha256
+            if command -v sha256sum >/dev/null; then sha256sum -c archive.sha256
+            else shasum -a 256 -c archive.sha256; fi
+          )
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          rm -rf "$tmp"
 
-      - name: Install dependencies
-        run: bun install
-
-      - name: Build binary
-        run: bun run ${{ matrix.build-script }}
+      - name: Build & verify binary
+        run: |
+          blood pkg fetch
+          blood check
+          blood test
+          mkdir -p dist
+          blood build -o "dist/${{ matrix.artifact }}"
+          "./dist/${{ matrix.artifact }}" --version
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: dora-${{ matrix.target }}
-          path: dist/dora-${{ matrix.target }}*
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
           retention-days: 1
 
   release:
@@ -57,57 +74,20 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
 
-      - name: Display structure
-        run: ls -R dist
-
       - name: Create release
-        uses: softprops/action-gh-release@v1
+        uses: softprops/action-gh-release@v2
         with:
           files: |
             dist/dora-linux-x64/dora-linux-x64
-            dist/dora-darwin-x64/dora-darwin-x64
+            dist/dora-linux-arm64/dora-linux-arm64
             dist/dora-darwin-arm64/dora-darwin-arm64
-            dist/dora-windows-x64/dora-windows-x64.exe
           generate_release_notes: true
           draft: false
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  publish:
-    name: Publish to npm
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v1
-        with:
-          bun-version: latest
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-          registry-url: 'https://registry.npmjs.org'
-
-      - name: Install dependencies
-        run: bun install
-
-      - name: Build for npm
-        run: bun run build:npm
-
-      - name: Verify npm version
-        run: npm --version
-
-      - name: Publish
-        run: npm publish --access public

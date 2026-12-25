@@ -1,0 +1,277 @@
+namespace dora
+
+priv fn cap_len(total: u64, limit: u64) -> u64 {
+    if (limit == 0 || total <= limit) { total } else { limit }
+}
+
+priv fn push_more(mut out: str, total: u64, shown: u64) {
+    if (total > shown) {
+        let rem = total - shown
+        out.push("... +$rem more (pass --limit $total)\n")
+    }
+}
+
+priv fn fmt_pct1(v: f64) -> str {
+    let tenths = (v * 10.0 + 0.5).to_i64()
+    let whole = tenths / 10
+    let frac = tenths % 10
+    "$whole.$frac%"
+}
+
+pub fn format_map_text(r: MapResult, limit: u64) -> str {
+    let out = "map ${r.root}\n"
+    out.push("files=${r.total_files} symbols=${r.total_symbols} edges=${r.total_edges} resolved=${r.internal_resolved}/${r.internal_total} (${fmt_pct1(r.resolution_pct)}) unresolved=${r.unresolved_count}\n")
+    if (!r.languages.is_empty()) {
+        out.push("languages:\n")
+        let shown = cap_len(r.languages.len(), limit)
+        for i in 0..shown {
+            let l = r.languages[i]
+            out.push("  ${l.lang} files=${l.files} defs=${l.defs}\n")
+        }
+        push_more(mut out, r.languages.len(), shown)
+    }
+    if (!r.packages.is_empty()) {
+        out.push("packages (${r.packages.len()}):\n")
+        let shown = cap_len(r.packages.len(), limit)
+        for i in 0..shown {
+            out.push("  ${r.packages[i]}\n")
+        }
+        push_more(mut out, r.packages.len(), shown)
+    }
+    if (!r.entrypoints.is_empty()) {
+        out.push("entrypoints (${r.entrypoints.len()}):\n")
+        let shown = cap_len(r.entrypoints.len(), limit)
+        for i in 0..shown {
+            out.push("  ${r.entrypoints[i]}\n")
+        }
+        push_more(mut out, r.entrypoints.len(), shown)
+    }
+    if (!r.hubs.is_empty()) {
+        out.push("hubs (top fan-in):\n")
+        let shown = cap_len(r.hubs.len(), limit)
+        for i in 0..shown {
+            let h = r.hubs[i]
+            out.push("  ${h.path} rdeps=${h.rdeps} deps=${h.deps} defs=${h.defs}\n")
+        }
+        push_more(mut out, r.hubs.len(), shown)
+    }
+    out
+}
+
+pub fn format_ls_text(r: LsResult, limit: u64) -> str {
+    let out = "ls ${r.dir} (${r.entries.len()}):\n"
+    let shown = cap_len(r.entries.len(), limit)
+    for i in 0..shown {
+        let e = r.entries[i]
+        if (e.is_dir) {
+            out.push("  ${e.path} files=${e.files} defs=${e.defs} deps=${e.deps} rdeps=${e.rdeps}\n")
+        } else {
+            out.push("  ${e.path} defs=${e.defs} deps=${e.deps} rdeps=${e.rdeps}\n")
+        }
+    }
+    push_more(mut out, r.entries.len(), shown)
+    out
+}
+
+pub fn format_status_text(r: StatusResult) -> str {
+    let hit = if (r.cache_hit) { "hit" } else { "miss" }
+    let out = "status ${r.root}\n"
+    out.push("cache=${hit} cached=${r.cached} reparsed=${r.reparsed} path=${r.cache_path}\n")
+    out.push("files=${r.files} symbols=${r.symbols} edges=${r.edges} resolved=${r.internal_resolved}/${r.internal_total} unresolved=${r.unresolved} (${fmt_pct1(r.unresolved_pct)})\n")
+    out
+}
+
+pub fn format_inspect_text(r: InspectResult, limit: u64) -> str {
+    if (!r.found) {
+        return "not found: ${r.target}\n"
+    }
+    let out = "${r.mode} ${r.target}\n"
+    if (!r.defs.is_empty()) {
+        out.push("defs (${r.defs.len()}):\n")
+        let shown = cap_len(r.defs.len(), limit)
+        for i in 0..shown {
+            let d = r.defs[i]
+            let exp = if (d.exported) { "pub " } else { "" }
+            let cc = if (d.complexity > 1) { " cc=${d.complexity}" } else { "" }
+            out.push("  ${d.file}:${d.start_line}-${d.end_line} [$exp${d.kind}]$cc ${d.signature}\n")
+        }
+        push_more(mut out, r.defs.len(), shown)
+    }
+    if (!r.imports.is_empty()) {
+        out.push("imports (${r.imports.len()}):\n")
+        let shown = cap_len(r.imports.len(), limit)
+        for i in 0..shown {
+            out.push("  ${r.imports[i]}\n")
+        }
+        push_more(mut out, r.imports.len(), shown)
+    }
+    if (!r.dependents.is_empty()) {
+        out.push("dependents (${r.dependents.len()}):\n")
+        let shown = cap_len(r.dependents.len(), limit)
+        for i in 0..shown {
+            out.push("  ${r.dependents[i]}\n")
+        }
+        push_more(mut out, r.dependents.len(), shown)
+    }
+    out
+}
+
+pub fn format_refs_text(r: RefsResult, limit: u64) -> str {
+    let out = "refs ${r.symbol} defs=${r.defs.len()} prod=${r.prod_refs.len()} test=${r.test_refs.len()}\n"
+    if (!r.defs.is_empty()) {
+        out.push("defs:\n")
+        let shown = cap_len(r.defs.len(), limit)
+        for i in 0..shown {
+            let d = r.defs[i]
+            out.push("  ${d.file}:${d.start_line}-${d.end_line} [${d.kind}] ${d.name}\n")
+        }
+        push_more(mut out, r.defs.len(), shown)
+    }
+    if (!r.prod_refs.is_empty()) {
+        out.push("prod (${r.prod_refs.len()}):\n")
+        let shown = cap_len(r.prod_refs.len(), limit)
+        for i in 0..shown {
+            let rf = r.prod_refs[i]
+            let tag = if (rf.exact) { "exact" } else { "likely" }
+            let enc = if (rf.enclosing.is_empty()) { "" } else { " in ${rf.enclosing}" }
+            out.push("  ${rf.file}:${rf.line} [$tag]$enc\n")
+        }
+        push_more(mut out, r.prod_refs.len(), shown)
+    }
+    if (!r.test_refs.is_empty()) {
+        out.push("test (${r.test_refs.len()}):\n")
+        let shown = cap_len(r.test_refs.len(), limit)
+        for i in 0..shown {
+            let rf = r.test_refs[i]
+            let tag = if (rf.exact) { "exact" } else { "likely" }
+            let enc = if (rf.enclosing.is_empty()) { "" } else { " in ${rf.enclosing}" }
+            out.push("  ${rf.file}:${rf.line} [$tag]$enc\n")
+        }
+        push_more(mut out, r.test_refs.len(), shown)
+    }
+    out
+}
+
+pub fn format_impact_text(r: ImpactResult, limit: u64) -> str {
+    let tstr = std.text.join(r.targets, ", ")
+    let out = "impact [$tstr] depth=${r.depth} affected=${r.affected.len()} entrypoints=${r.entrypoints.len()} tests=${r.tests.len()}\n"
+    if (!r.affected.is_empty()) {
+        out.push("affected:\n")
+        let shown = cap_len(r.affected.len(), limit)
+        for i in 0..shown {
+            let a = r.affected[i]
+            let tag = if (a.is_entrypoint) { " [entry]" } else if (a.is_test) { " [test]" } else { "" }
+            out.push("  d=${a.distance} ${a.path}$tag\n")
+        }
+        push_more(mut out, r.affected.len(), shown)
+    }
+    if (!r.entrypoints.is_empty()) {
+        out.push("entrypoints (${r.entrypoints.len()}):\n")
+        let shown = cap_len(r.entrypoints.len(), limit)
+        for i in 0..shown {
+            out.push("  ${r.entrypoints[i]}\n")
+        }
+        push_more(mut out, r.entrypoints.len(), shown)
+    }
+    if (!r.tests.is_empty()) {
+        out.push("tests (${r.tests.len()}):\n")
+        let shown = cap_len(r.tests.len(), limit)
+        for i in 0..shown {
+            out.push("  ${r.tests[i]}\n")
+        }
+        push_more(mut out, r.tests.len(), shown)
+    }
+    out
+}
+
+pub fn format_deps_text(r: DepsResult, limit: u64) -> str {
+    if (!r.found) {
+        return "not found: ${r.file}\n"
+    }
+    let out = "deps ${r.file} depth=${r.depth} count=${r.deps.len()}\n"
+    let shown = cap_len(r.deps.len(), limit)
+    for i in 0..shown {
+        let d = r.deps[i]
+        out.push("  d=${d.distance} ${d.path}\n")
+    }
+    push_more(mut out, r.deps.len(), shown)
+    out
+}
+
+pub fn format_path_text(r: PathResult) -> str {
+    if (!r.found) {
+        return "no path: ${r.from} -> ${r.to}\n"
+    }
+    let out = "path ${r.from} -> ${r.to} (${r.hops} hops)\n"
+    for i in 0..r.nodes.len() {
+        out.push("  $i: ${r.nodes[i]}\n")
+    }
+    out
+}
+
+pub fn format_health_text(r: HealthResult, limit: u64) -> str {
+    if (r.mode == "cycles") {
+        let out = "health cycles=${r.cycles.len()}\n"
+        let shown = cap_len(r.cycles.len(), limit)
+        for i in 0..shown {
+            let c = r.cycles[i]
+            out.push("  [${c.files.len()}] ${std.text.join(c.files, " <-> ")}\n")
+        }
+        push_more(mut out, r.cycles.len(), shown)
+        return out
+    }
+    if (r.mode == "dead") {
+        let out = "health dead=${r.dead.len()}\n"
+        let shown = cap_len(r.dead.len(), limit)
+        for i in 0..shown {
+            let d = r.dead[i]
+            out.push("  ${d.file}:${d.line} [${d.kind}] ${d.name}\n")
+        }
+        push_more(mut out, r.dead.len(), shown)
+        return out
+    }
+    if (r.mode == "smells") {
+        let out = "health smells=${r.smells.len()}\n"
+        let shown = cap_len(r.smells.len(), limit)
+        for i in 0..shown {
+            let s = r.smells[i]
+            out.push("  ${s.file}:${s.line} ${s.name} (${s.reason})\n")
+        }
+        push_more(mut out, r.smells.len(), shown)
+        return out
+    }
+    let out = "health unresolved=${r.unresolved.len()} resolved=${r.internal_resolved}/${r.internal_total} (${fmt_pct1(r.resolution_pct)})\n"
+    let shown = cap_len(r.unresolved.len(), limit)
+    for i in 0..shown {
+        let u = r.unresolved[i]
+        out.push("  ${u.file}:${u.line} '${u.specifier}'\n")
+    }
+    push_more(mut out, r.unresolved.len(), shown)
+    out
+}
+
+pub fn format_docs_text(r: DocsResult, limit: u64) -> str {
+    if (r.mode == "search") {
+        let out = "docs search \"${r.query}\" matches=${r.matches.len()}\n"
+        let shown = cap_len(r.matches.len(), limit)
+        for i in 0..shown {
+            let m = r.matches[i]
+            out.push("  ${m.path}:${m.line} ${m.snippet}\n")
+        }
+        push_more(mut out, r.matches.len(), shown)
+        return out
+    }
+    let out = "docs (${r.files.len()}):\n"
+    let shown = cap_len(r.files.len(), limit)
+    for i in 0..shown {
+        let f = r.files[i]
+        let links_str = if (f.links.is_empty()) {
+            ""
+        } else {
+            " links=[${std.text.join(f.links, ", ")}]"
+        }
+        out.push("  ${f.path} headings=${f.headings}$links_str\n")
+    }
+    push_more(mut out, r.files.len(), shown)
+    out
+}

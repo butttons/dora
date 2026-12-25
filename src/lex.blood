@@ -1,0 +1,903 @@
+namespace dora
+
+@derive(std.Eq, std.Show, Copy)
+pub enum TokKind {
+    Ident,
+    Str,
+    Regex,
+    Num,
+    LBrace,
+    RBrace,
+    LParen,
+    RParen,
+    LBracket,
+    RBracket,
+    LAngle,
+    RAngle,
+    Semi,
+    Comma,
+    Colon,
+    ColonColon,
+    Dot,
+    Slash,
+    Arrow,
+    FatArrow,
+    Eq,
+    EqEq,
+    At,
+    Hash,
+    Star,
+    Amp,
+    AmpAmp,
+    Pipe,
+    PipePipe,
+    Bang,
+    Tilde,
+    Plus,
+    Minus,
+    Percent,
+    Caret,
+    Question,
+    QuestionQuestion,
+    QuestionDot,
+    Newline,
+    Other,
+    Eof,
+}
+
+@derive(std.Eq, Copy)
+pub struct Token {
+    pub kind: TokKind,
+    pub start: u64,
+    pub end: u64,
+    pub line: u64,
+    pub col: u64,
+}
+
+pub fn tok_text(src: str, tok: Token) -> str {
+    src[tok.start..tok.end].clone()
+}
+
+pub fn tok_is(src: str, tok: Token, word: str) -> bool {
+    if (tok.kind != .Ident) {
+        return false
+    }
+    let wlen = word.len()
+    if ((tok.end - tok.start) != wlen) {
+        return false
+    }
+    for i in 0..wlen {
+        if (src.byte(tok.start + i) != word.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn tok_is_ci(src: str, tok: Token, upper_word: str) -> bool {
+    if (tok.kind != .Ident) {
+        return false
+    }
+    let wlen = upper_word.len()
+    if ((tok.end - tok.start) != wlen) {
+        return false
+    }
+    for i in 0..wlen {
+        let b = src.byte(tok.start + i)
+        let ub = if (b >= 97 && b <= 122) { b - 32 } else { b }
+        if (ub != upper_word.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn unquote_str(src: str, tok: Token) -> str {
+    let start = tok.start
+    let end = tok.end
+    if (end <= start + 1) {
+        return ""
+    }
+    let first = src.byte(start)
+    if (first == 34 || first == 39 || first == 96) {
+        if (end >= start + 6 && src.byte(start + 1) == first && src.byte(start + 2) == first) {
+            return src[(start + 3)..(end - 3)].clone()
+        }
+        let last = src.byte(end - 1)
+        if (last == first) {
+            return src[(start + 1)..(end - 1)].clone()
+        }
+        return src[(start + 1)..end].clone()
+    }
+    if ((first == 114 || first == 98 || first == 82 || first == 66 || first == 102 || first == 70) && start + 1 < end) {
+        let p = start
+        if ((first == 98 || first == 66) && (src.byte(p + 1) == 114 || src.byte(p + 1) == 82)) {
+            p += 1
+        }
+        p += 1
+        let hashes: u64 = 0
+        while (p < end && src.byte(p) == 35) {
+            hashes += 1
+            p += 1
+        }
+        if (p < end && (src.byte(p) == 34 || src.byte(p) == 39)) {
+            let inner_start = p + 1
+            let inner_end = if (end > inner_start + hashes) { end - 1 - hashes } else { inner_start }
+            if (inner_end >= inner_start) {
+                return src[inner_start..inner_end].clone()
+            }
+        }
+    }
+    src[start..end].clone()
+}
+
+pub fn match_delim(toks: [Token], open_idx: u64, open_k: TokKind, close_k: TokKind) -> Option<u64> {
+    let n = toks.len()
+    let depth: u64 = 0
+    let i = open_idx
+    while (i < n) {
+        let k = toks[i].kind
+        if (k == open_k) {
+            depth += 1
+        } else if (k == close_k) {
+            if (depth <= 1) {
+                return .Some(i)
+            }
+            depth -= 1
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn line_slice(src: str, line_no: u64) -> str {
+    let n = src.len()
+    if (n == 0 || line_no == 0) {
+        return ""
+    }
+    let cur: u64 = 1
+    let start: u64 = 0
+    let i: u64 = 0
+    while (i < n && cur < line_no) {
+        if (src.byte(i) == 10) {
+            cur += 1
+            start = i + 1
+        }
+        i += 1
+    }
+    if (cur != line_no) {
+        return ""
+    }
+    let end = start
+    while (end < n && src.byte(end) != 10 && src.byte(end) != 13) {
+        end += 1
+    }
+    let max_end = if (end - start > 140) { start + 140 } else { end }
+    src[start..src.floor_char_boundary(max_end)].trim()
+}
+
+pub fn line_slice_at(src: str, byte_pos: u64) -> str {
+    let n = src.len()
+    if (n == 0) {
+        return ""
+    }
+    let pos = if (byte_pos >= n) { n - 1 } else { byte_pos }
+    let start = pos
+    while (start > 0 && src.byte(start - 1) != 10) {
+        start -= 1
+    }
+    let end = pos
+    while (end < n && src.byte(end) != 10 && src.byte(end) != 13) {
+        end += 1
+    }
+    let max_end = if (end - start > 140) { start + 140 } else { end }
+    src[start..src.floor_char_boundary(max_end)].trim()
+}
+
+pub fn count_params(toks: [Token], open_paren: u64, close_paren: u64) -> u64 {
+    if (close_paren <= open_paren + 1) {
+        return 0
+    }
+    let count: u64 = 1
+    let has_content = false
+    let paren_d: u64 = 0
+    let brace_d: u64 = 0
+    let bracket_d: u64 = 0
+    let angle_d: u64 = 0
+    let i = open_paren + 1
+    while (i < close_paren) {
+        let k = toks[i].kind
+        if (k == .Newline) {
+            i += 1
+            continue
+        }
+        has_content = true
+        if (k == .LParen) { paren_d += 1 }
+        else if (k == .RParen) { if (paren_d > 0) { paren_d -= 1 } }
+        else if (k == .LBrace) { brace_d += 1 }
+        else if (k == .RBrace) { if (brace_d > 0) { brace_d -= 1 } }
+        else if (k == .LBracket) { bracket_d += 1 }
+        else if (k == .RBracket) { if (bracket_d > 0) { bracket_d -= 1 } }
+        else if (k == .LAngle) { angle_d += 1 }
+        else if (k == .RAngle) { if (angle_d > 0) { angle_d -= 1 } }
+        else if (k == .Comma && paren_d == 0 && brace_d == 0 && bracket_d == 0 && angle_d == 0) {
+            if (i + 1 < close_paren) {
+                count += 1
+            }
+        }
+        i += 1
+    }
+    if (!has_content) { 0 } else { count }
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48 && b <= 57)
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_c_line_comment_lang(lang: Lang) -> bool {
+    lang != .Python && lang != .Sql && lang != .Markdown
+}
+
+priv fn is_c_block_comment_lang(lang: Lang) -> bool {
+    lang != .Python && lang != .Blood && lang != .Markdown
+}
+
+priv fn is_nested_block_comment_lang(lang: Lang) -> bool {
+    lang == .Rust || lang == .Swift || lang == .Kotlin
+}
+
+priv fn skip_line_comment(src: str, start: u64, n: u64) -> u64 {
+    let i = start
+    while (i < n && src.byte(i) != 10) {
+        i += 1
+    }
+    i
+}
+
+priv fn skip_block_comment(src: str, start: u64, n: u64, nested: bool, line: u64, col: u64) -> (u64, u64, u64) {
+    let i = start
+    let depth: u64 = 1
+    let ln = line
+    let c = col
+    while (i < n && depth > 0) {
+        let b = src.byte(i)
+        if (nested && b == 47 && i + 1 < n && src.byte(i + 1) == 42) {
+            depth += 1
+            i += 2
+            c += 2
+        } else if (b == 42 && i + 1 < n && src.byte(i + 1) == 47) {
+            depth -= 1
+            i += 2
+            c += 2
+        } else if (b == 10) {
+            ln += 1
+            c = 0
+            i += 1
+        } else {
+            i += 1
+            c += 1
+        }
+    }
+    (i, ln, c)
+}
+
+priv fn skip_quoted_string(src: str, start: u64, n: u64, quote: u8, allow_escape: bool, stop_on_newline: bool, line: u64, col: u64) -> (u64, u64, u64) {
+    let i = start + 1
+    let ln = line
+    let c = col + 1
+    while (i < n) {
+        let b = src.byte(i)
+        if (allow_escape && b == 92 && i + 1 < n) {
+            let next_b = src.byte(i + 1)
+            if (next_b == 10) {
+                ln += 1
+                c = 0
+            } else if (next_b == 13 && i + 2 < n && src.byte(i + 2) == 10) {
+                ln += 1
+                c = 0
+                i += 3
+                continue
+            } else {
+                c += 2
+            }
+            i += 2
+        } else if (b == quote) {
+            i += 1
+            c += 1
+            return (i, ln, c)
+        } else if (b == 10) {
+            if (stop_on_newline) {
+                return (i, ln, c)
+            }
+            ln += 1
+            c = 0
+            i += 1
+        } else {
+            i += 1
+            c += 1
+        }
+    }
+    (i, ln, c)
+}
+
+priv fn skip_sql_single_string(src: str, start: u64, n: u64, line: u64, col: u64) -> (u64, u64, u64) {
+    let i = start + 1
+    let ln = line
+    let c = col + 1
+    while (i < n) {
+        let b = src.byte(i)
+        if (b == 39) {
+            if (i + 1 < n && src.byte(i + 1) == 39) {
+                i += 2
+                c += 2
+                continue
+            }
+            return (i + 1, ln, c + 1)
+        } else if (b == 10) {
+            ln += 1
+            c = 0
+            i += 1
+        } else {
+            i += 1
+            c += 1
+        }
+    }
+    (i, ln, c)
+}
+
+priv fn skip_triple_string(src: str, start: u64, n: u64, quote: u8, allow_escape: bool, line: u64, col: u64) -> (u64, u64, u64) {
+    let i = start + 3
+    let ln = line
+    let c = col + 3
+    while (i < n) {
+        let b = src.byte(i)
+        if (allow_escape && b == 92 && i + 1 < n) {
+            let next_b = src.byte(i + 1)
+            if (next_b == 10) {
+                ln += 1
+                c = 0
+            } else {
+                c += 2
+            }
+            i += 2
+        } else if (b == quote && i + 2 < n && src.byte(i + 1) == quote && src.byte(i + 2) == quote) {
+            return (i + 3, ln, c + 3)
+        } else if (b == 10) {
+            ln += 1
+            c = 0
+            i += 1
+        } else {
+            i += 1
+            c += 1
+        }
+    }
+    (i, ln, c)
+}
+
+priv fn skip_js_template(src: str, start: u64, n: u64, line: u64, col: u64) -> (u64, u64, u64) {
+    let i = start + 1
+    let ln = line
+    let c = col + 1
+    while (i < n) {
+        let b = src.byte(i)
+        if (b == 92 && i + 1 < n) {
+            let next_b = src.byte(i + 1)
+            if (next_b == 10) {
+                ln += 1
+                c = 0
+            } else {
+                c += 2
+            }
+            i += 2
+        } else if (b == 96) {
+            return (i + 1, ln, c + 1)
+        } else if (b == 36 && i + 1 < n && src.byte(i + 1) == 123) {
+            i += 2
+            c += 2
+            let depth: u64 = 1
+            while (i < n && depth > 0) {
+                let ib = src.byte(i)
+                if (ib == 123) {
+                    depth += 1
+                    i += 1
+                    c += 1
+                } else if (ib == 125) {
+                    depth -= 1
+                    i += 1
+                    c += 1
+                } else if (ib == 34 || ib == 39) {
+                    let (ni, nln, nc) = skip_quoted_string(src, i, n, ib, true, true, ln, c)
+                    i = ni
+                    ln = nln
+                    c = nc
+                } else if (ib == 96) {
+                    let (ni, nln, nc) = skip_js_template(src, i, n, ln, c)
+                    i = ni
+                    ln = nln
+                    c = nc
+                } else if (ib == 47 && i + 1 < n && src.byte(i + 1) == 47) {
+                    let ni = skip_line_comment(src, i + 2, n)
+                    c += ni - i
+                    i = ni
+                } else if (ib == 47 && i + 1 < n && src.byte(i + 1) == 42) {
+                    let (ni, nln, nc) = skip_block_comment(src, i + 2, n, false, ln, c + 2)
+                    i = ni
+                    ln = nln
+                    c = nc
+                } else if (ib == 10) {
+                    ln += 1
+                    c = 0
+                    i += 1
+                } else {
+                    i += 1
+                    c += 1
+                }
+            }
+        } else if (b == 10) {
+            ln += 1
+            c = 0
+            i += 1
+        } else {
+            i += 1
+            c += 1
+        }
+    }
+    (i, ln, c)
+}
+
+priv fn try_skip_raw_string(src: str, start: u64, n: u64, line: u64, col: u64, allow_br: bool) -> Option<(u64, u64, u64)> {
+    let p = start
+    let b0 = src.byte(p)
+    if (allow_br && b0 == 98 && p + 1 < n && src.byte(p + 1) == 114) {
+        p += 2
+    } else if (b0 == 114) {
+        p += 1
+    } else {
+        return .None
+    }
+    let hashes: u64 = 0
+    while (p < n && src.byte(p) == 35) {
+        hashes += 1
+        p += 1
+    }
+    if (p >= n || src.byte(p) != 34) {
+        return .None
+    }
+    let i = p + 1
+    let ln = line
+    let c = col + (i - start)
+    while (i < n) {
+        let b = src.byte(i)
+        if (b == 34) {
+            let matched = true
+            if (i + hashes >= n) {
+                matched = false
+            } else {
+                for h in 0..hashes {
+                    if (src.byte(i + 1 + h) != 35) {
+                        matched = false
+                        break
+                    }
+                }
+            }
+            if (matched) {
+                return .Some((i + 1 + hashes, ln, c + 1 + hashes))
+            }
+            i += 1
+            c += 1
+        } else if (b == 10) {
+            ln += 1
+            c = 0
+            i += 1
+        } else {
+            i += 1
+            c += 1
+        }
+    }
+    .Some((i, ln, c))
+}
+
+priv fn prev_allows_regex(src: str, toks: [Token]) -> bool {
+    let len = toks.len()
+    if (len == 0) {
+        return true
+    }
+    let prev = toks[len - 1]
+    match (prev.kind) {
+        .LParen => true,
+        .LBracket => true,
+        .LBrace => true,
+        .Comma => true,
+        .Semi => true,
+        .Colon => true,
+        .Eq => true,
+        .EqEq => true,
+        .Bang => true,
+        .Question => true,
+        .QuestionQuestion => true,
+        .Amp => true,
+        .AmpAmp => true,
+        .Pipe => true,
+        .PipePipe => true,
+        .Tilde => true,
+        .Plus => true,
+        .Minus => true,
+        .Star => true,
+        .Percent => true,
+        .Caret => true,
+        .FatArrow => true,
+        .LAngle => true,
+        .RAngle => true,
+        .Newline => true,
+        .Ident => {
+            tok_is(src, prev, "return") || tok_is(src, prev, "case") ||
+            tok_is(src, prev, "in") || tok_is(src, prev, "of") ||
+            tok_is(src, prev, "typeof") || tok_is(src, prev, "void") ||
+            tok_is(src, prev, "delete") || tok_is(src, prev, "throw") ||
+            tok_is(src, prev, "yield") || tok_is(src, prev, "await") ||
+            tok_is(src, prev, "else") || tok_is(src, prev, "new") ||
+            tok_is(src, prev, "instanceof") || tok_is(src, prev, "default") ||
+            tok_is(src, prev, "do")
+        },
+        _ => false,
+    }
+}
+
+priv fn try_skip_js_regex(src: str, start: u64, n: u64) -> Option<u64> {
+    let i = start + 1
+    if (i >= n) {
+        return .None
+    }
+    let first = src.byte(i)
+    if (first == 47 || first == 42 || first == 10 || first == 13) {
+        return .None
+    }
+    let in_class = false
+    while (i < n) {
+        let b = src.byte(i)
+        if (b == 10 || b == 13) {
+            return .None
+        }
+        if (b == 92) {
+            if (i + 1 >= n || src.byte(i + 1) == 10 || src.byte(i + 1) == 13) {
+                return .None
+            }
+            i += 2
+            continue
+        }
+        if (b == 91) {
+            in_class = true
+            i += 1
+            continue
+        }
+        if (b == 93) {
+            in_class = false
+            i += 1
+            continue
+        }
+        if (b == 47 && !in_class) {
+            let end = i + 1
+            while (end < n && is_ascii_alpha(src.byte(end))) {
+                end += 1
+            }
+            return .Some(end)
+        }
+        i += 1
+    }
+    .None
+}
+
+pub fn lex(src: str, lang: Lang) -> Vec<Token> {
+    let n = src.len()
+    let est = (n / 5) + 16
+    let toks = Vec.with_capacity<Token>(est)
+    let i: u64 = 0
+    let line: u64 = 1
+    let col: u64 = 0
+    let is_js = is_js_family(lang)
+    let is_c_line = is_c_line_comment_lang(lang)
+    let is_c_block = is_c_block_comment_lang(lang)
+    let is_nested = is_nested_block_comment_lang(lang)
+    let emit_newlines = lang == .Python
+
+    while (i < n) {
+        let b = src.byte(i)
+
+        if (b == 32 || b == 9 || b == 13) {
+            i += 1
+            if (b == 9) { col += 4 } else if (b == 32) { col += 1 }
+            continue
+        }
+        if (b == 10) {
+            if (emit_newlines) {
+                toks.push(Token { kind: .Newline, start: i, end: i + 1, line: line, col: col })
+            }
+            line += 1
+            col = 0
+            i += 1
+            continue
+        }
+
+        if (lang == .Sql && b == 45 && i + 1 < n && src.byte(i + 1) == 45) {
+            let ni = skip_line_comment(src, i + 2, n)
+            col += ni - i
+            i = ni
+            continue
+        }
+
+        if (b == 47 && i + 1 < n) {
+            let b1 = src.byte(i + 1)
+            if (is_c_line && b1 == 47) {
+                let ni = skip_line_comment(src, i + 2, n)
+                col += ni - i
+                i = ni
+                continue
+            }
+            if (is_c_block && b1 == 42) {
+                let (ni, nln, nc) = skip_block_comment(src, i + 2, n, is_nested, line, col + 2)
+                i = ni
+                line = nln
+                col = nc
+                continue
+            }
+        }
+
+        if (is_js && b == 47 && prev_allows_regex(src, toks)) {
+            if (try_skip_js_regex(src, i, n) is .Some(end_idx)) {
+                toks.push(Token { kind: .Regex, start: i, end: end_idx, line: line, col: col })
+                col += end_idx - i
+                i = end_idx
+                continue
+            }
+        }
+
+        if (lang == .Python && b == 35) {
+            let ni = skip_line_comment(src, i + 1, n)
+            col += ni - i
+            i = ni
+            continue
+        }
+
+        if ((lang == .Rust || lang == .Blood) && (b == 114 || b == 98)) {
+            let allow_br = lang == .Rust
+            if (try_skip_raw_string(src, i, n, line, col, allow_br) is .Some((ni, nln, nc))) {
+                toks.push(Token { kind: .Str, start: i, end: ni, line: line, col: col })
+                i = ni
+                line = nln
+                col = nc
+                continue
+            }
+        }
+
+        if (lang == .Python && (b == 114 || b == 82 || b == 98 || b == 66 || b == 102 || b == 70) && i + 1 < n) {
+            let next_b = src.byte(i + 1)
+            if (next_b == 34 || next_b == 39) {
+                let is_raw = b == 114 || b == 82
+                let allow_esc = !is_raw
+                if (i + 3 < n && src.byte(i + 2) == next_b && src.byte(i + 3) == next_b) {
+                    let (ni, nln, nc) = skip_triple_string(src, i + 1, n, next_b, allow_esc, line, col + 1)
+                    toks.push(Token { kind: .Str, start: i, end: ni, line: line, col: col })
+                    i = ni
+                    line = nln
+                    col = nc
+                    continue
+                }
+                let (ni, nln, nc) = skip_quoted_string(src, i + 1, n, next_b, allow_esc, false, line, col + 1)
+                toks.push(Token { kind: .Str, start: i, end: ni, line: line, col: col })
+                i = ni
+                line = nln
+                col = nc
+                continue
+            }
+        }
+
+        if ((lang == .Python || lang == .Kotlin || lang == .Swift || lang == .Blood) && b == 34 && i + 2 < n && src.byte(i + 1) == 34 && src.byte(i + 2) == 34) {
+            let allow_esc = lang != .Kotlin
+            let (ni, nln, nc) = skip_triple_string(src, i, n, 34, allow_esc, line, col)
+            toks.push(Token { kind: .Str, start: i, end: ni, line: line, col: col })
+            i = ni
+            line = nln
+            col = nc
+            continue
+        }
+
+        if (lang == .Python && b == 39 && i + 2 < n && src.byte(i + 1) == 39 && src.byte(i + 2) == 39) {
+            let (ni, nln, nc) = skip_triple_string(src, i, n, 39, true, line, col)
+            toks.push(Token { kind: .Str, start: i, end: ni, line: line, col: col })
+            i = ni
+            line = nln
+            col = nc
+            continue
+        }
+
+        if (b == 34) {
+            let (ni, nln, nc) = skip_quoted_string(src, i, n, 34, lang != .Sql, is_js, line, col)
+            toks.push(Token { kind: .Str, start: i, end: ni, line: line, col: col })
+            i = ni
+            line = nln
+            col = nc
+            continue
+        }
+
+        if (b == 39) {
+            if (lang == .Sql) {
+                let (ni, nln, nc) = skip_sql_single_string(src, i, n, line, col)
+                toks.push(Token { kind: .Str, start: i, end: ni, line: line, col: col })
+                i = ni
+                line = nln
+                col = nc
+                continue
+            }
+            if (lang == .Rust || lang == .Blood) {
+                if (i + 2 < n && src.byte(i + 1) != 92 && src.byte(i + 2) == 39) {
+                    toks.push(Token { kind: .Str, start: i, end: i + 3, line: line, col: col })
+                    i += 3
+                    col += 3
+                    continue
+                }
+                if (i + 1 < n && src.byte(i + 1) == 92) {
+                    let (ni, nln, nc) = skip_quoted_string(src, i, n, 39, true, true, line, col)
+                    toks.push(Token { kind: .Str, start: i, end: ni, line: line, col: col })
+                    i = ni
+                    line = nln
+                    col = nc
+                    continue
+                }
+                toks.push(Token { kind: .Other, start: i, end: i + 1, line: line, col: col })
+                i += 1
+                col += 1
+                continue
+            }
+            let (ni, nln, nc) = skip_quoted_string(src, i, n, 39, true, is_js, line, col)
+            toks.push(Token { kind: .Str, start: i, end: ni, line: line, col: col })
+            i = ni
+            line = nln
+            col = nc
+            continue
+        }
+
+        if (b == 96) {
+            if (lang == .Go) {
+                let (ni, nln, nc) = skip_quoted_string(src, i, n, 96, false, false, line, col)
+                toks.push(Token { kind: .Str, start: i, end: ni, line: line, col: col })
+                i = ni
+                line = nln
+                col = nc
+                continue
+            }
+            if (is_js) {
+                let (ni, nln, nc) = skip_js_template(src, i, n, line, col)
+                toks.push(Token { kind: .Str, start: i, end: ni, line: line, col: col })
+                i = ni
+                line = nln
+                col = nc
+                continue
+            }
+        }
+
+        if (is_ident_start(b)) {
+            let start = i
+            let start_col = col
+            i += 1
+            col += 1
+            while (i < n && is_ident_cont(src.byte(i))) {
+                i += 1
+                col += 1
+            }
+            toks.push(Token { kind: .Ident, start: start, end: i, line: line, col: start_col })
+            continue
+        }
+
+        if (is_digit(b)) {
+            let start = i
+            let start_col = col
+            i += 1
+            col += 1
+            while (i < n && (is_ident_cont(src.byte(i)) || src.byte(i) == 46)) {
+                i += 1
+                col += 1
+            }
+            toks.push(Token { kind: .Num, start: start, end: i, line: line, col: start_col })
+            continue
+        }
+
+        let start = i
+        let start_col = col
+        if (b == 123) { toks.push(Token { kind: .LBrace, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 125) { toks.push(Token { kind: .RBrace, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 40) { toks.push(Token { kind: .LParen, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 41) { toks.push(Token { kind: .RParen, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 91) { toks.push(Token { kind: .LBracket, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 93) { toks.push(Token { kind: .RBracket, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 60) { toks.push(Token { kind: .LAngle, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 62) { toks.push(Token { kind: .RAngle, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 59) { toks.push(Token { kind: .Semi, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 44) { toks.push(Token { kind: .Comma, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 46) { toks.push(Token { kind: .Dot, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 47) { toks.push(Token { kind: .Slash, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 64) { toks.push(Token { kind: .At, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 35) { toks.push(Token { kind: .Hash, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 42) { toks.push(Token { kind: .Star, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 33) { toks.push(Token { kind: .Bang, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 126) { toks.push(Token { kind: .Tilde, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 43) { toks.push(Token { kind: .Plus, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 37) { toks.push(Token { kind: .Percent, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+        if (b == 94) { toks.push(Token { kind: .Caret, start: start, end: i + 1, line: line, col: start_col }); i += 1; col += 1; continue }
+
+        if (b == 45) {
+            if (i + 1 < n && src.byte(i + 1) == 62) {
+                toks.push(Token { kind: .Arrow, start: start, end: i + 2, line: line, col: start_col })
+                i += 2; col += 2; continue
+            }
+            toks.push(Token { kind: .Minus, start: start, end: i + 1, line: line, col: start_col })
+            i += 1; col += 1; continue
+        }
+
+        if (b == 58) {
+            if (i + 1 < n && src.byte(i + 1) == 58) {
+                toks.push(Token { kind: .ColonColon, start: start, end: i + 2, line: line, col: start_col })
+                i += 2; col += 2; continue
+            }
+            toks.push(Token { kind: .Colon, start: start, end: i + 1, line: line, col: start_col })
+            i += 1; col += 1; continue
+        }
+        if (b == 61) {
+            if (i + 1 < n && src.byte(i + 1) == 62) {
+                toks.push(Token { kind: .FatArrow, start: start, end: i + 2, line: line, col: start_col })
+                i += 2; col += 2; continue
+            }
+            if (i + 1 < n && src.byte(i + 1) == 61) {
+                toks.push(Token { kind: .EqEq, start: start, end: i + 2, line: line, col: start_col })
+                i += 2; col += 2; continue
+            }
+            toks.push(Token { kind: .Eq, start: start, end: i + 1, line: line, col: start_col })
+            i += 1; col += 1; continue
+        }
+        if (b == 38) {
+            if (i + 1 < n && src.byte(i + 1) == 38) {
+                toks.push(Token { kind: .AmpAmp, start: start, end: i + 2, line: line, col: start_col })
+                i += 2; col += 2; continue
+            }
+            toks.push(Token { kind: .Amp, start: start, end: i + 1, line: line, col: start_col })
+            i += 1; col += 1; continue
+        }
+        if (b == 124) {
+            if (i + 1 < n && src.byte(i + 1) == 124) {
+                toks.push(Token { kind: .PipePipe, start: start, end: i + 2, line: line, col: start_col })
+                i += 2; col += 2; continue
+            }
+            toks.push(Token { kind: .Pipe, start: start, end: i + 1, line: line, col: start_col })
+            i += 1; col += 1; continue
+        }
+        if (b == 63) {
+            if (i + 1 < n && src.byte(i + 1) == 63) {
+                toks.push(Token { kind: .QuestionQuestion, start: start, end: i + 2, line: line, col: start_col })
+                i += 2; col += 2; continue
+            }
+            if (i + 1 < n && src.byte(i + 1) == 46) {
+                toks.push(Token { kind: .QuestionDot, start: start, end: i + 2, line: line, col: start_col })
+                i += 2; col += 2; continue
+            }
+            toks.push(Token { kind: .Question, start: start, end: i + 1, line: line, col: start_col })
+            i += 1; col += 1; continue
+        }
+
+        toks.push(Token { kind: .Other, start: start, end: i + 1, line: line, col: start_col })
+        i += 1
+        col += 1
+    }
+
+    toks
+}

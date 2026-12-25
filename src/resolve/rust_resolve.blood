@@ -1,0 +1,375 @@
+namespace dora
+
+pub struct RustCrate {
+    pub name: str,
+    pub mod_name: str,
+    pub dir: str,
+    pub src_dir: str,
+    pub lib_file: str,
+    pub bin_file: str,
+}
+
+pub struct RustResolver {
+    pub root: str,
+    pub crates: Vec<RustCrate>,
+    pub crate_by_mod: Map<str, u64>,
+    pub file_by_path: Map<str, u64>,
+}
+
+priv fn rust_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(res)
+}
+
+priv fn extract_toml_string(line: str) -> Option<str> {
+    let q1 = line.find("\"") catch { NotFound { .. } => return .None }
+    let rest = line[q1 + 1..line.len()].clone()
+    let q2 = rest.find("\"") catch { NotFound { .. } => return .None }
+    .Some(rest[0..q2].clone())
+}
+
+priv fn strip_toml_comment(line: str) -> str {
+    let in_str = false
+    let n = line.len()
+    for i in 0..n {
+        let b = line.byte(i)
+        if (b == '"') {
+            in_str = !in_str
+        } else if (b == '#' && !in_str) {
+            return line[0..i].trim()
+        }
+    }
+    line.trim()
+}
+
+priv fn parse_cargo_members(text: str) -> Vec<str> {
+    let members: Vec<str> = []
+    let section = ""
+    let in_members = false
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line)
+        if (line.is_empty()) {
+            continue
+        }
+        if (line.starts_with("[")) {
+            section = line.clone()
+            in_members = false
+            continue
+        }
+        if (section == "[workspace]") {
+            if (line.starts_with("members")) {
+                in_members = true
+            }
+            if (in_members) {
+                let start: u64 = 0
+                loop (pos: u64 = start) {
+                    let q1 = line.find_from("\"", pos) catch { NotFound { .. } => break }
+                    let q2 = line.find_from("\"", q1 + 1) catch { NotFound { .. } => break }
+                    let item = line[q1 + 1..q2].clone()
+                    if (!item.is_empty()) {
+                        members.push(item)
+                    }
+                    continue(q2 + 1)
+                }
+                if (line.contains("]")) {
+                    in_members = false
+                }
+            }
+        }
+    }
+    members
+}
+
+priv fn parse_cargo_crate(toml_path: str, crate_dir: str) -> Option<RustCrate> needs { std.sys.Fs } {
+    let .Some(text) = rust_read_text_opt(toml_path) else { return .None }
+    let section = ""
+    let name = ""
+    let lib_path = ""
+    for raw_line in text.lines() {
+        let line = strip_toml_comment(raw_line)
+        if (line.is_empty()) {
+            continue
+        }
+        if (line.starts_with("[")) {
+            section = line.clone()
+            continue
+        }
+        if (section == "[package]" && line.starts_with("name")) {
+            if (line.contains("=")) {
+                if (extract_toml_string(line) is .Some(v)) {
+                    name = v
+                }
+            }
+        } else if (section == "[lib]" && line.starts_with("path")) {
+            if (line.contains("=")) {
+                if (extract_toml_string(line) is .Some(v)) {
+                    lib_path = v
+                }
+            }
+        }
+    }
+    if (name.is_empty()) {
+        return .None
+    }
+    let mod_name = name.replace("-", "_")
+    let src_dir = join_norm(crate_dir, "src")
+    let lib_file = if (!lib_path.is_empty()) {
+        join_norm(crate_dir, lib_path)
+    } else {
+        join_norm(src_dir, "lib.rs")
+    }
+    let bin_file = join_norm(src_dir, "main.rs")
+    .Some(RustCrate {
+        name: name,
+        mod_name: mod_name,
+        dir: crate_dir.clone(),
+        src_dir: src_dir,
+        lib_file: lib_file,
+        bin_file: bin_file,
+    })
+}
+
+pub fn build_rust_resolver(root: str, file_by_path: Map<str, u64>) -> RustResolver needs { std.sys.Fs } {
+    let norm_root = norm_path(root)
+    let crates: Vec<RustCrate> = []
+    let crate_by_mod: Map<str, u64> = Map.new()
+    let seen_dirs: Set<str> = Set.new()
+    let root_toml = join_norm(norm_root, "Cargo.toml")
+    if (rust_read_text_opt(root_toml) is .Some(root_text)) {
+        if (parse_cargo_crate(root_toml, norm_root) is .Some(c)) {
+            if (seen_dirs.insert(c.dir.clone())) {
+                let idx = crates.len()
+                crate_by_mod.insert(c.mod_name.clone(), idx)
+                crates.push(c)
+            }
+        }
+        let members = parse_cargo_members(root_text)
+        for m in members {
+            let clean = strip_leading_dot_slash(m)
+            if (clean.ends_with("/*")) {
+                let parent = join_norm(norm_root, clean[0..clean.len() - 2].clone())
+                let entries = std.sys.Fs.list(parent) catch {
+                    std.sys.IoError { .. } => continue,
+                }
+                for ent in entries {
+                    if (ent.kind == .Dir && !ent.name.starts_with(".")) {
+                        let cdir = join_norm(parent, ent.name)
+                        let ctoml = join_norm(cdir, "Cargo.toml")
+                        if (parse_cargo_crate(ctoml, cdir) is .Some(c)) {
+                            if (seen_dirs.insert(c.dir.clone())) {
+                                let idx = crates.len()
+                                crate_by_mod.insert(c.mod_name.clone(), idx)
+                                crates.push(c)
+                            }
+                        }
+                    }
+                }
+            } else {
+                let cdir = join_norm(norm_root, clean)
+                let ctoml = join_norm(cdir, "Cargo.toml")
+                if (parse_cargo_crate(ctoml, cdir) is .Some(c)) {
+                    if (seen_dirs.insert(c.dir.clone())) {
+                        let idx = crates.len()
+                        crate_by_mod.insert(c.mod_name.clone(), idx)
+                        crates.push(c)
+                    }
+                }
+            }
+        }
+    }
+    RustResolver {
+        root: norm_root,
+        crates: crates,
+        crate_by_mod: crate_by_mod,
+        file_by_path: file_by_path.clone(),
+    }
+}
+
+priv fn find_crate_for_file(res: RustResolver, file_path: str) -> Option<u64> {
+    let best_idx: u64 = 0
+    let best_len: u64 = 0
+    let found = false
+    for i in 0..res.crates.len() {
+        let c = res.crates[i]
+        let prefix = if (c.dir.ends_with("/")) { c.dir.clone() } else { "${c.dir}/" }
+        if (file_path.starts_with(prefix) && c.dir.len() >= best_len) {
+            best_idx = i
+            best_len = c.dir.len()
+            found = true
+        }
+    }
+    if (found) { .Some(best_idx) } else { .None }
+}
+
+priv fn resolve_rust_segments(file_by_path: Map<str, u64>, base_dir: str, segments: [str]) -> Option<u64> {
+    if (segments.is_empty()) {
+        return .None
+    }
+    let cur = base_dir.clone()
+    let best: Option<u64> = .None
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        if (seg == "*" || seg == "self") {
+            break
+        }
+        let rs_file = join_norm(cur, "$seg.rs")
+        let mod_file = join_norm(cur, "$seg/mod.rs")
+        if (file_by_path.lookup(rs_file) is .Some(idx)) {
+            best = .Some(idx)
+            cur = join_norm(cur, seg)
+        } else if (file_by_path.lookup(mod_file) is .Some(idx)) {
+            best = .Some(idx)
+            cur = join_norm(cur, seg)
+        } else {
+            break
+        }
+    }
+    best
+}
+
+priv fn rust_mod_dir_of(file_path: str) -> str {
+    let base = basename_of(file_path)
+    let dir = dir_of(file_path)
+    if (base == "mod.rs" || base == "lib.rs" || base == "main.rs") {
+        return dir
+    }
+    if (base.ends_with(".rs")) {
+        let stem = base[0..base.len() - 3].clone()
+        return join_norm(dir, stem)
+    }
+    dir
+}
+
+pub fn resolve_rust_mod(res: RustResolver, from_file: str, mod_name: str) -> ResolveOutcome {
+    let norm_from = norm_path(from_file)
+    let dir = dir_of(norm_from)
+    let sub_dir = rust_mod_dir_of(norm_from)
+    let candidates = [
+        join_norm(sub_dir, "$mod_name.rs"),
+        join_norm(sub_dir, "$mod_name/mod.rs"),
+        join_norm(dir, "$mod_name.rs"),
+        join_norm(dir, "$mod_name/mod.rs"),
+    ]
+    for c in candidates {
+        if (res.file_by_path.lookup(c) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+    }
+    ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+}
+
+pub fn resolve_rust_import(res: RustResolver, from_file: str, raw_spec: str) -> ResolveOutcome {
+    let spec = raw_spec.trim()
+    if (spec.is_empty()) {
+        return ResolveOutcome { status: .External, target_idx: 0 }
+    }
+    if (spec.starts_with("mod ")) {
+        let mod_name = spec[4..spec.len()].trim()
+        if (mod_name.is_empty()) {
+            return ResolveOutcome { status: .External, target_idx: 0 }
+        }
+        return resolve_rust_mod(res, from_file, mod_name)
+    }
+    let norm_from = norm_path(from_file)
+    let parts = spec.split("::")
+    if (parts.is_empty()) {
+        return ResolveOutcome { status: .External, target_idx: 0 }
+    }
+    let head = parts[0]
+    if (head == "crate") {
+        let .Some(c_idx) = find_crate_for_file(res, norm_from) else {
+            return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+        }
+        let crate_info = res.crates[c_idx]
+        if (parts.len() == 1) {
+            if (res.file_by_path.lookup(crate_info.lib_file) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+            if (res.file_by_path.lookup(crate_info.bin_file) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+            return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+        }
+        let rest = parts.slice(1, parts.len())
+        if (resolve_rust_segments(res.file_by_path, crate_info.src_dir, rest) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        if (res.file_by_path.lookup(crate_info.lib_file) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        if (res.file_by_path.lookup(crate_info.bin_file) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+    }
+    if (head == "self") {
+        let base = rust_mod_dir_of(norm_from)
+        let rest = parts.slice(1, parts.len())
+        if (resolve_rust_segments(res.file_by_path, base, rest) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        let dir = dir_of(norm_from)
+        if (resolve_rust_segments(res.file_by_path, dir, rest) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+    }
+    if (head == "super") {
+        let cur = dir_of(norm_from)
+        let base_name = basename_of(norm_from)
+        if (base_name == "mod.rs") {
+            cur = dir_of(cur)
+        }
+        let i: u64 = 0
+        while (i < parts.len() && parts[i] == "super") {
+            if (i > 0) {
+                cur = dir_of(cur)
+            }
+            i += 1
+        }
+        let rest = parts.slice(i, parts.len())
+        if (rest.is_empty()) {
+            let mod_rs = join_norm(cur, "mod.rs")
+            if (res.file_by_path.lookup(mod_rs) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+            let lib_rs = join_norm(cur, "lib.rs")
+            if (res.file_by_path.lookup(lib_rs) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+            return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+        }
+        if (resolve_rust_segments(res.file_by_path, cur, rest) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        let mod_rs = join_norm(cur, "mod.rs")
+        if (res.file_by_path.lookup(mod_rs) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        let lib_rs = join_norm(cur, "lib.rs")
+        if (res.file_by_path.lookup(lib_rs) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+    }
+    if (res.crate_by_mod.lookup(head) is .Some(c_idx)) {
+        let crate_info = res.crates[c_idx]
+        if (parts.len() > 1) {
+            let rest = parts.slice(1, parts.len())
+            if (resolve_rust_segments(res.file_by_path, crate_info.src_dir, rest) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+        }
+        if (res.file_by_path.lookup(crate_info.lib_file) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        if (res.file_by_path.lookup(crate_info.bin_file) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+    }
+    ResolveOutcome { status: .External, target_idx: 0 }
+}

@@ -1,6 +1,5 @@
 ---
 import "../styles/global.css";
-import { BookOpen, FileCode, Github, Home, Terminal } from "lucide-astro";
 
 interface Props {
 	title: string;
@@ -9,27 +8,29 @@ interface Props {
 
 const {
 	title,
-	description = "Code context CLI for AI agents. Fast, local, and built for speed.",
+	description = "Give your coding agent a map. Zero-config codebase graph & query CLI written in Blood — ~5–25 ms warm, 10 languages built in, single binary.",
 } = Astro.props;
 const currentPath = Astro.url.pathname;
 const canonicalURL = new URL(currentPath, "https://dora-cli.dev").href;
 ---
 
 <!doctype html>
-<html lang="en" class="dark">
+<html lang="en">
     <head>
         <meta charset="UTF-8" />
         <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+        <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
         <link rel="icon" type="image/png" href="/favicon.png" />
         <link rel="canonical" href={canonicalURL} />
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
         <link
-            href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&display=swap"
+            href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;700&display=swap"
             rel="stylesheet"
         />
         <title>{title}</title>
         <meta name="description" content={description} />
+        <meta name="theme-color" content="#0F181D" />
         <meta name="generator" content={Astro.generator} />
 
         <!-- Open Graph -->
@@ -53,90 +54,160 @@ const canonicalURL = new URL(currentPath, "https://dora-cli.dev").href;
             content="https://dora-cli.dev/og-image.webp"
         />
     </head>
-    <body class="bg-zinc-950 text-zinc-100 min-h-screen">
-        <nav
-            class="border-b border-zinc-800 bg-zinc-950/50 backdrop-blur-sm sticky top-0 z-50"
-        >
-            <div class="max-w-6xl mx-auto px-4 sm:px-6 py-3 sm:py-4">
-                <div class="flex items-center justify-between">
+    <body class="bg-ink text-paper min-h-screen antialiased">
+        <header class="sticky top-0 z-50 bg-ink/90 backdrop-blur-md">
+            <div class="mx-auto flex h-16 max-w-[1440px] items-center justify-between pl-5 pr-2 lg:h-[72px] lg:px-20">
+                <a href="/" class="flex items-center gap-2 lg:gap-2.5 focus:outline-none">
+                    <svg
+                        width="32"
+                        height="32"
+                        viewBox="76 76 360 360"
+                        xmlns="http://www.w3.org/2000/svg"
+                        class="h-7 w-7 shrink-0 lg:h-8 lg:w-8"
+                        aria-hidden="true"
+                    >
+                        <circle cx="256" cy="256" r="158" fill="none" stroke="#3A5563" stroke-width="24" />
+                        <polygon points="344,168 286,286 226,226" fill="#2DD4BF" />
+                        <polygon points="168,344 226,226 286,286" fill="#F1F5F9" />
+                        <circle cx="256" cy="256" r="24" fill="#0F181D" />
+                    </svg>
+                    <span class="text-[21px] font-bold leading-7 tracking-[-0.03em] text-paper lg:text-[22px]">
+                        dora
+                    </span>
+                    <span class="hidden font-mono text-[13px] leading-7 text-haze lg:inline">
+                        3.0.0
+                    </span>
+                </a>
+
+                <!-- Desktop nav -->
+                <nav class="hidden items-center gap-9 lg:flex" aria-label="Primary">
                     <a
-                        href="/"
-                        class="flex items-center gap-2 text-lg sm:text-xl font-bold text-blue-500"
-                        class:list={[
-                            "hover:text-blue-500 transition-colors flex items-center gap-1.5",
-                            currentPath === "/"
-                                ? "text-blue-500"
-                                : "text-zinc-400",
-                        ]}
+                        href="#why-dora"
+                        class="text-[15px] font-medium leading-5 text-fog transition-colors hover:text-paper"
                     >
-                        <Terminal class="w-5 h-5 sm:w-6 sm:h-6" />
+                        Why Dora
                     </a>
-                    <div
-                        class="flex items-center gap-3 sm:gap-6 text-sm sm:text-base"
+                    <a
+                        href="#commands"
+                        class="text-[15px] font-medium leading-5 text-fog transition-colors hover:text-paper"
                     >
-                        <a
-                            href="/docs"
-                            class:list={[
-                                "hover:text-blue-500 transition-colors flex items-center gap-1.5",
-                                currentPath === "/docs"
-                                    ? "text-blue-500"
-                                    : "text-zinc-400",
-                            ]}
-                        >
-                            <BookOpen class="w-4 h-4 sm:hidden" />
-                            <span class="hidden sm:inline">Docs</span>
-                        </a>
-                        <a
-                            href="/commands"
-                            class:list={[
-                                "hover:text-blue-500 transition-colors flex items-center gap-1.5",
-                                currentPath === "/commands"
-                                    ? "text-blue-500"
-                                    : "text-zinc-400",
-                            ]}
-                        >
-                            <FileCode class="w-4 h-4 sm:hidden" />
-                            <span class="hidden sm:inline">Commands</span>
-                        </a>
-                        <a
-                            href="https://github.com/butttons/dora"
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            class="text-zinc-400 hover:text-blue-500 transition-colors"
-                        >
-                            <Github class="w-4 h-4" />
-                        </a>
-                    </div>
-                </div>
-            </div>
-        </nav>
-        <main>
-            <slot />
-        </main>
-        <footer class="border-t border-zinc-800 mt-20">
-            <div class="max-w-6xl mx-auto px-6 py-8">
-                <div
-                    class="flex items-center justify-between text-zinc-500 text-sm"
-                >
-                    <p>
-                        Built by <a
-                            href="https://butttons.dev"
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            class="text-blue-500 hover:underline">Yash</a
-                        >
-                    </p>
+                        Commands
+                    </a>
                     <a
                         href="https://github.com/butttons/dora"
                         target="_blank"
                         rel="noopener noreferrer"
-                        class="text-blue-500 hover:text-blue-400 transition-colors flex items-center gap-1.5"
+                        class="text-[15px] font-medium leading-5 text-fog transition-colors hover:text-paper"
                     >
-                        <Github class="w-4 h-4" />
-                        <span class="hidden sm:inline">GitHub</span>
+                        GitHub
+                    </a>
+                </nav>
+
+                <!-- Mobile menu toggle -->
+                <button
+                    id="mobile-menu-toggle"
+                    type="button"
+                    aria-label="Toggle navigation menu"
+                    aria-expanded="false"
+                    aria-controls="mobile-menu"
+                    class="flex h-12 w-12 items-center justify-center text-paper lg:hidden"
+                >
+                    <svg width="22" height="22" viewBox="0 0 22 22" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+                        <path id="menu-icon-bars" d="M3 7.5H19M3 14.5H19" stroke="#F1F5F9" stroke-width="1.75" stroke-linecap="round" />
+                        <path id="menu-icon-close" d="M5 5L17 17M17 5L5 17" stroke="#F1F5F9" stroke-width="1.75" stroke-linecap="round" class="hidden" />
+                    </svg>
+                </button>
+            </div>
+
+            <!-- Mobile dropdown -->
+            <nav
+                id="mobile-menu"
+                aria-label="Mobile"
+                class="hidden border-t border-ring bg-hull px-5 py-4 lg:hidden"
+            >
+                <div class="flex flex-col gap-3">
+                    <a href="#why-dora" class="mobile-nav-link py-1 text-[16px] font-medium text-fog transition-colors hover:text-paper">
+                        Why Dora
+                    </a>
+                    <a href="#commands" class="mobile-nav-link py-1 text-[16px] font-medium text-fog transition-colors hover:text-paper">
+                        Commands
+                    </a>
+                    <a href="#agents" class="mobile-nav-link py-1 text-[16px] font-medium text-fog transition-colors hover:text-paper">
+                        SKILL.md &amp; MCP
+                    </a>
+                    <a href="#install" class="mobile-nav-link py-1 text-[16px] font-medium text-needle transition-colors hover:text-paper">
+                        Install
+                    </a>
+                    <a
+                        href="https://github.com/butttons/dora"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="mobile-nav-link py-1 text-[16px] font-medium text-fog transition-colors hover:text-paper"
+                    >
+                        GitHub
                     </a>
                 </div>
+            </nav>
+        </header>
+
+        <main>
+            <slot />
+        </main>
+
+        <footer class="border-t border-ring">
+            <div class="mx-auto flex max-w-[1440px] flex-col items-start gap-5 px-5 py-8 lg:h-24 lg:flex-row lg:items-center lg:justify-between lg:px-20 lg:py-0">
+                <div class="order-1 flex flex-wrap items-center gap-6 lg:order-2 lg:gap-8">
+                    <a href="#why-dora" class="text-[15px] leading-6 text-fog transition-colors hover:text-paper lg:leading-5">
+                        Why Dora
+                    </a>
+                    <a href="#commands" class="text-[15px] leading-6 text-fog transition-colors hover:text-paper lg:leading-5">
+                        Commands
+                    </a>
+                    <a href="/llms.txt" class="text-[15px] leading-6 text-fog transition-colors hover:text-paper lg:leading-5">
+                        llms.txt
+                    </a>
+                    <a
+                        href="https://github.com/butttons/dora"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="text-[15px] leading-6 text-fog transition-colors hover:text-paper lg:leading-5"
+                    >
+                        GitHub
+                    </a>
+                </div>
+                <p class="order-2 text-[15px] leading-6 text-fog lg:order-1 lg:leading-5">
+                    Built by <a
+                        href="https://butttons.dev"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="text-paper transition-colors hover:text-needle"
+                    >Yash</a>. MIT licensed.
+                </p>
             </div>
         </footer>
+
+        <script>
+            const toggle = document.getElementById("mobile-menu-toggle");
+            const menu = document.getElementById("mobile-menu");
+            const bars = document.getElementById("menu-icon-bars");
+            const closeIcon = document.getElementById("menu-icon-close");
+
+            function setMenuOpen(open: boolean) {
+                if (!menu || !toggle || !bars || !closeIcon) return;
+                menu.classList.toggle("hidden", !open);
+                bars.classList.toggle("hidden", open);
+                closeIcon.classList.toggle("hidden", !open);
+                toggle.setAttribute("aria-expanded", String(open));
+            }
+
+            toggle?.addEventListener("click", () => {
+                const isOpen = toggle.getAttribute("aria-expanded") === "true";
+                setMenuOpen(!isOpen);
+            });
+
+            document.querySelectorAll(".mobile-nav-link").forEach((link) => {
+                link.addEventListener("click", () => setMenuOpen(false));
+            });
+        </script>
     </body>
 </html>

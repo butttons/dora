@@ -1,0 +1,63 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "diff"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:8be2c30cd6391d87759a95c0fd09fb5b49055130f5c4e3e52a08ac10ee943411"
+      path: "pkg/diff"
+      allow_ffi: true
+      allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"]
+    }
+    LockedDep {
+      name: "git"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:51ac8c5078a8d1271248d194564670d6a1c9bada1458c15e37ad234dbf63f4af"
+      path: "pkg/git"
+      deps: ["diff", "walk"]
+      caps: [.Env, .Fs]
+    }
+    LockedDep {
+      name: "graph"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:f3a0048a9710ed20aadc8dcb43587418adb99fae65a425a552521c73cf5cfb66"
+      path: "pkg/graph"
+    }
+    LockedDep {
+      name: "jsonrpc"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:aee685879c59fb5dc6b6f66f3d184bf3b96fafec1856088dccdcf53c430c87f7"
+      path: "pkg/jsonrpc"
+    }
+    LockedDep {
+      name: "walk"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:93dabafa80fafaf00dbc83bd6d2d36e446a9a8f9e37697cdaa3f169ce7d051b0"
+      path: "pkg/walk"
+      caps: [.Env, .Fs]
+      allow_ffi: true
+    }
+    LockedDep {
+      name: "yaml"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.19"
+      commit: "2d107f137191b2c89b36998034017627a48fbf34"
+      hash: "blake3:0249d3242745dc12c2c260cfdb229b2821ca400fd64f6e3bbe8418b2ff8d9753"
+      path: "pkg/yaml"
+    }
+  ]
+}

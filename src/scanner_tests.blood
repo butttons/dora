@@ -1,0 +1,349 @@
+namespace dora
+
+priv fn has_def(defs: [SymbolDef], name: str, kind: SymbolKind) -> bool {
+    for d in defs {
+        if (d.name == name && d.kind == kind) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_def(defs: [SymbolDef], name: str) -> Option<SymbolDef> {
+    for d in defs {
+        if (d.name == name) {
+            return .Some(SymbolDef {
+                name: d.name.clone(),
+                kind: d.kind,
+                exported: d.exported,
+                start_line: d.start_line,
+                end_line: d.end_line,
+                signature: d.signature.clone(),
+                enclosing: d.enclosing.clone(),
+                complexity: d.complexity,
+                param_count: d.param_count,
+            })
+        }
+    }
+    .None
+}
+
+priv fn has_import(imports: [ImportEntry], spec: str) -> bool {
+    for im in imports {
+        if (im.specifier == spec) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_ref(refs: [RefSite], name: str) -> bool {
+    for r in refs {
+        if (r.name == name) {
+            return true
+        }
+    }
+    false
+}
+
+test "ts imports reexports and optional params" {
+    let src = """
+import type { Foo, Bar as Baz } from './types';
+export { alpha as beta } from './alpha';
+export * from './all';
+export function greet(name?: string, count?: number): string {
+  const ok = name && count ? true : false;
+  return ok ? name : 'hi';
+}
+export class Greeter {
+  say(msg: string) {
+    console.log(msg);
+  }
+}
+export interface Shape { id?: string; }
+export type ID = string;
+export enum Mode { Fast, Slow }
+"""
+    let facts = extract_file("sample.ts", src, 0)
+    assert(facts.lang == .Ts)
+    assert(has_import(facts.imports, "./types"))
+    assert(has_import(facts.imports, "./alpha"))
+    assert(has_import(facts.imports, "./all"))
+    assert(facts.imports[1].is_reexport)
+    assert(facts.imports[2].is_star)
+    assert(has_def(facts.defs, "greet", .Function))
+    assert(has_def(facts.defs, "Greeter", .Class))
+    assert(has_def(facts.defs, "say", .Method))
+    assert(has_def(facts.defs, "Shape", .Interface))
+    assert(has_def(facts.defs, "ID", .TypeAlias))
+    assert(has_def(facts.defs, "Mode", .Enum))
+    let .Some(greet) = find_def(facts.defs, "greet") else { assert(false); return }
+    assert(greet.exported)
+    assert(greet.param_count == 2)
+    assert(greet.complexity == 4)
+    assert(has_ref(facts.refs, "log"))
+}
+
+test "tsx apostrophe regex and wrapped components" {
+    let src = """
+import React, { memo, forwardRef } from 'react';
+const re1 = /foo'bar/;
+const re2 = /\\/\\//gi;
+export const Card = memo(function Card({ title }: { title?: string }) {
+  return <Text>Don't click</Text>;
+});
+export const Input = forwardRef((props: { label?: string }, ref: unknown) => {
+  return <input />;
+});
+export const GenericList = <T,>(items: T[]) => {
+  return items.map(renderItem);
+};
+export function AfterCard() {
+  return helper();
+}
+"""
+    let facts = extract_file("Card.tsx", src, 0)
+    assert(facts.lang == .Tsx)
+    assert(has_def(facts.defs, "Card", .Component))
+    assert(has_def(facts.defs, "Input", .Component))
+    assert(has_def(facts.defs, "GenericList", .ArrowFn))
+    assert(has_def(facts.defs, "AfterCard", .Function))
+    assert(has_ref(facts.refs, "helper"))
+}
+
+test "rust nested use and items" {
+    let src = """
+use crate::a::{b::{c, d}, e};
+mod submod;
+pub struct Config { pub name: String }
+pub enum State { Idle, Run }
+pub trait Runner { fn run(&self); }
+pub const MAX: usize = 10;
+pub type Id = u64;
+impl Runner for Config {
+    fn run(&self) {
+        if true && false {
+            do_work();
+        }
+    }
+}
+"""
+    let facts = extract_file("lib.rs", src, 0)
+    assert(facts.lang == .Rust)
+    assert(has_import(facts.imports, "crate::a::b::c"))
+    assert(has_import(facts.imports, "crate::a::b::d"))
+    assert(has_import(facts.imports, "crate::a::e"))
+    assert(has_import(facts.imports, "mod submod"))
+    assert(has_def(facts.defs, "submod", .Module))
+    let inline_src = "mod tests { fn it_works() {} }\n"
+    let inline_facts = extract_file("inline.rs", inline_src, 0)
+    assert(!has_import(inline_facts.imports, "mod tests"))
+    assert(has_def(inline_facts.defs, "tests", .Module))
+    assert(has_def(facts.defs, "Config", .Struct))
+    assert(has_def(facts.defs, "State", .Enum))
+    assert(has_def(facts.defs, "Runner", .Trait))
+    assert(has_def(facts.defs, "MAX", .Const))
+    assert(has_def(facts.defs, "Id", .TypeAlias))
+    assert(has_def(facts.defs, "run", .Method))
+    assert(has_ref(facts.refs, "do_work"))
+}
+
+test "go imports methods and types" {
+    let src = """
+package main
+import (
+    "fmt"
+    nethttp "net/http"
+)
+type Server struct { port int }
+type Handler interface { Handle() }
+func (s *Server) Start(addr string) {
+    if addr != "" {
+        fmt.Println(addr)
+    }
+}
+func helper() {}
+"""
+    let facts = extract_file("main.go", src, 0)
+    assert(facts.lang == .Go)
+    assert(has_import(facts.imports, "fmt"))
+    assert(has_import(facts.imports, "net/http"))
+    assert(has_def(facts.defs, "Server", .Struct))
+    assert(has_def(facts.defs, "Handler", .Interface))
+    assert(has_def(facts.defs, "Start", .Method))
+    assert(has_def(facts.defs, "helper", .Function))
+    let .Some(start) = find_def(facts.defs, "Start") else { assert(false); return }
+    assert(start.enclosing == "Server")
+    assert(start.exported)
+    assert(has_ref(facts.refs, "Println"))
+}
+
+test "python decorators imports and indent" {
+    let src = """
+import os
+from typing import (
+    List,
+    Optional as Opt,
+)
+
+@dataclass
+class User:
+    def greet(self, who):
+        if who and self:
+            print(who)
+
+@cache
+async def fetch_all(ids):
+    return helper(ids)
+"""
+    let facts = extract_file("app.py", src, 0)
+    assert(facts.lang == .Python)
+    assert(has_import(facts.imports, "os"))
+    assert(has_import(facts.imports, "typing"))
+    assert(has_def(facts.defs, "User", .Class))
+    assert(has_def(facts.defs, "greet", .Method))
+    assert(has_def(facts.defs, "fetch_all", .Function))
+    let .Some(u) = find_def(facts.defs, "User") else { assert(false); return }
+    assert(u.signature.contains("@dataclass"))
+    let .Some(g) = find_def(facts.defs, "greet") else { assert(false); return }
+    assert(g.enclosing == "User")
+    assert(g.end_line == 11)
+    assert(has_ref(facts.refs, "helper"))
+}
+
+test "swift types and funcs" {
+    let src = """
+import Foundation
+protocol Store {
+    func load()
+}
+actor Cache {}
+struct Item {}
+enum Status { case ok }
+extension Item {
+    func describe() {
+        print("item")
+    }
+}
+"""
+    let facts = extract_file("Store.swift", src, 0)
+    assert(facts.lang == .Swift)
+    assert(has_import(facts.imports, "Foundation"))
+    assert(has_def(facts.defs, "Store", .Protocol))
+    assert(has_def(facts.defs, "Cache", .Actor))
+    assert(has_def(facts.defs, "Item", .Struct))
+    assert(has_def(facts.defs, "Status", .Enum))
+    assert(has_def(facts.defs, "describe", .Method))
+    assert(has_ref(facts.refs, "print"))
+}
+
+test "kotlin package and classes" {
+    let src = """
+package com.example.app
+import kotlin.collections.*
+interface Repo
+object Registry
+enum class Color { RED }
+class Service {
+    fun run(x: Int) {
+        when (x) {
+            1 -> println(x)
+        }
+    }
+}
+"""
+    let facts = extract_file("Service.kt", src, 0)
+    assert(facts.lang == .Kotlin)
+    assert(has_import(facts.imports, "kotlin.collections.*"))
+    assert(has_def(facts.defs, "com.example.app", .Module))
+    assert(has_def(facts.defs, "Repo", .Interface))
+    assert(has_def(facts.defs, "Registry", .Object))
+    assert(has_def(facts.defs, "Color", .Enum))
+    assert(has_def(facts.defs, "Service", .Class))
+    assert(has_def(facts.defs, "run", .Method))
+    assert(has_ref(facts.refs, "println"))
+}
+
+test "blood namespace and raw strings" {
+    let src = "namespace demo.app\nimport std.text\npub struct Engine { pub name: str }\npub enum Mode { Fast, Safe }\npub trait Run { fn go(self) }\npub const VERSION: u64 = 3\npriv fn helper() -> str {\n    let s = r\"hello world\"\n    show(s)\n}\n"
+    let facts = extract_file("demo.blood", src, 0)
+    assert(facts.lang == .Blood)
+    assert(has_import(facts.imports, "std.text"))
+    assert(has_def(facts.defs, "demo.app", .Module))
+    assert(has_def(facts.defs, "Engine", .Struct))
+    assert(has_def(facts.defs, "Mode", .Enum))
+    assert(has_def(facts.defs, "Run", .Trait))
+    assert(has_def(facts.defs, "VERSION", .Const))
+    assert(has_def(facts.defs, "helper", .Function))
+    let .Some(h) = find_def(facts.defs, "helper") else { assert(false); return }
+    assert(!h.exported)
+    assert(has_ref(facts.refs, "show"))
+}
+
+test "astro frontmatter and components" {
+    let src = """
+---
+import Layout from './Layout.astro';
+import Header from './Header.astro';
+const title = "Home";
+---
+<Layout>
+  <Header title={title} />
+  <div class="plain">ignored</div>
+</Layout>
+"""
+    let facts = extract_file("index.astro", src, 0)
+    assert(facts.lang == .Astro)
+    assert(has_import(facts.imports, "./Layout.astro"))
+    assert(has_import(facts.imports, "./Header.astro"))
+    assert(has_ref(facts.refs, "Layout"))
+    assert(has_ref(facts.refs, "Header"))
+    assert(!has_ref(facts.refs, "div"))
+}
+
+test "sql create definitions" {
+    let src = """
+-- schema comment
+CREATE TABLE IF NOT EXISTS users (id INT PRIMARY KEY);
+CREATE OR REPLACE VIEW active_users AS SELECT * FROM users;
+CREATE TEMP TABLE scratch (x INT);
+CREATE UNIQUE INDEX idx_users_id ON users(id);
+CREATE TRIGGER trg_users AFTER INSERT ON users BEGIN SELECT 1; END;
+CREATE FUNCTION my_fn() RETURNS INT;
+"""
+    let facts = extract_file("schema.sql", src, 0)
+    assert(facts.lang == .Sql)
+    assert(has_def(facts.defs, "users", .Table))
+    assert(has_def(facts.defs, "active_users", .View))
+    assert(has_def(facts.defs, "scratch", .Table))
+    assert(has_def(facts.defs, "idx_users_id", .Index))
+    assert(has_def(facts.defs, "trg_users", .Trigger))
+    assert(has_def(facts.defs, "my_fn", .Function))
+}
+
+test "markdown headings and links" {
+    let src = """
+# Title
+See [Guide](./guide.md) and [External](https://example.com).
+```md
+# Not a heading
+[skip](./skip.md)
+```
+## Details
+"""
+    let facts = extract_file("README.md", src, 0)
+    assert(facts.lang == .Markdown)
+    assert(has_def(facts.defs, "Title", .Heading))
+    assert(has_def(facts.defs, "Details", .Heading))
+    assert(!has_def(facts.defs, "Not a heading", .Heading))
+    assert(has_import(facts.imports, "./guide.md"))
+    assert(!has_import(facts.imports, "https://example.com"))
+    assert(!has_import(facts.imports, "./skip.md"))
+}
+
+test "unknown file fallback" {
+    let facts = extract_file("data.bin", "line1\nline2\nline3", 0)
+    assert(facts.lang == .Unknown)
+    assert(facts.loc == 3)
+    assert(facts.defs.is_empty())
+}

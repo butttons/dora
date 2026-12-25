@@ -1,0 +1,120 @@
+namespace dora
+
+@derive(std.Json)
+pub struct DocFile {
+    pub path: str,
+    pub headings: u64,
+    pub links: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct DocMatch {
+    pub path: str,
+    pub line: u64,
+    pub snippet: str,
+}
+
+@derive(std.Json)
+pub struct DocsResult {
+    pub mode: str,
+    pub query: str,
+    pub files: Vec<DocFile>,
+    pub matches: Vec<DocMatch>,
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let c = s.byte(i)
+        if (c >= 65 && c <= 90) {
+            b.push_byte(c + 32)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    b.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn query_docs_list(g: CodeGraph) -> DocsResult {
+    let files: Vec<DocFile> = []
+    for f in g.files {
+        if (f.lang != .Markdown) {
+            continue
+        }
+        let headings: u64 = 0
+        for d in f.defs {
+            if (d.kind == .Heading) {
+                headings += 1
+            }
+        }
+        let links: Vec<str> = []
+        let seen: Set<str> = Set.new()
+        for imp in f.imports {
+            if (!imp.specifier.is_empty() && seen.insert(imp.specifier.clone())) {
+                links.push(imp.specifier.clone())
+            }
+        }
+        files.push(DocFile {
+            path: f.path.clone(),
+            headings: headings,
+            links: links,
+        })
+    }
+    files.sort_by { a, b => cmp_text(a.path, b.path) }
+    DocsResult {
+        mode: "list",
+        query: "",
+        files: files,
+        matches: [],
+    }
+}
+
+pub fn query_docs_search(g: CodeGraph, term: str) -> DocsResult needs { std.sys.Fs } {
+    let needle = ascii_lower(term)
+    let matches: Vec<DocMatch> = []
+    if (needle.is_empty()) {
+        return DocsResult {
+            mode: "search",
+            query: term.clone(),
+            files: [],
+            matches: matches,
+        }
+    }
+    for f in g.files {
+        if (f.lang != .Markdown) {
+            continue
+        }
+        let full_path = if (f.path.starts_with("/")) {
+            f.path.clone()
+        } else {
+            std.path.join(g.root, f.path)
+        }
+        let text_opt: Option<str> = try { std.sys.Fs.read_text(full_path)? }
+        let .Some(text) = text_opt else { continue }
+        let line_no: u64 = 1
+        for raw_line in text.lines() {
+            if (ascii_lower(raw_line).contains(needle)) {
+                matches.push(DocMatch {
+                    path: f.path.clone(),
+                    line: line_no,
+                    snippet: raw_line.trim(),
+                })
+            }
+            line_no += 1
+        }
+    }
+    matches.sort_by { a, b =>
+        let c = cmp_text(a.path, b.path)
+        if (c != .Equal) { c }
+        else if (a.line < b.line) { .Less }
+        else if (a.line > b.line) { .Greater }
+        else { .Equal }
+    }
+    DocsResult {
+        mode: "search",
+        query: term.clone(),
+        files: [],
+        matches: matches,
+    }
+}

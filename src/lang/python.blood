@@ -1,0 +1,295 @@
+namespace dora
+
+priv fn py_find_block_end(toks: [Token], header_colon_idx: u64, base_indent: u64) -> (u64, u64) {
+    let n = toks.len()
+    let i = header_colon_idx + 1
+    while (i < n && toks[i].kind == .Newline) {
+        i += 1
+    }
+    if (i >= n) {
+        let ln = if (header_colon_idx < n) { toks[header_colon_idx].line } else { 1 }
+        return (header_colon_idx, ln)
+    }
+    if (toks[i].col <= base_indent) {
+        return (header_colon_idx, toks[header_colon_idx].line)
+    }
+    let last_idx = i
+    let last_line = toks[i].line
+    let at_line_start = false
+    while (i < n) {
+        let t = toks[i]
+        if (t.kind == .Newline) {
+            at_line_start = true
+            i += 1
+            continue
+        }
+        if (at_line_start) {
+            if (t.col <= base_indent) {
+                return (last_idx, last_line)
+            }
+            at_line_start = false
+        }
+        last_idx = i
+        last_line = t.line
+        i += 1
+    }
+    (last_idx, last_line)
+}
+
+priv fn py_complexity(src: str, toks: [Token], start_idx: u64, end_idx: u64) -> u64 {
+    let c: u64 = 1
+    let i = start_idx
+    while (i <= end_idx && i < toks.len()) {
+        let t = toks[i]
+        if (t.kind == .Ident) {
+            if (tok_is(src, t, "if") || tok_is(src, t, "elif") || tok_is(src, t, "for") ||
+                tok_is(src, t, "while") || tok_is(src, t, "except") ||
+                tok_is(src, t, "and") || tok_is(src, t, "or")) {
+                c += 1
+            }
+        }
+        i += 1
+    }
+    c
+}
+
+priv fn py_is_control_kw(src: str, tok: Token) -> bool {
+    tok_is(src, tok, "if") || tok_is(src, tok, "elif") || tok_is(src, tok, "for") ||
+    tok_is(src, tok, "while") || tok_is(src, tok, "return") || tok_is(src, tok, "def") ||
+    tok_is(src, tok, "class") || tok_is(src, tok, "with") || tok_is(src, tok, "except") ||
+    tok_is(src, tok, "not") || tok_is(src, tok, "and") || tok_is(src, tok, "or")
+}
+
+pub fn extract_python(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
+    let n = toks.len()
+    let defs: Vec<SymbolDef> = []
+    let imports: Vec<ImportEntry> = []
+    let refs: Vec<RefSite> = []
+    let pending_decorators: Vec<str> = []
+    let scope_names: Vec<str> = []
+    let scope_indents: Vec<u64> = []
+    let at_line_start = true
+    let i: u64 = 0
+
+    while (i < n) {
+        let t = toks[i]
+        if (t.kind == .Newline) {
+            at_line_start = true
+            i += 1
+            continue
+        }
+        if (at_line_start) {
+            while (!scope_indents.is_empty() && t.col <= scope_indents[scope_indents.len() - 1]) {
+                scope_indents.pop() catch { NotFound => break }
+                scope_names.pop() catch { NotFound => break }
+            }
+            at_line_start = false
+        }
+        let cur_enclosing = if (scope_names.is_empty()) { "" } else { scope_names[scope_names.len() - 1].clone() }
+
+        if (t.kind == .At && i + 1 < n && toks[i + 1].kind == .Ident) {
+            let dec = tok_text(src, toks[i + 1])
+            let p = i + 2
+            while (p < n && toks[p].kind == .Dot && p + 1 < n && toks[p + 1].kind == .Ident) {
+                dec.push(".")
+                dec.push(tok_text(src, toks[p + 1]))
+                p += 2
+            }
+            if (p < n && toks[p].kind == .LParen) {
+                p = (match_delim(toks, p, .LParen, .RParen) ?? p) + 1
+            }
+            pending_decorators.push(dec)
+            i = p
+            continue
+        }
+
+        if (t.kind == .Ident && tok_is(src, t, "from")) {
+            let line = t.line
+            let p = i + 1
+            let mod_path = ""
+            while (p < n && !tok_is(src, toks[p], "import") && toks[p].kind != .Newline) {
+                if (toks[p].kind == .Ident || toks[p].kind == .Dot) {
+                    mod_path.push(tok_text(src, toks[p]))
+                }
+                p += 1
+            }
+            let names: Vec<str> = []
+            let is_star = false
+            if (p < n && tok_is(src, toks[p], "import")) {
+                p += 1
+                if (p < n && toks[p].kind == .LParen) {
+                    let close = match_delim(toks, p, .LParen, .RParen) ?? (n - 1)
+                    let q = p + 1
+                    while (q < close) {
+                        if (toks[q].kind == .Ident) {
+                            if (q + 2 < close && tok_is(src, toks[q + 1], "as") && toks[q + 2].kind == .Ident) {
+                                names.push(tok_text(src, toks[q + 2]))
+                                q += 3
+                                continue
+                            }
+                            names.push(tok_text(src, toks[q]))
+                        }
+                        q += 1
+                    }
+                    p = close + 1
+                } else {
+                    while (p < n && toks[p].kind != .Newline) {
+                        if (toks[p].kind == .Ident) {
+                            if (p + 2 < n && tok_is(src, toks[p + 1], "as") && toks[p + 2].kind == .Ident) {
+                                names.push(tok_text(src, toks[p + 2]))
+                                p += 3
+                                continue
+                            }
+                            names.push(tok_text(src, toks[p]))
+                        } else if (toks[p].kind == .Star) {
+                            is_star = true
+                        }
+                        p += 1
+                    }
+                }
+            }
+            imports.push(ImportEntry {
+                specifier: mod_path,
+                names: names,
+                is_reexport: false,
+                is_star: is_star,
+                is_type_only: false,
+                is_mod_decl: false,
+                line: line,
+            })
+            pending_decorators.clear()
+            i = p
+            continue
+        }
+
+        if (t.kind == .Ident && tok_is(src, t, "import")) {
+            let line = t.line
+            let p = i + 1
+            while (p < n && toks[p].kind != .Newline) {
+                if (toks[p].kind == .Ident) {
+                    let mod_path = tok_text(src, toks[p])
+                    p += 1
+                    while (p < n && toks[p].kind == .Dot && p + 1 < n && toks[p + 1].kind == .Ident) {
+                        mod_path.push(".")
+                        mod_path.push(tok_text(src, toks[p + 1]))
+                        p += 2
+                    }
+                    imports.push(ImportEntry {
+                        specifier: mod_path,
+                        names: [],
+                        is_reexport: false,
+                        is_star: false,
+                        is_type_only: false,
+                        is_mod_decl: false,
+                        line: line,
+                    })
+                    if (p < n && tok_is(src, toks[p], "as") && p + 1 < n) {
+                        p += 2
+                    }
+                } else {
+                    p += 1
+                }
+            }
+            pending_decorators.clear()
+            i = p
+            continue
+        }
+
+        let is_async = t.kind == .Ident && tok_is(src, t, "async") && i + 1 < n && tok_is(src, toks[i + 1], "def")
+        if ((t.kind == .Ident && tok_is(src, t, "def")) || is_async) {
+            let def_idx = if (is_async) { i + 1 } else { i }
+            let base_indent = t.col
+            let start_line = t.line
+            if (def_idx + 1 < n && toks[def_idx + 1].kind == .Ident) {
+                let name = tok_text(src, toks[def_idx + 1])
+                let is_exp = src.byte(toks[def_idx + 1].start) != 95
+                let pcount: u64 = 0
+                let k = def_idx + 2
+                while (k < n && toks[k].kind != .Colon) {
+                    if (toks[k].kind == .LParen) {
+                        let close_p = match_delim(toks, k, .LParen, .RParen) ?? k
+                        pcount = count_params(toks, k, close_p)
+                        k = close_p + 1
+                    } else {
+                        k += 1
+                    }
+                }
+                let (end_idx, end_line) = py_find_block_end(toks, k, base_indent)
+                let comp = py_complexity(src, toks, k, end_idx)
+                let decs = std.mem.take(mut pending_decorators)
+                let sig = line_slice(src, start_line)
+                if (!decs.is_empty()) {
+                    let prefix = "@${std.text.join(decs, " @")} "
+                    prefix.push(sig)
+                    sig = prefix
+                }
+                defs.push(SymbolDef {
+                    name: name.clone(),
+                    kind: if (base_indent > 0) { .Method } else { .Function },
+                    exported: is_exp,
+                    start_line: start_line,
+                    end_line: end_line,
+                    signature: sig,
+                    enclosing: cur_enclosing,
+                    complexity: comp,
+                    param_count: pcount,
+                })
+                scope_names.push(name)
+                scope_indents.push(base_indent)
+                i = k + 1
+                continue
+            }
+        }
+
+        if (t.kind == .Ident && tok_is(src, t, "class") && i + 1 < n && toks[i + 1].kind == .Ident) {
+            let base_indent = t.col
+            let name = tok_text(src, toks[i + 1])
+            let is_exp = src.byte(toks[i + 1].start) != 95
+            let k = i + 2
+            while (k < n && toks[k].kind != .Colon) {
+                if (toks[k].kind == .LParen) {
+                    k = (match_delim(toks, k, .LParen, .RParen) ?? k) + 1
+                } else {
+                    k += 1
+                }
+            }
+            let (_, end_line) = py_find_block_end(toks, k, base_indent)
+            let decs = std.mem.take(mut pending_decorators)
+            let sig = line_slice(src, t.line)
+            if (!decs.is_empty()) {
+                let prefix = "@${std.text.join(decs, " @")} "
+                prefix.push(sig)
+                sig = prefix
+            }
+            defs.push(SymbolDef {
+                name: name.clone(),
+                kind: .Class,
+                exported: is_exp,
+                start_line: t.line,
+                end_line: end_line,
+                signature: sig,
+                enclosing: cur_enclosing,
+                complexity: 1,
+                param_count: 0,
+            })
+            scope_names.push(name)
+            scope_indents.push(base_indent)
+            i = k + 1
+            continue
+        }
+
+        if (t.kind == .Ident && i + 1 < n && toks[i + 1].kind == .LParen && !py_is_control_kw(src, t)) {
+            let qual = if (i >= 2 && toks[i - 1].kind == .Dot && toks[i - 2].kind == .Ident) { tok_text(src, toks[i - 2]) } else { "" }
+            refs.push(RefSite {
+                name: tok_text(src, t),
+                qualifier: qual,
+                line: t.line,
+                enclosing: cur_enclosing,
+            })
+        }
+
+        i += 1
+    }
+
+    (defs, imports, refs)
+}

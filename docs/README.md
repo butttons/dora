@@ -1,43 +1,28 @@
-# Astro Starter Kit: Minimal
+# dora docs
 
-```sh
-pnpm create astro@latest -- --template minimal
-```
+Website for [dora-cli.dev](https://dora-cli.dev), built with Astro 5, Tailwind CSS 4, and deployed to Cloudflare Workers.
 
-> 🧑‍🚀 **Seasoned astronaut?** Delete this file. Have fun!
-
-## 🚀 Project Structure
-
-Inside of your Astro project, you'll see the following folders and files:
+## Structure
 
 ```text
-/
-├── public/
+docs/
+├── public/                # install.sh, llms.txt, robots.txt, og-image.webp, favicon.*
 ├── src/
-│   └── pages/
-│       └── index.astro
+│   ├── components/        # CommandSwitcher.astro, ImpactChart.astro, InstallCard.astro
+│   ├── layouts/           # Layout.astro
+│   ├── pages/             # index.astro, og-image.astro
+│   └── styles/            # global.css
 └── package.json
 ```
 
-Astro looks for `.astro` or `.md` files in the `src/pages/` directory. Each page is exposed as a route based on its file name.
+## Commands
 
-There's nothing special about `src/components/`, but that's where we like to put any Astro/React/Vue/Svelte/Preact components.
+Run from `docs/`:
 
-Any static assets, like images, can be placed in the `public/` directory.
-
-## 🧞 Commands
-
-All commands are run from the root of the project, from a terminal:
-
-| Command                   | Action                                           |
-| :------------------------ | :----------------------------------------------- |
-| `pnpm install`             | Installs dependencies                            |
-| `pnpm dev`             | Starts local dev server at `localhost:4321`      |
-| `pnpm build`           | Build your production site to `./dist/`          |
-| `pnpm preview`         | Preview your build locally, before deploying     |
-| `pnpm astro ...`       | Run CLI commands like `astro add`, `astro check` |
-| `pnpm astro -- --help` | Get help using the Astro CLI                     |
-
-## 👀 Want to learn more?
-
-Feel free to check [our documentation](https://docs.astro.build) or jump into our [Discord server](https://astro.build/chat).
+```bash
+bun install      # Install dependencies
+bun run dev      # Start dev server at http://localhost:4321
+bun run build    # Build production site into ./dist/
+bun run preview  # Preview production build locally
+bun run deploy   # Deploy to Cloudflare Workers
+```

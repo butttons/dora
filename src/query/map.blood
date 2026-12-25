@@ -1,0 +1,256 @@
+namespace dora
+
+@derive(std.Json)
+pub struct LangCount {
+    pub lang: str,
+    pub files: u64,
+    pub defs: u64,
+}
+
+@derive(std.Json)
+pub struct HubEntry {
+    pub path: str,
+    pub rdeps: u64,
+    pub deps: u64,
+    pub defs: u64,
+}
+
+@derive(std.Json)
+pub struct MapResult {
+    pub root: str,
+    pub total_files: u64,
+    pub total_symbols: u64,
+    pub total_edges: u64,
+    pub internal_resolved: u64,
+    pub internal_total: u64,
+    pub unresolved_count: u64,
+    pub resolution_pct: f64,
+    pub languages: Vec<LangCount>,
+    pub packages: Vec<str>,
+    pub entrypoints: Vec<str>,
+    pub hubs: Vec<HubEntry>,
+}
+
+@derive(std.Json)
+pub struct LsEntry {
+    pub path: str,
+    pub is_dir: bool,
+    pub files: u64,
+    pub defs: u64,
+    pub deps: u64,
+    pub rdeps: u64,
+}
+
+@derive(std.Json)
+pub struct LsResult {
+    pub dir: str,
+    pub entries: Vec<LsEntry>,
+}
+
+@derive(std.Json)
+pub struct StatusResult {
+    pub root: str,
+    pub cache_path: str,
+    pub cache_hit: bool,
+    pub files: u64,
+    pub cached: u64,
+    pub reparsed: u64,
+    pub symbols: u64,
+    pub edges: u64,
+    pub internal_resolved: u64,
+    pub internal_total: u64,
+    pub unresolved: u64,
+    pub unresolved_pct: f64,
+}
+
+pub fn query_map(g: CodeGraph) -> MapResult {
+    let total_files = g.files.len()
+    let total_symbols: u64 = 0
+    let lang_files: Map<str, u64> = Map.new()
+    let lang_defs: Map<str, u64> = Map.new()
+    let entrypoints: Vec<str> = []
+    let hubs: Vec<HubEntry> = []
+
+    for i in 0..total_files {
+        let f = g.files[i]
+        let dc = f.defs.len()
+        total_symbols += dc
+        let ln = lang_name(f.lang)
+        lang_files.insert(ln.clone(), (lang_files.lookup(ln) ?? 0) + 1)
+        lang_defs.insert(ln.clone(), (lang_defs.lookup(ln) ?? 0) + dc)
+        if (is_entrypoint_path(f.path)) {
+            entrypoints.push(f.path.clone())
+        }
+        let rdeps = g.in_edges[i].len()
+        let deps = g.out_edges[i].len()
+        if (rdeps > 0) {
+            hubs.push(HubEntry {
+                path: f.path.clone(),
+                rdeps: rdeps,
+                deps: deps,
+                defs: dc,
+            })
+        }
+    }
+
+    let languages: Vec<LangCount> = []
+    lang_files.for_each { k, fc =>
+        languages.push(LangCount {
+            lang: k.clone(),
+            files: fc,
+            defs: lang_defs.lookup(k) ?? 0,
+        })
+    }
+    languages.sort_by { a, b =>
+        if (a.files > b.files) { .Less }
+        else if (a.files < b.files) { .Greater }
+        else { cmp_text(a.lang, b.lang) }
+    }
+    hubs.sort_by { a, b =>
+        if (a.rdeps > b.rdeps) { .Less }
+        else if (a.rdeps < b.rdeps) { .Greater }
+        else { cmp_text(a.path, b.path) }
+    }
+    entrypoints.sort_by { a, b => cmp_text(a, b) }
+
+    let packages: Vec<str> = []
+    for p in g.resolved.workspace_packages {
+        packages.push(p.clone())
+    }
+    packages.sort_by { a, b => cmp_text(a, b) }
+
+    let total_edges = g.fwd.edge_count()
+    let internal_resolved = g.resolved.internal_resolved
+    let internal_total = g.resolved.internal_total
+    let unresolved_count = g.resolved.unresolved_internal.len()
+    let resolution_pct = if (internal_total > 0) {
+        (internal_resolved.to_f64() * 100.0) / internal_total.to_f64()
+    } else {
+        100.0
+    }
+
+    MapResult {
+        root: g.root.clone(),
+        total_files: total_files,
+        total_symbols: total_symbols,
+        total_edges: total_edges,
+        internal_resolved: internal_resolved,
+        internal_total: internal_total,
+        unresolved_count: unresolved_count,
+        resolution_pct: resolution_pct,
+        languages: languages,
+        packages: packages,
+        entrypoints: entrypoints,
+        hubs: hubs,
+    }
+}
+
+priv fn first_segment(s: str) -> (str, bool) {
+    let n = s.len()
+    for i in 0..n {
+        if (s.byte(i) == 47) {
+            return (s[0..i].clone(), true)
+        }
+    }
+    (s.clone(), false)
+}
+
+pub fn query_ls(g: CodeGraph, dir: str) -> LsResult {
+    let clean = strip_leading_dot_slash(norm_path(dir))
+    let clean_dir = if (clean == ".") { "" } else { clean }
+    let prefix = if (clean_dir.is_empty()) {
+        ""
+    } else if (clean_dir.ends_with("/")) {
+        clean_dir.clone()
+    } else {
+        "$clean_dir/"
+    }
+
+    let dir_files: Map<str, u64> = Map.new()
+    let dir_defs: Map<str, u64> = Map.new()
+    let dir_deps: Map<str, u64> = Map.new()
+    let dir_rdeps: Map<str, u64> = Map.new()
+    let entries: Vec<LsEntry> = []
+
+    for i in 0..g.files.len() {
+        let f = g.files[i]
+        let fp = norm_path(f.path)
+        let rest = if (prefix.is_empty()) {
+            fp.clone()
+        } else if (fp.starts_with(prefix)) {
+            fp[prefix.len()..fp.len()].clone()
+        } else {
+            continue
+        }
+        if (rest.is_empty()) {
+            continue
+        }
+        let (head, has_slash) = first_segment(rest)
+        if (has_slash) {
+            let key = if (prefix.is_empty()) { "$head/" } else { "$prefix$head/" }
+            dir_files.insert(key.clone(), (dir_files.lookup(key) ?? 0) + 1)
+            dir_defs.insert(key.clone(), (dir_defs.lookup(key) ?? 0) + f.defs.len())
+            dir_deps.insert(key.clone(), (dir_deps.lookup(key) ?? 0) + g.out_edges[i].len())
+            dir_rdeps.insert(key.clone(), (dir_rdeps.lookup(key) ?? 0) + g.in_edges[i].len())
+        } else {
+            entries.push(LsEntry {
+                path: fp,
+                is_dir: false,
+                files: 1,
+                defs: f.defs.len(),
+                deps: g.out_edges[i].len(),
+                rdeps: g.in_edges[i].len(),
+            })
+        }
+    }
+
+    dir_files.for_each { k, fc =>
+        entries.push(LsEntry {
+            path: k.clone(),
+            is_dir: true,
+            files: fc,
+            defs: dir_defs.lookup(k) ?? 0,
+            deps: dir_deps.lookup(k) ?? 0,
+            rdeps: dir_rdeps.lookup(k) ?? 0,
+        })
+    }
+
+    entries.sort_by { a, b =>
+        if (a.is_dir && !b.is_dir) { .Less }
+        else if (!a.is_dir && b.is_dir) { .Greater }
+        else { cmp_text(a.path, b.path) }
+    }
+
+    LsResult {
+        dir: if (clean_dir.is_empty()) { "." } else { clean_dir },
+        entries: entries,
+    }
+}
+
+pub fn query_status(g: CodeGraph) -> StatusResult {
+    let symbols: u64 = 0
+    for f in g.files {
+        symbols += f.defs.len()
+    }
+    let unresolved = g.resolved.unresolved_internal.len()
+    let internal_total = g.resolved.internal_total
+    let unresolved_pct = if (internal_total > 0) {
+        (unresolved.to_f64() * 100.0) / internal_total.to_f64()
+    } else {
+        0.0
+    }
+    StatusResult {
+        root: g.root.clone(),
+        cache_path: g.cache_path.clone(),
+        cache_hit: g.cache_hit,
+        files: g.files.len(),
+        cached: g.cached,
+        reparsed: g.reparsed,
+        symbols: symbols,
+        edges: g.fwd.edge_count(),
+        internal_resolved: g.resolved.internal_resolved,
+        internal_total: internal_total,
+        unresolved: unresolved,
+        unresolved_pct: unresolved_pct,
+    }
+}

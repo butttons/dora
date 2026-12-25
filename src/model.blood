@@ -1,0 +1,182 @@
+namespace dora
+
+@derive(std.Eq, std.Show, Copy)
+pub enum Lang {
+    Ts,
+    Tsx,
+    Js,
+    Jsx,
+    Rust,
+    Go,
+    Python,
+    Swift,
+    Kotlin,
+    Blood,
+    Astro,
+    Sql,
+    Markdown,
+    Unknown,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum SymbolKind {
+    Function,
+    Method,
+    ArrowFn,
+    Class,
+    Interface,
+    TypeAlias,
+    Struct,
+    Enum,
+    Trait,
+    Impl,
+    Component,
+    Const,
+    Module,
+    Protocol,
+    Extension,
+    Actor,
+    Object,
+    Table,
+    View,
+    Index,
+    Trigger,
+    Heading,
+}
+
+@derive(std.Show)
+pub struct SymbolDef {
+    pub name: str,
+    pub kind: SymbolKind,
+    pub exported: bool,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub signature: str,
+    pub enclosing: str,
+    pub complexity: u64,
+    pub param_count: u64,
+}
+
+@derive(std.Show)
+pub struct ImportEntry {
+    pub specifier: str,
+    pub names: Vec<str>,
+    pub is_reexport: bool,
+    pub is_star: bool,
+    pub is_type_only: bool,
+    pub is_mod_decl: bool,
+    pub line: u64,
+}
+
+@derive(std.Show)
+pub struct RefSite {
+    pub name: str,
+    pub qualifier: str,
+    pub line: u64,
+    pub enclosing: str,
+}
+
+pub struct FileFacts {
+    pub path: str,
+    pub lang: Lang,
+    pub mtime_ns: u64,
+    pub size: u64,
+    pub loc: u64,
+    pub sloc: u64,
+    pub defs: Vec<SymbolDef>,
+    pub imports: Vec<ImportEntry>,
+    pub refs: Vec<RefSite>,
+}
+
+pub fn lang_name(lang: Lang) -> str {
+    match (lang) {
+        .Ts => "ts",
+        .Tsx => "tsx",
+        .Js => "js",
+        .Jsx => "jsx",
+        .Rust => "rust",
+        .Go => "go",
+        .Python => "python",
+        .Swift => "swift",
+        .Kotlin => "kotlin",
+        .Blood => "blood",
+        .Astro => "astro",
+        .Sql => "sql",
+        .Markdown => "markdown",
+        .Unknown => "unknown",
+    }
+}
+
+pub fn is_js_family(lang: Lang) -> bool {
+    lang == .Ts || lang == .Tsx || lang == .Js || lang == .Jsx || lang == .Astro
+}
+
+pub fn count_lines(src: str) -> u64 {
+    let n = src.len()
+    if (n == 0) {
+        return 0
+    }
+    let lines: u64 = 1
+    for i in 0..n {
+        if (src.byte(i) == 10) {
+            lines += 1
+        }
+    }
+    lines
+}
+
+priv fn line_starts_with(src: str, pos: u64, n: u64, prefix: str) -> bool {
+    let plen = prefix.len()
+    if (pos + plen > n) {
+        return false
+    }
+    for i in 0..plen {
+        if (src.byte(pos + i) != prefix.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn count_sloc(src: str, lang: Lang) -> u64 {
+    let n = src.len()
+    if (n == 0) {
+        return 0
+    }
+    let sloc: u64 = 0
+    let i: u64 = 0
+    let is_py = lang == .Python
+    let is_sql = lang == .Sql
+    let is_md = lang == .Markdown
+    while (i < n) {
+        while (i < n && (src.byte(i) == 32 || src.byte(i) == 9 || src.byte(i) == 13)) {
+            i += 1
+        }
+        if (i >= n) {
+            break
+        }
+        let b = src.byte(i)
+        if (b == 10) {
+            i += 1
+            continue
+        }
+        let is_comment = false
+        if (is_py && b == 35) {
+            is_comment = true
+        } else if (is_sql && line_starts_with(src, i, n, "--")) {
+            is_comment = true
+        } else if (!is_py && !is_md && line_starts_with(src, i, n, "//")) {
+            is_comment = true
+        }
+        if (!is_comment) {
+            sloc += 1
+        }
+        while (i < n && src.byte(i) != 10) {
+            i += 1
+        }
+        if (i < n) {
+            i += 1
+        }
+    }
+    sloc
+}

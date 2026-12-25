@@ -1,0 +1,365 @@
+namespace dora
+
+pub struct RefMatch {
+    pub file: str,
+    pub line: u64,
+    pub enclosing: str,
+    pub qualifier: str,
+    pub is_exact: bool,
+    pub is_test: bool,
+}
+
+pub struct CodeGraph {
+    pub root: str,
+    pub files: Vec<FileFacts>,
+    pub resolved: ResolvedProject,
+    pub fwd: graph.DiGraph<u64, u64>,
+    pub rev: graph.DiGraph<u64, u64>,
+    pub file_by_path: Map<str, u64>,
+    pub sym_index: Map<str, Vec<(u64, u64)>>,
+    pub out_edges: Vec<Vec<u64>>,
+    pub in_edges: Vec<Vec<u64>>,
+    pub cached: u64,
+    pub reparsed: u64,
+    pub cache_path: str,
+    pub cache_hit: bool,
+}
+
+pub fn cmp_text(a: str, b: str) -> Ordering {
+    let al = a.len()
+    let bl = b.len()
+    let m = if (al < bl) { al } else { bl }
+    for i in 0..m {
+        let ab = a.byte(i)
+        let bb = b.byte(i)
+        if (ab < bb) { return .Less }
+        if (ab > bb) { return .Greater }
+    }
+    if (al < bl) { return .Less }
+    if (al > bl) { return .Greater }
+    .Equal
+}
+
+pub fn symbol_kind_name(k: SymbolKind) -> str {
+    match (k) {
+        .Function => "fn",
+        .Method => "method",
+        .ArrowFn => "arrow",
+        .Class => "class",
+        .Interface => "interface",
+        .TypeAlias => "type",
+        .Struct => "struct",
+        .Enum => "enum",
+        .Trait => "trait",
+        .Impl => "impl",
+        .Component => "component",
+        .Const => "const",
+        .Module => "mod",
+        .Protocol => "protocol",
+        .Extension => "extension",
+        .Actor => "actor",
+        .Object => "object",
+        .Table => "table",
+        .View => "view",
+        .Index => "index",
+        .Trigger => "trigger",
+        .Heading => "heading",
+    }
+}
+
+pub fn is_test_path(path: str) -> bool {
+    let p = norm_path(path)
+    p.starts_with("test/") ||
+    p.starts_with("tests/") ||
+    p.contains("/test/") ||
+    p.contains("/tests/") ||
+    p.contains(".test.") ||
+    p.contains(".spec.") ||
+    p.contains("_test.") ||
+    p.contains("_tests.")
+}
+
+pub fn is_entrypoint_path(path: str) -> bool {
+    if (is_test_path(path)) {
+        return false
+    }
+    let base = basename_of(norm_path(path))
+    base == "main.ts" ||
+    base == "main.tsx" ||
+    base == "main.js" ||
+    base == "main.mjs" ||
+    base == "main.rs" ||
+    base == "main.go" ||
+    base == "main.py" ||
+    base == "main.blood" ||
+    base == "__main__.py" ||
+    base == "lib.rs" ||
+    base == "cli.ts" ||
+    base == "cli.js" ||
+    base == "server.ts" ||
+    base == "server.js" ||
+    base == "worker.ts" ||
+    base == "app.ts" ||
+    base == "app.tsx" ||
+    base == "index.ts" ||
+    base == "index.tsx" ||
+    base == "index.js" ||
+    base == "index.mjs" ||
+    base == "index.astro"
+}
+
+priv fn add_unique_u64(mut xs: Vec<u64>, val: u64) -> bool {
+    for x in xs {
+        if (x == val) {
+            return false
+        }
+    }
+    xs.push(val)
+    true
+}
+
+pub fn build_code_graph(root: str, move scan: ScanSummary, move resolved: ResolvedProject) -> CodeGraph {
+    let norm_root = norm_path(root)
+    let files = scan.files
+    let n = files.len()
+    let fwd: graph.DiGraph<u64, u64> = graph.DiGraph.new()
+    let rev: graph.DiGraph<u64, u64> = graph.DiGraph.new()
+    let file_by_path: Map<str, u64> = Map.new()
+    let sym_buckets: Map<str, u64> = Map.new()
+    let sym_lists: Vec<Vec<(u64, u64)>> = []
+    let out_edges: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let in_edges: Vec<Vec<u64>> = Vec.with_capacity(n)
+
+    for i in 0..n {
+        let _: Option<graph.NodeId> = try { fwd.add_node(i)? }
+        let _: Option<graph.NodeId> = try { rev.add_node(i)? }
+        let p = norm_path(files[i].path)
+        file_by_path.insert(p, i)
+        out_edges.push([])
+        in_edges.push([])
+
+        for j in 0..files[i].defs.len() {
+            let name = files[i].defs[j].name.clone()
+            if (name.is_empty()) {
+                continue
+            }
+            match (sym_buckets.lookup(name)) {
+                .Some(bidx) => {
+                    sym_lists[bidx].push((i, j))
+                },
+                .None => {
+                    let bidx = sym_lists.len()
+                    sym_lists.push([(i, j)])
+                    sym_buckets.insert(name, bidx)
+                },
+            }
+        }
+    }
+    let sym_index: Map<str, Vec<(u64, u64)>> = Map.new()
+    sym_buckets.for_each { k, bidx =>
+        let taken = std.mem.replace(mut sym_lists[bidx], [])
+        sym_index.insert(k.clone(), taken)
+    }
+
+    for e in resolved.edges {
+        if (e.from_idx >= n || e.to_idx >= n || e.from_idx == e.to_idx) {
+            continue
+        }
+        if (add_unique_u64(mut out_edges[e.from_idx], e.to_idx)) {
+            let _ = add_unique_u64(mut in_edges[e.to_idx], e.from_idx)
+            let from_id = graph.NodeId.from_u32(e.from_idx.to_u32())
+            let to_id = graph.NodeId.from_u32(e.to_idx.to_u32())
+            let _: Option<graph.EdgeId> = try { fwd.add_edge(from_id, to_id, 1)? }
+            let _: Option<graph.EdgeId> = try { rev.add_edge(to_id, from_id, 1)? }
+        }
+    }
+
+    CodeGraph {
+        root: norm_root,
+        files: files,
+        resolved: resolved,
+        fwd: fwd,
+        rev: rev,
+        file_by_path: file_by_path,
+        sym_index: sym_index,
+        out_edges: out_edges,
+        in_edges: in_edges,
+        cached: scan.cached,
+        reparsed: scan.reparsed,
+        cache_path: scan.cache_path,
+        cache_hit: scan.cache_hit,
+    }
+}
+
+pub fn find_file_idx(g: CodeGraph, target: str) -> Option<u64> {
+    let raw = norm_path(target)
+    if (raw.is_empty()) {
+        return .None
+    }
+    let clean = strip_leading_dot_slash(raw)
+    if (g.file_by_path.lookup(clean) is .Some(idx)) {
+        return .Some(idx)
+    }
+    if (!g.root.is_empty()) {
+        let prefix = if (g.root.ends_with("/")) { g.root.clone() } else { "${g.root}/" }
+        if (raw.starts_with(prefix)) {
+            let rel = raw[prefix.len()..raw.len()].clone()
+            if (g.file_by_path.lookup(rel) is .Some(idx)) {
+                return .Some(idx)
+            }
+        }
+    }
+    let suffix = "/$clean"
+    for i in 0..g.files.len() {
+        let fp = norm_path(g.files[i].path)
+        if (fp == clean || fp.ends_with(suffix)) {
+            return .Some(i)
+        }
+    }
+    for i in 0..g.files.len() {
+        if (basename_of(g.files[i].path) == clean) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+pub fn find_symbol_defs(g: CodeGraph, sym_name: str) -> Vec<(u64, u64)> {
+    match (g.sym_index.lookup(sym_name)) {
+        .Some(list) => list,
+        .None => [],
+    }
+}
+
+priv fn file_has_def_named(g: CodeGraph, file_idx: u64, sym_name: str) -> bool {
+    for d in g.files[file_idx].defs {
+        if (d.name == sym_name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn file_imports_symbol_exact(
+    g: CodeGraph,
+    file_idx: u64,
+    sym_name: str,
+    def_files: Set<u64>,
+) -> bool {
+    if (file_has_def_named(g, file_idx, sym_name)) {
+        return true
+    }
+    if (trace_symbol_origin(g.files, g.resolved, file_idx, sym_name) is .Some((origin_idx, _))) {
+        if (def_files.contains(origin_idx)) {
+            return true
+        }
+    }
+    for e in g.resolved.edges {
+        if (e.from_idx != file_idx) {
+            continue
+        }
+        if (def_files.contains(e.to_idx)) {
+            let names_match = e.is_star || e.names.is_empty()
+            if (!names_match) {
+                for nm in e.names {
+                    if (nm == sym_name) {
+                        names_match = true
+                        break
+                    }
+                }
+            }
+            if (names_match) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn find_refs(g: CodeGraph, sym_name: str) -> Vec<RefMatch> {
+    let defs = find_symbol_defs(g, sym_name)
+    let def_files: Set<u64> = Set.new()
+    for (fidx, _) in defs {
+        let _ = def_files.insert(fidx)
+    }
+
+    let exact_prod: Vec<RefMatch> = []
+    let likely_prod: Vec<RefMatch> = []
+    let exact_test: Vec<RefMatch> = []
+    let likely_test: Vec<RefMatch> = []
+
+    for i in 0..g.files.len() {
+        let f = g.files[i]
+        let is_test = is_test_path(f.path)
+        let has_matching_ref = false
+        for rf in f.refs {
+            if (rf.name == sym_name) {
+                has_matching_ref = true
+                break
+            }
+        }
+        if (!has_matching_ref) {
+            continue
+        }
+        let is_exact = if (def_files.is_empty()) {
+            false
+        } else {
+            file_imports_symbol_exact(g, i, sym_name, def_files)
+        }
+        for rf in f.refs {
+            if (rf.name != sym_name) {
+                continue
+            }
+            let rm = RefMatch {
+                file: f.path.clone(),
+                line: rf.line,
+                enclosing: rf.enclosing.clone(),
+                qualifier: rf.qualifier.clone(),
+                is_exact: is_exact,
+                is_test: is_test,
+            }
+            if (is_test) {
+                if (is_exact) { exact_test.push(rm) } else { likely_test.push(rm) }
+            } else {
+                if (is_exact) { exact_prod.push(rm) } else { likely_prod.push(rm) }
+            }
+        }
+    }
+
+    let out: Vec<RefMatch> = Vec.with_capacity(
+        exact_prod.len() + likely_prod.len() + exact_test.len() + likely_test.len()
+    )
+    for r in exact_prod { out.push(r.clone()) }
+    for r in likely_prod { out.push(r.clone()) }
+    for r in exact_test { out.push(r.clone()) }
+    for r in likely_test { out.push(r.clone()) }
+    out
+}
+
+pub fn has_cross_file_ref(g: CodeGraph, def_file_idx: u64, sym_name: str) -> bool {
+    let def_files: Set<u64> = Set.new()
+    let _ = def_files.insert(def_file_idx)
+    for e in g.resolved.edges {
+        if (e.from_idx == def_file_idx) {
+            continue
+        }
+        if (e.to_idx == def_file_idx) {
+            if (e.is_star) {
+                return true
+            }
+            for nm in e.names {
+                if (nm == sym_name) {
+                    return true
+                }
+            }
+        }
+    }
+    for caller_idx in g.in_edges[def_file_idx] {
+        for rf in g.files[caller_idx].refs {
+            if (rf.name == sym_name) {
+                return true
+            }
+        }
+    }
+    false
+}

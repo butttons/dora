@@ -1,0 +1,177 @@
+namespace dora
+
+priv fn go_is_control_kw(src: str, tok: Token) -> bool {
+    tok_is(src, tok, "if") || tok_is(src, tok, "for") || tok_is(src, tok, "switch") ||
+    tok_is(src, tok, "select") || tok_is(src, tok, "return") || tok_is(src, tok, "func") ||
+    tok_is(src, tok, "go") || tok_is(src, tok, "defer") || tok_is(src, tok, "range")
+}
+
+priv fn go_complexity(src: str, toks: [Token], start_idx: u64, end_idx: u64) -> u64 {
+    let c: u64 = 1
+    let i = start_idx
+    while (i <= end_idx && i < toks.len()) {
+        let t = toks[i]
+        if (t.kind == .Ident) {
+            if (tok_is(src, t, "if") || tok_is(src, t, "for") || tok_is(src, t, "case")) {
+                c += 1
+            }
+        } else if (t.kind == .AmpAmp || t.kind == .PipePipe) {
+            c += 1
+        }
+        i += 1
+    }
+    c
+}
+
+priv fn go_receiver_type(src: str, toks: [Token], open_p: u64, close_p: u64) -> str {
+    let last_ident = ""
+    let i = open_p + 1
+    while (i < close_p) {
+        if (toks[i].kind == .Ident) {
+            last_ident = tok_text(src, toks[i])
+        }
+        i += 1
+    }
+    last_ident
+}
+
+pub fn extract_go(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
+    let n = toks.len()
+    let defs: Vec<SymbolDef> = []
+    let imports: Vec<ImportEntry> = []
+    let refs: Vec<RefSite> = []
+    let cur_fn = ""
+    let i: u64 = 0
+
+    while (i < n) {
+        let t = toks[i]
+        if (t.kind == .Ident && tok_is(src, t, "import")) {
+            if (i + 1 < n && toks[i + 1].kind == .Str) {
+                imports.push(ImportEntry {
+                    specifier: unquote_str(src, toks[i + 1]),
+                    names: [],
+                    is_reexport: false,
+                    is_star: false,
+                    is_type_only: false,
+                    is_mod_decl: false,
+                    line: t.line,
+                })
+                i += 2
+                continue
+            }
+            if (i + 1 < n && toks[i + 1].kind == .LParen) {
+                let close = match_delim(toks, i + 1, .LParen, .RParen) ?? (n - 1)
+                let j = i + 2
+                while (j < close) {
+                    if (toks[j].kind == .Str) {
+                        let names: Vec<str> = []
+                        if (j > i + 2 && toks[j - 1].kind == .Ident) {
+                            names.push(tok_text(src, toks[j - 1]))
+                        }
+                        imports.push(ImportEntry {
+                            specifier: unquote_str(src, toks[j]),
+                            names: names,
+                            is_reexport: false,
+                            is_star: false,
+                            is_type_only: false,
+                            is_mod_decl: false,
+                            line: toks[j].line,
+                        })
+                    }
+                    j += 1
+                }
+                i = close + 1
+                continue
+            }
+        }
+
+        if (t.kind == .Ident && tok_is(src, t, "func")) {
+            let p = i + 1
+            let is_method = false
+            let recv_type = ""
+            if (p < n && toks[p].kind == .LParen) {
+                is_method = true
+                let close_recv = match_delim(toks, p, .LParen, .RParen) ?? p
+                recv_type = go_receiver_type(src, toks, p, close_recv)
+                p = close_recv + 1
+            }
+            if (p < n && toks[p].kind == .Ident) {
+                let name = tok_text(src, toks[p])
+                let first_b = src.byte(toks[p].start)
+                let is_exp = first_b >= 65 && first_b <= 90
+                let pcount: u64 = 0
+                let k = p + 1
+                if (k < n && toks[k].kind == .LParen) {
+                    let close_p = match_delim(toks, k, .LParen, .RParen) ?? k
+                    pcount = count_params(toks, k, close_p)
+                    k = close_p + 1
+                }
+                while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi) {
+                    if (toks[k].kind == .LParen) { k = (match_delim(toks, k, .LParen, .RParen) ?? k) + 1 } else { k += 1 }
+                }
+                let end_line = t.line
+                let comp: u64 = 1
+                if (k < n && toks[k].kind == .LBrace) {
+                    let close = match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)
+                    end_line = toks[close].line
+                    comp = go_complexity(src, toks, k, close)
+                }
+                cur_fn = name.clone()
+                defs.push(SymbolDef {
+                    name: name,
+                    kind: if (is_method) { .Method } else { .Function },
+                    exported: is_exp,
+                    start_line: t.line,
+                    end_line: end_line,
+                    signature: line_slice(src, t.line),
+                    enclosing: recv_type,
+                    complexity: comp,
+                    param_count: pcount,
+                })
+                i = p + 1
+                continue
+            }
+        }
+
+        if (t.kind == .Ident && tok_is(src, t, "type") && i + 2 < n && toks[i + 1].kind == .Ident) {
+            let name = tok_text(src, toks[i + 1])
+            let first_b = src.byte(toks[i + 1].start)
+            let is_exp = first_b >= 65 && first_b <= 90
+            let next_t = toks[i + 2]
+            if (tok_is(src, next_t, "struct") || tok_is(src, next_t, "interface")) {
+                let kind: SymbolKind = if (tok_is(src, next_t, "struct")) { .Struct } else { .Interface }
+                let end_line = t.line
+                if (i + 3 < n && toks[i + 3].kind == .LBrace) {
+                    end_line = toks[match_delim(toks, i + 3, .LBrace, .RBrace) ?? (n - 1)].line
+                }
+                defs.push(SymbolDef {
+                    name: name,
+                    kind: kind,
+                    exported: is_exp,
+                    start_line: t.line,
+                    end_line: end_line,
+                    signature: line_slice(src, t.line),
+                    enclosing: "",
+                    complexity: 1,
+                    param_count: 0,
+                })
+                i += 3
+                continue
+            }
+        }
+
+        if (t.kind == .Ident && i + 1 < n && toks[i + 1].kind == .LParen && !go_is_control_kw(src, t)) {
+            let qual = if (i >= 2 && toks[i - 1].kind == .Dot && toks[i - 2].kind == .Ident) { tok_text(src, toks[i - 2]) } else { "" }
+            refs.push(RefSite {
+                name: tok_text(src, t),
+                qualifier: qual,
+                line: t.line,
+                enclosing: cur_fn.clone(),
+            })
+        }
+
+        i += 1
+    }
+
+    (defs, imports, refs)
+}

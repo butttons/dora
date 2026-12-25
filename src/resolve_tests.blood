@@ -1,0 +1,335 @@
+namespace dora
+
+priv fn make_facts(path: str, lang: Lang, move imports: Vec<ImportEntry>, move defs: Vec<SymbolDef>) -> FileFacts {
+    FileFacts {
+        path: path.clone(),
+        lang: lang,
+        mtime_ns: 0,
+        size: 0,
+        loc: 1,
+        sloc: 1,
+        defs: defs,
+        imports: imports,
+        refs: [],
+    }
+}
+
+priv fn make_imp(spec: str, move names: Vec<str>, is_reexport: bool, is_star: bool, line: u64) -> ImportEntry {
+    ImportEntry {
+        specifier: spec.clone(),
+        names: names,
+        is_reexport: is_reexport,
+        is_star: is_star,
+        is_type_only: false,
+        is_mod_decl: false,
+        line: line,
+    }
+}
+
+priv fn make_def(name: str, kind: SymbolKind, exported: bool, line: u64) -> SymbolDef {
+    SymbolDef {
+        name: name.clone(),
+        kind: kind,
+        exported: exported,
+        start_line: line,
+        end_line: line,
+        signature: "",
+        enclosing: "",
+        complexity: 1,
+        param_count: 0,
+    }
+}
+
+priv fn ensure_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir_of(path))?
+    std.sys.write_text(path, content)?
+}
+
+test "strip_jsonc handles comments trailing commas and strings" {
+    let raw = "{\n  // line comment\n  \"url\": \"https://example.com/*not-comment*/\",\n  \"escaped\": \"a\\\"b//c\", /* block comment */\n  \"arr\": [1, 2, /* trailing */ ],\n  \"obj\": { \"a\": 1, },\n}\n"
+    let cleaned = strip_jsonc(raw)
+    let cur = std.json.Cursor.new(cleaned)
+    cur.skip_value()?
+    assert(cur.at_end())
+    assert(cleaned.contains("https://example.com/*not-comment*/"))
+    assert(cleaned.contains("a\\\"b//c"))
+}
+
+test "ts tsconfig extends and paths fallback arrays" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-ts-paths")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write("$root/tsconfig.base.json", """
+{
+  // base config
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["./src/*", "./modules/*",],
+      "~/*": ["./shared/*"],
+    },
+  },
+}
+""")?
+        ensure_write("$root/tsconfig.json", """
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "strict": true,
+  },
+}
+""")?
+        let f_app = "$root/src/app.ts"
+        let f_util = "$root/src/util.ts"
+        let f_mod = "$root/modules/native.ts"
+        let f_shared = "$root/shared/cfg.ts"
+        let files = [
+            make_facts(f_app, .Ts, move [
+                make_imp("@/util", move ["u"], false, false, 1),
+                make_imp("@/native", move ["n"], false, false, 2),
+                make_imp("~/cfg", move ["c"], false, false, 3),
+                make_imp("react", move ["React"], false, false, 4),
+                make_imp("node:fs", move ["readFileSync"], false, false, 5),
+                make_imp("@/missing", move ["x"], false, false, 6),
+            ], move []),
+            make_facts(f_util, .Ts, move [], move [make_def("u", .Function, true, 1)]),
+            make_facts(f_mod, .Ts, move [], move [make_def("n", .Function, true, 1)]),
+            make_facts(f_shared, .Ts, move [], move [make_def("c", .Const, true, 1)]),
+        ]
+        let resolved = resolve_project(root, files)
+        assert(resolved.internal_total == 4)
+        assert(resolved.internal_resolved == 3)
+        assert(resolved.external_count == 2)
+        assert(resolved.unresolved_internal.len() == 1)
+        assert(resolved.unresolved_internal[0].specifier == "@/missing")
+    }
+}
+
+test "pnpm workspace exports subpaths and barrel reexport tracing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-ws-barrel")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write("$root/pnpm-workspace.yaml", "packages:\n  - \"apps/*\"\n  - \"packages/*\"\n")?
+        ensure_write("$root/packages/auth/package.json", """
+{
+  "name": "@acme/auth",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./*": "./src/*.ts"
+  }
+}
+""")?
+        ensure_write("$root/apps/api/package.json", "{\"name\":\"@acme/api\"}")?
+        let f_api = "$root/apps/api/src/index.ts"
+        let f_barrel = "$root/packages/auth/src/index.ts"
+        let f_auth = "$root/packages/auth/src/auth.ts"
+        let f_sub = "$root/packages/auth/src/tokens.ts"
+        let files = [
+            make_facts(f_api, .Ts, move [
+                make_imp("@acme/auth", move ["verifyToken"], false, false, 1),
+                make_imp("@acme/auth/tokens", move ["signToken"], false, false, 2),
+            ], move []),
+            make_facts(f_barrel, .Ts, move [
+                make_imp("./auth", move ["verifyToken"], true, false, 1),
+                make_imp("./tokens", move [], true, true, 2),
+            ], move []),
+            make_facts(f_auth, .Ts, move [], move [
+                make_def("verifyToken", .Function, true, 3),
+            ]),
+            make_facts(f_sub, .Ts, move [], move [
+                make_def("signToken", .Function, true, 5),
+            ]),
+        ]
+        let resolved = resolve_project(root, files)
+        assert(resolved.internal_total == 4)
+        assert(resolved.internal_resolved == 4)
+        assert(resolved.workspace_packages.len() == 2)
+        let origin = trace_symbol_origin(files, resolved, 0, "verifyToken")
+        assert(origin == .Some((2, 0)))
+        let barrel_star = trace_symbol_origin(files, resolved, 1, "signToken")
+        assert(barrel_star == .Some((3, 0)))
+    }
+}
+
+test "barrel cycle guard terminates" {
+    let f_a = "/repo/a.ts"
+    let f_b = "/repo/b.ts"
+    let files = [
+        make_facts(f_a, .Ts, move [make_imp("./b", move [], true, true, 1)], move []),
+        make_facts(f_b, .Ts, move [make_imp("./a", move [], true, true, 1)], move []),
+    ]
+    let resolved = ResolvedProject {
+        edges: [
+            ResolvedEdge { from_idx: 0, to_idx: 1, specifier: "./b", names: [], is_reexport: true, is_star: true, is_mod_decl: false, line: 1 },
+            ResolvedEdge { from_idx: 1, to_idx: 0, specifier: "./a", names: [], is_reexport: true, is_star: true, is_mod_decl: false, line: 1 },
+        ],
+        unresolved_internal: [],
+        internal_total: 2,
+        internal_resolved: 2,
+        external_count: 0,
+        workspace_packages: [],
+    }
+    let origin = trace_symbol_origin(files, resolved, 0, "Missing")
+    assert(origin.is_none())
+}
+
+test "rust workspace crate and mod resolution" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-rust-res")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write("$root/Cargo.toml", """
+[workspace]
+members = ["crates/*"]
+""")?
+        ensure_write("$root/crates/my-core/Cargo.toml", "[package]\nname = \"my-core\"\n")?
+        ensure_write("$root/crates/my-cli/Cargo.toml", "[package]\nname = \"my-cli\"\n")?
+        let f_core_lib = "$root/crates/my-core/src/lib.rs"
+        let f_core_cfg = "$root/crates/my-core/src/config.rs"
+        let f_cli_main = "$root/crates/my-cli/src/main.rs"
+        let files = [
+            make_facts(f_core_lib, .Rust, move [
+                make_imp("crate::config::Config", move ["Config"], false, false, 1),
+                make_imp("mod config", move [], false, false, 1),
+            ], move [
+                make_def("config", .Module, true, 1),
+            ]),
+            make_facts(f_core_cfg, .Rust, move [make_imp("super::something", move [], false, false, 1)], move [
+                make_def("Config", .Struct, true, 2),
+            ]),
+            make_facts(f_cli_main, .Rust, move [
+                make_imp("my_core::config::Config", move ["Config"], false, false, 1),
+                make_imp("std::fs", move ["read"], false, false, 2),
+            ], move []),
+        ]
+        let resolved = resolve_project(root, files)
+        assert(resolved.internal_total == 4)
+        assert(resolved.internal_resolved == 4)
+        assert(resolved.external_count == 1)
+    }
+}
+
+test "go mod and python relative resolution" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-go-py-res")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write("$root/go.mod", "module github.com/acme/svc\n\ngo 1.22\n")?
+        let f_go_main = "$root/cmd/main.go"
+        let f_go_pkg = "$root/internal/store/store.go"
+        let f_py_app = "$root/src/pkg/app.py"
+        let f_py_util = "$root/src/pkg/util.py"
+        let f_py_root = "$root/src/pkg/__init__.py"
+        let files = [
+            make_facts(f_go_main, .Go, move [
+                make_imp("github.com/acme/svc/internal/store", move [], false, false, 1),
+                make_imp("fmt", move [], false, false, 2),
+            ], move []),
+            make_facts(f_go_pkg, .Go, move [], move []),
+            make_facts(f_py_app, .Python, move [
+                make_imp(".util", move ["helper"], false, false, 1),
+                make_imp("pkg", move [], false, false, 2),
+                make_imp("os", move [], false, false, 3),
+            ], move []),
+            make_facts(f_py_util, .Python, move [], move []),
+            make_facts(f_py_root, .Python, move [], move []),
+        ]
+        let resolved = resolve_project(root, files)
+        assert(resolved.internal_total == 3)
+        assert(resolved.internal_resolved == 3)
+        assert(resolved.external_count == 2)
+    }
+}
+
+priv fn should_skip_repo_rel(rel: str) -> bool {
+    rel.contains("/.blood/") || rel.starts_with(".blood/") ||
+    rel.contains("/.dora/") || rel.starts_with(".dora/") ||
+    rel.contains("/node_modules/") || rel.starts_with("node_modules/") ||
+    rel.contains("/dist/") || rel.starts_with("dist/") ||
+    rel.contains("/build/") || rel.starts_with("build/") ||
+    rel.contains("/target/") || rel.starts_with("target/") ||
+    rel.contains("/.expo/") || rel.starts_with(".expo/") ||
+    rel.contains("/.turbo/") || rel.starts_with(".turbo/")
+}
+
+priv fn test_rel_to_root(root: str, path: str) -> str {
+    let nr = norm_path(root)
+    let np = norm_path(path)
+    if (np == nr) {
+        return "."
+    }
+    let prefix = if (nr.ends_with("/")) { nr.clone() } else { "$nr/" }
+    if (np.starts_with(prefix)) {
+        return np[prefix.len()..np.len()].clone()
+    }
+    np
+}
+
+priv fn check_real_repo(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if (!fs_exists(root)) {
+        return false
+    }
+    let opts = walk.Options.new([root.clone()])
+    let w = walk.Walk.new(opts)
+    let paths: Vec<str> = []
+    loop {
+        match (w.next()) {
+            .Some(entry) => {
+                if (entry.kind == .File && !should_skip_repo_rel(entry.rel)) {
+                    paths.push(entry.path)
+                }
+            },
+            .None => break,
+        }
+    }
+    let files: Vec<FileFacts> = []
+    for p in paths {
+        let lang = detect_lang(p)
+        if (lang == .Unknown || lang == .Markdown || lang == .Sql) {
+            continue
+        }
+        let .Some(src) = read_text_opt(p) else { continue }
+        files.push(extract_file(p, src, 0))
+    }
+    let resolved = resolve_project(root, files)
+    let pct = if (resolved.internal_total > 0) {
+        (resolved.internal_resolved.to_f64() * 100.0) / resolved.internal_total.to_f64()
+    } else {
+        100.0
+    }
+    let out = "REAL_REPO $root: files=${files.len()} ws_pkgs=${resolved.workspace_packages.len()} edges=${resolved.edges.len()} internal=${resolved.internal_resolved}/${resolved.internal_total} ($pct%) external=${resolved.external_count} unresolved=${resolved.unresolved_internal.len()}\n"
+    let limit = if (resolved.unresolved_internal.len() < 20) { resolved.unresolved_internal.len() } else { 20 }
+    for i in 0..limit {
+        let u = resolved.unresolved_internal[i]
+        let rel = test_rel_to_root(root, u.file)
+        out.push("  UNRES $rel:${u.line} -> '${u.specifier}'\n")
+    }
+    let wrote = std.sys.Stdio.write_out(out) catch {
+        std.sys.IoError { .. } => { return false },
+    }
+    let _ = wrote
+    true
+}
+
+test "real repo resolution accuracy" {
+    provide { std.sys.Host } {
+        let checked: u64 = 0
+        if std.sys.Env.var("DORA_BENCH_REPOS") is .Some(raw) {
+            for r in raw.split(":") {
+                if !r.is_empty() && check_real_repo(r) {
+                    checked += 1
+                }
+            }
+        } else {
+            if check_real_repo(".") {
+                checked += 1
+            }
+        }
+        assert(checked > 0)
+    }
+}

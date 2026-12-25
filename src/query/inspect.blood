@@ -1,0 +1,167 @@
+namespace dora
+
+@derive(std.Json)
+pub struct DefInfo {
+    pub file: str,
+    pub name: str,
+    pub kind: str,
+    pub exported: bool,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub signature: str,
+    pub enclosing: str,
+    pub complexity: u64,
+    pub param_count: u64,
+}
+
+@derive(std.Json)
+pub struct InspectResult {
+    pub target: str,
+    pub mode: str,
+    pub found: bool,
+    pub defs: Vec<DefInfo>,
+    pub imports: Vec<str>,
+    pub dependents: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct RefEntry {
+    pub file: str,
+    pub line: u64,
+    pub enclosing: str,
+    pub qualifier: str,
+    pub exact: bool,
+    pub is_test: bool,
+}
+
+@derive(std.Json)
+pub struct RefsResult {
+    pub symbol: str,
+    pub defs: Vec<DefInfo>,
+    pub prod_refs: Vec<RefEntry>,
+    pub test_refs: Vec<RefEntry>,
+}
+
+priv fn make_def_info(file: str, d: SymbolDef) -> DefInfo {
+    DefInfo {
+        file: file.clone(),
+        name: d.name.clone(),
+        kind: symbol_kind_name(d.kind),
+        exported: d.exported,
+        start_line: d.start_line,
+        end_line: d.end_line,
+        signature: d.signature.trim(),
+        enclosing: d.enclosing.clone(),
+        complexity: d.complexity,
+        param_count: d.param_count,
+    }
+}
+
+priv fn push_unique_str(mut xs: Vec<str>, s: str) {
+    for x in xs {
+        if (x == s) {
+            return
+        }
+    }
+    xs.push(s.clone())
+}
+
+pub fn query_inspect(g: CodeGraph, target: str) -> InspectResult {
+    if (find_file_idx(g, target) is .Some(fidx)) {
+        let f = g.files[fidx]
+        let defs: Vec<DefInfo> = []
+        for d in f.defs {
+            defs.push(make_def_info(f.path, d))
+        }
+        let imports: Vec<str> = []
+        for ti in g.out_edges[fidx] {
+            imports.push(g.files[ti].path.clone())
+        }
+        imports.sort_by { a, b => cmp_text(a, b) }
+        let dependents: Vec<str> = []
+        for fi in g.in_edges[fidx] {
+            dependents.push(g.files[fi].path.clone())
+        }
+        dependents.sort_by { a, b => cmp_text(a, b) }
+        return InspectResult {
+            target: f.path.clone(),
+            mode: "file",
+            found: true,
+            defs: defs,
+            imports: imports,
+            dependents: dependents,
+        }
+    }
+
+    let matches = find_symbol_defs(g, target)
+    if (matches.is_empty()) {
+        return InspectResult {
+            target: target.clone(),
+            mode: "symbol",
+            found: false,
+            defs: [],
+            imports: [],
+            dependents: [],
+        }
+    }
+
+    let defs: Vec<DefInfo> = []
+    let imports: Vec<str> = []
+    let dependents: Vec<str> = []
+    for (fidx, didx) in matches {
+        let f = g.files[fidx]
+        defs.push(make_def_info(f.path, f.defs[didx]))
+        for ti in g.out_edges[fidx] {
+            push_unique_str(mut imports, g.files[ti].path.clone())
+        }
+        for fi in g.in_edges[fidx] {
+            push_unique_str(mut dependents, g.files[fi].path.clone())
+        }
+    }
+    imports.sort_by { a, b => cmp_text(a, b) }
+    dependents.sort_by { a, b => cmp_text(a, b) }
+
+    InspectResult {
+        target: target.clone(),
+        mode: "symbol",
+        found: true,
+        defs: defs,
+        imports: imports,
+        dependents: dependents,
+    }
+}
+
+pub fn query_refs(g: CodeGraph, symbol: str) -> RefsResult {
+    let matches = find_symbol_defs(g, symbol)
+    let defs: Vec<DefInfo> = []
+    for (fidx, didx) in matches {
+        let f = g.files[fidx]
+        defs.push(make_def_info(f.path, f.defs[didx]))
+    }
+
+    let raw_refs = find_refs(g, symbol)
+    let prod_refs: Vec<RefEntry> = []
+    let test_refs: Vec<RefEntry> = []
+    for r in raw_refs {
+        let entry = RefEntry {
+            file: r.file.clone(),
+            line: r.line,
+            enclosing: r.enclosing.clone(),
+            qualifier: r.qualifier.clone(),
+            exact: r.is_exact,
+            is_test: r.is_test,
+        }
+        if (r.is_test) {
+            test_refs.push(entry)
+        } else {
+            prod_refs.push(entry)
+        }
+    }
+
+    RefsResult {
+        symbol: symbol.clone(),
+        defs: defs,
+        prod_refs: prod_refs,
+        test_refs: test_refs,
+    }
+}

@@ -1,0 +1,51 @@
+namespace dora
+
+pub fn format_map_json(r: MapResult) -> str {
+    let s = std.json.encode<MapResult>(r)
+    "$s\n"
+}
+
+pub fn format_ls_json(r: LsResult) -> str {
+    let s = std.json.encode<LsResult>(r)
+    "$s\n"
+}
+
+pub fn format_status_json(r: StatusResult) -> str {
+    let s = std.json.encode<StatusResult>(r)
+    "$s\n"
+}
+
+pub fn format_inspect_json(r: InspectResult) -> str {
+    let s = std.json.encode<InspectResult>(r)
+    "$s\n"
+}
+
+pub fn format_refs_json(r: RefsResult) -> str {
+    let s = std.json.encode<RefsResult>(r)
+    "$s\n"
+}
+
+pub fn format_impact_json(r: ImpactResult) -> str {
+    let s = std.json.encode<ImpactResult>(r)
+    "$s\n"
+}
+
+pub fn format_deps_json(r: DepsResult) -> str {
+    let s = std.json.encode<DepsResult>(r)
+    "$s\n"
+}
+
+pub fn format_path_json(r: PathResult) -> str {
+    let s = std.json.encode<PathResult>(r)
+    "$s\n"
+}
+
+pub fn format_health_json(r: HealthResult) -> str {
+    let s = std.json.encode<HealthResult>(r)
+    "$s\n"
+}
+
+pub fn format_docs_json(r: DocsResult) -> str {
+    let s = std.json.encode<DocsResult>(r)
+    "$s\n"
+}

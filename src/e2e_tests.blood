@@ -1,0 +1,582 @@
+namespace dora
+
+priv fn make_e2e_graph() -> CodeGraph {
+    let f_main = FileFacts {
+        path: "src/main.ts",
+        lang: .Ts,
+        mtime_ns: 1,
+        size: 100,
+        loc: 10,
+        sloc: 8,
+        defs: [
+            SymbolDef {
+                name: "boot",
+                kind: .Function,
+                exported: true,
+                start_line: 1,
+                end_line: 8,
+                signature: "export function boot()",
+                enclosing: "",
+                complexity: 2,
+                param_count: 0,
+            },
+        ],
+        imports: [
+            ImportEntry {
+                specifier: "./service",
+                names: ["runService"],
+                is_reexport: false,
+                is_star: false,
+                is_type_only: false,
+                is_mod_decl: false,
+                line: 1,
+            },
+        ],
+        refs: [
+            RefSite { name: "runService", qualifier: "", line: 4, enclosing: "boot" },
+        ],
+    }
+    let f_svc = FileFacts {
+        path: "src/service.ts",
+        lang: .Ts,
+        mtime_ns: 1,
+        size: 200,
+        loc: 90,
+        sloc: 80,
+        defs: [
+            SymbolDef {
+                name: "runService",
+                kind: .Function,
+                exported: true,
+                start_line: 1,
+                end_line: 90,
+                signature: "export function runService(a, b, c, d, e, f)",
+                enclosing: "",
+                complexity: 12,
+                param_count: 6,
+            },
+            SymbolDef {
+                name: "unusedHelper",
+                kind: .Function,
+                exported: true,
+                start_line: 91,
+                end_line: 95,
+                signature: "export function unusedHelper()",
+                enclosing: "",
+                complexity: 1,
+                param_count: 0,
+            },
+        ],
+        imports: [
+            ImportEntry {
+                specifier: "./util",
+                names: ["formatId"],
+                is_reexport: false,
+                is_star: false,
+                is_type_only: false,
+                is_mod_decl: false,
+                line: 1,
+            },
+        ],
+        refs: [
+            RefSite { name: "formatId", qualifier: "", line: 5, enclosing: "runService" },
+        ],
+    }
+    let f_util = FileFacts {
+        path: "src/util.ts",
+        lang: .Ts,
+        mtime_ns: 1,
+        size: 80,
+        loc: 10,
+        sloc: 8,
+        defs: [
+            SymbolDef {
+                name: "formatId",
+                kind: .Function,
+                exported: true,
+                start_line: 1,
+                end_line: 5,
+                signature: "export function formatId(id: string)",
+                enclosing: "",
+                complexity: 1,
+                param_count: 1,
+            },
+        ],
+        imports: [
+            ImportEntry {
+                specifier: "./service",
+                names: ["runService"],
+                is_reexport: false,
+                is_star: false,
+                is_type_only: false,
+                is_mod_decl: false,
+                line: 1,
+            },
+            ImportEntry {
+                specifier: "./missing",
+                names: ["nope"],
+                is_reexport: false,
+                is_star: false,
+                is_type_only: false,
+                is_mod_decl: false,
+                line: 2,
+            },
+        ],
+        refs: [],
+    }
+    let f_test = FileFacts {
+        path: "src/service.test.ts",
+        lang: .Ts,
+        mtime_ns: 1,
+        size: 60,
+        loc: 8,
+        sloc: 6,
+        defs: [],
+        imports: [
+            ImportEntry {
+                specifier: "./service",
+                names: ["runService"],
+                is_reexport: false,
+                is_star: false,
+                is_type_only: false,
+                is_mod_decl: false,
+                line: 1,
+            },
+        ],
+        refs: [
+            RefSite { name: "runService", qualifier: "", line: 3, enclosing: "" },
+        ],
+    }
+    let f_likely = FileFacts {
+        path: "src/other.ts",
+        lang: .Ts,
+        mtime_ns: 1,
+        size: 40,
+        loc: 5,
+        sloc: 4,
+        defs: [],
+        imports: [],
+        refs: [
+            RefSite { name: "runService", qualifier: "obj", line: 2, enclosing: "" },
+        ],
+    }
+
+    let scan = ScanSummary {
+        files: [f_main, f_svc, f_util, f_test, f_likely],
+        total_files: 5,
+        reparsed: 5,
+        cached: 0,
+        cache_path: "/tmp/dora-test.bin",
+        cache_hit: false,
+        manifest_sig: "",
+        is_dirty: false,
+    }
+    let resolved = ResolvedProject {
+        edges: [
+            ResolvedEdge { from_idx: 0, to_idx: 1, specifier: "./service", names: ["runService"], is_reexport: false, is_star: false, is_mod_decl: false, line: 1 },
+            ResolvedEdge { from_idx: 1, to_idx: 2, specifier: "./util", names: ["formatId"], is_reexport: false, is_star: false, is_mod_decl: false, line: 1 },
+            ResolvedEdge { from_idx: 2, to_idx: 1, specifier: "./service", names: ["runService"], is_reexport: false, is_star: false, is_mod_decl: false, line: 1 },
+            ResolvedEdge { from_idx: 3, to_idx: 1, specifier: "./service", names: ["runService"], is_reexport: false, is_star: false, is_mod_decl: false, line: 1 },
+        ],
+        unresolved_internal: [
+            UnresolvedImport { file: "src/util.ts", specifier: "./missing", line: 2 },
+        ],
+        internal_total: 5,
+        internal_resolved: 4,
+        external_count: 1,
+        workspace_packages: ["@acme/app"],
+    }
+    build_code_graph("/repo", move scan, move resolved)
+}
+
+test "e2e map ls status queries and formatters" {
+    let g = make_e2e_graph()
+    let m = query_map(g)
+    assert(m.total_files == 5)
+    assert(m.total_symbols == 4)
+    assert(m.total_edges == 4)
+    assert(m.unresolved_count == 1)
+    assert(m.packages.len() == 1)
+    assert(m.entrypoints.len() == 1)
+    assert(!m.hubs.is_empty())
+    assert(m.hubs[0].path == "src/service.ts")
+    assert(m.hubs[0].rdeps == 3)
+
+    let m_text = format_map_text(m, 25)
+    assert(m_text.contains("files=5"))
+    assert(m_text.contains("src/service.ts"))
+    let m_json = format_map_json(m)
+    let cur = std.json.Cursor.new(m_json)
+    assert(cur.opt_u64("total_files")? == .Some(5))
+
+    let ls_root = query_ls(g, ".")
+    assert(ls_root.entries.len() == 1)
+    assert(ls_root.entries[0].is_dir)
+    assert(ls_root.entries[0].path == "src/")
+    let ls_src = query_ls(g, "src")
+    assert(ls_src.entries.len() == 5)
+    assert(format_ls_text(ls_src, 2).contains("... +3 more (pass --limit 5)"))
+
+    let st = query_status(g)
+    assert(st.files == 5)
+    assert(st.unresolved == 1)
+    assert(format_status_text(st).contains("unresolved=1"))
+    let st_json = format_status_json(st)
+    assert(std.json.Cursor.new(st_json).opt_u64("unresolved")? == .Some(1))
+}
+
+test "e2e inspect and refs exact vs likely" {
+    let g = make_e2e_graph()
+    let insp_file = query_inspect(g, "service.ts")
+    assert(insp_file.found)
+    assert(insp_file.mode == "file")
+    assert(insp_file.defs.len() == 2)
+    assert(insp_file.imports.len() == 1)
+    assert(insp_file.dependents.len() == 3)
+    assert(format_inspect_text(insp_file, 25).contains("src/service.ts:1-90"))
+
+    let insp_sym = query_inspect(g, "formatId")
+    assert(insp_sym.found)
+    assert(insp_sym.mode == "symbol")
+    assert(insp_sym.defs.len() == 1)
+    assert(insp_sym.defs[0].file == "src/util.ts")
+
+    let refs = query_refs(g, "runService")
+    assert(refs.defs.len() == 1)
+    assert(refs.prod_refs.len() == 2)
+    assert(refs.test_refs.len() == 1)
+    assert(refs.prod_refs[0].file == "src/main.ts")
+    assert(refs.prod_refs[0].exact)
+    assert(refs.prod_refs[1].file == "src/other.ts")
+    assert(!refs.prod_refs[1].exact)
+    assert(refs.test_refs[0].file == "src/service.test.ts")
+    assert(refs.test_refs[0].exact)
+    assert(format_refs_text(refs, 25).contains("[exact]"))
+    assert(format_refs_text(refs, 25).contains("[likely]"))
+}
+
+test "e2e impact deps path and health modes" {
+    let g = make_e2e_graph()
+    let imp = query_impact(g, "util.ts", 5)
+    assert(imp.affected.len() >= 3)
+    assert(imp.entrypoints.contains("src/main.ts"))
+    assert(imp.tests.contains("src/service.test.ts"))
+    assert(format_impact_text(imp, 25).contains("[entry]"))
+    assert(format_impact_text(imp, 25).contains("[test]"))
+
+    let d = query_deps(g, "src/main.ts", 2)
+    assert(d.found)
+    assert(d.deps.len() == 2)
+    assert(format_deps_text(d, 25).contains("src/util.ts"))
+
+    let p = query_path(g, "src/main.ts", "src/util.ts")
+    assert(p.found)
+    assert(p.hops == 2)
+    assert(p.nodes.len() == 3)
+    assert(format_path_text(p).contains("2 hops"))
+
+    let hc = query_health(g, .Cycles)
+    assert(hc.cycles.len() == 1)
+    assert(hc.cycles[0].files.len() == 2)
+    assert(format_health_text(hc, 25).contains("cycles=1"))
+
+    let hd = query_health(g, .Dead)
+    assert(hd.dead.len() == 1)
+    assert(hd.dead[0].name == "unusedHelper")
+    assert(format_health_text(hd, 25).contains("unusedHelper"))
+
+    let hs = query_health(g, .Smells)
+    assert(hs.smells.len() == 1)
+    assert(hs.smells[0].name == "runService")
+    assert(hs.smells[0].reason.contains("cc=12"))
+    assert(hs.smells[0].reason.contains("lines=90"))
+    assert(hs.smells[0].reason.contains("params=6"))
+
+    let hu = query_health(g, .Unresolved)
+    assert(hu.unresolved.len() == 1)
+    assert(hu.unresolved[0].specifier == "./missing")
+}
+
+test "e2e mcp server initialize list and call" {
+    let g = make_e2e_graph()
+    let server = jsonrpc.Server.new<McpHandler>(McpHandler { graph: g })
+
+    let init_resp = server.handle_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+    assert(init_resp is .Some(s) && s.contains("protocolVersion") && s.contains("dora"))
+
+    let notif_resp = server.handle_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+    assert(notif_resp.is_none())
+
+    let list_resp = server.handle_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+    assert(list_resp is .Some(s) && s.contains("\"map\"") && s.contains("\"health\"") && s.contains("\"path\""))
+
+    let call_map = server.handle_str(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"map","arguments":{}}}"#)
+    assert(call_map is .Some(s) && s.contains("files=5"))
+
+    let call_path = server.handle_str(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"path","arguments":{"from":"src/main.ts","to":"src/util.ts"}}}"#)
+    assert(call_path is .Some(s) && s.contains("2 hops"))
+
+    let call_health = server.handle_str(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"health","arguments":{"mode":"cycles"}}}"#)
+    assert(call_health is .Some(s) && s.contains("cycles=1"))
+}
+
+test "e2e docs list and search" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dora-docs") catch {
+            std.sys.IoError { .. } => { assert(false); return },
+        }
+        let readme_path = std.path.join(dir.path(), "README.md")
+        std.sys.write_text(readme_path, "# Title\n\nHello Blood world!\nSee [guide](./GUIDE.md).\n## Sub\n") catch {
+            std.sys.IoError { .. } => { dir.close_quiet(); assert(false); return },
+        }
+        let (defs, imports, refs) = extract_markdown("# Title\n\nHello Blood world!\nSee [guide](./GUIDE.md).\n## Sub\n")
+        let f_doc = FileFacts {
+            path: "README.md",
+            lang: .Markdown,
+            mtime_ns: 1,
+            size: 64,
+            loc: 5,
+            sloc: 4,
+            defs: defs,
+            imports: imports,
+            refs: refs,
+        }
+        let scan = ScanSummary {
+            files: [f_doc],
+            total_files: 1,
+            reparsed: 1,
+            cached: 0,
+            cache_path: "",
+            cache_hit: false,
+            manifest_sig: "",
+            is_dirty: false,
+        }
+        let resolved = ResolvedProject {
+            edges: [],
+            unresolved_internal: [],
+            internal_total: 0,
+            internal_resolved: 0,
+            external_count: 0,
+            workspace_packages: [],
+        }
+        let g = build_code_graph(dir.path(), move scan, move resolved)
+
+        let list = query_docs_list(g)
+        assert(list.mode == "list")
+        assert(list.files.len() == 1)
+        assert(list.files[0].path == "README.md")
+        assert(list.files[0].headings == 2)
+        assert(list.files[0].links.len() == 1)
+        assert(list.files[0].links[0] == "./GUIDE.md")
+        let list_txt = format_docs_text(list, 25)
+        assert(list_txt.contains("README.md headings=2 links=[./GUIDE.md]"))
+        let list_json = format_docs_json(list)
+        assert(list_json.contains("\"headings\":2"))
+
+        let srch = query_docs_search(g, "bLoOd")
+        assert(srch.mode == "search")
+        assert(srch.matches.len() == 1)
+        assert(srch.matches[0].path == "README.md")
+        assert(srch.matches[0].line == 3)
+        assert(srch.matches[0].snippet.contains("Hello Blood world!"))
+        let srch_txt = format_docs_text(srch, 1)
+        assert(srch_txt.contains("README.md:3"))
+        let srch_json = format_docs_json(srch)
+        assert(srch_json.contains("\"line\":3"))
+
+        dir.close_quiet()
+    }
+}
+
+test "e2e cli parse ignore base changes and docs" {
+    let r_ign = parse_cli(["index", "--ignore", "foo*"])
+    assert(r_ign is .Ok(o) && o.cmd == "index" && o.ignores.len() == 1 && o.ignores[0] == "foo*")
+
+    let r_ign_eq = parse_cli(["--ignore=*.gen.ts", "map"])
+    assert(r_ign_eq is .Ok(o) && o.cmd == "map" && o.ignores.len() == 1 && o.ignores[0] == "*.gen.ts")
+
+    let r_base = parse_cli(["impact", "--base", "HEAD~1"])
+    assert(r_base is .Ok(o) && o.cmd == "impact" && o.base_ref == "HEAD~1")
+
+    let r_base_eq = parse_cli(["impact", "--base=origin/main"])
+    assert(r_base_eq is .Ok(o) && o.cmd == "impact" && o.base_ref == "origin/main")
+
+    let r_chg = parse_cli(["changes", "HEAD~1"])
+    assert(r_chg is .Ok(o) && o.cmd == "changes" && o.positionals.len() == 1 && o.positionals[0] == "HEAD~1")
+
+    let r_docs = parse_cli(["docs", "search", "Blood", "--limit", "5", "--json"])
+    assert(r_docs is .Ok(o) && o.cmd == "docs" && o.positionals.len() == 2 && o.limit == 5 && o.format == .Json)
+}
+
+test "e2e changes against HEAD on current repo" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let g = build_graph(".", false)
+            let res_head = query_impact_base(g, "HEAD", 2)
+            assert(res_head.depth == 2)
+            let res_prev = query_impact_base(g, "HEAD~1", 2)
+            assert(res_prev.depth == 2)
+        }
+    }
+}
+
+priv fn make_rust_facts(rel_path: str, src: str) -> FileFacts {
+    let toks = lex(src, .Rust)
+    let (defs, imports, refs) = extract_rust(src, toks)
+    FileFacts {
+        path: rel_path.clone(),
+        lang: .Rust,
+        mtime_ns: 1,
+        size: src.len(),
+        loc: count_lines(src),
+        sloc: count_sloc(src, .Rust),
+        defs: defs,
+        imports: imports,
+        refs: refs,
+    }
+}
+
+test "e2e rust mod declarations do not create false cycles" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dora-rs-nocycle")?
+        defer { dir.close_quiet() }
+        let root = dir.path()
+        let src_dir = std.path.join(root, "src")
+        std.sys.Fs.make_dir_all(src_dir)?
+        let cargo_toml = "[package]\nname = \"sample\"\n"
+        let lib_rs = "mod a;\nmod b;\npub struct Config;\n"
+        let a_rs = "use crate::Config;\npub fn foo() {}\n"
+        let b_rs = "use crate::a::foo;\npub fn bar() {}\n"
+        std.sys.write_text(std.path.join(root, "Cargo.toml"), cargo_toml)?
+        std.sys.write_text(std.path.join(src_dir, "lib.rs"), lib_rs)?
+        std.sys.write_text(std.path.join(src_dir, "a.rs"), a_rs)?
+        std.sys.write_text(std.path.join(src_dir, "b.rs"), b_rs)?
+
+        let f_lib = make_rust_facts("src/lib.rs", lib_rs)
+        let f_a = make_rust_facts("src/a.rs", a_rs)
+        let f_b = make_rust_facts("src/b.rs", b_rs)
+        assert(f_lib.imports.len() == 2)
+        assert(f_lib.imports[0].is_mod_decl)
+        assert(f_lib.imports[1].is_mod_decl)
+        assert(!f_a.imports[0].is_mod_decl)
+        assert(!f_b.imports[0].is_mod_decl)
+
+        let files: Vec<FileFacts> = [f_lib, f_a, f_b]
+        let resolved = resolve_project(root, files)
+        let scan = ScanSummary {
+            files: files,
+            total_files: 3,
+            reparsed: 3,
+            cached: 0,
+            cache_path: "",
+            cache_hit: false,
+            manifest_sig: "",
+            is_dirty: false,
+        }
+        let g = build_code_graph(root, move scan, move resolved)
+
+        let hc = query_health(g, .Cycles)
+        assert(hc.cycles.len() == 0)
+
+        let d_lib = query_deps(g, "src/lib.rs", 1)
+        assert(d_lib.found)
+        assert(d_lib.deps.len() == 2)
+
+        let imp_a = query_impact(g, "src/a.rs", 2)
+        assert(imp_a.affected.len() >= 2)
+        let imp_paths: Vec<str> = []
+        for entry in imp_a.affected {
+            imp_paths.push(entry.path.clone())
+        }
+        assert(imp_paths.contains("src/lib.rs"))
+        assert(imp_paths.contains("src/b.rs"))
+    }
+}
+
+test "e2e rust mutual use imports still report cycle" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dora-rs-cycle")?
+        defer { dir.close_quiet() }
+        let root = dir.path()
+        let src_dir = std.path.join(root, "src")
+        std.sys.Fs.make_dir_all(src_dir)?
+        let cargo_toml = "[package]\nname = \"sample\"\n"
+        let lib_rs = "mod a;\nmod b;\n"
+        let a_rs = "use crate::b::B;\npub struct A;\n"
+        let b_rs = "use crate::a::A;\npub struct B;\n"
+        std.sys.write_text(std.path.join(root, "Cargo.toml"), cargo_toml)?
+        std.sys.write_text(std.path.join(src_dir, "lib.rs"), lib_rs)?
+        std.sys.write_text(std.path.join(src_dir, "a.rs"), a_rs)?
+        std.sys.write_text(std.path.join(src_dir, "b.rs"), b_rs)?
+
+        let files: Vec<FileFacts> = [
+            make_rust_facts("src/lib.rs", lib_rs),
+            make_rust_facts("src/a.rs", a_rs),
+            make_rust_facts("src/b.rs", b_rs),
+        ]
+        let resolved = resolve_project(root, files)
+        let scan = ScanSummary {
+            files: files,
+            total_files: 3,
+            reparsed: 3,
+            cached: 0,
+            cache_path: "",
+            cache_hit: false,
+            manifest_sig: "",
+            is_dirty: false,
+        }
+        let g = build_code_graph(root, move scan, move resolved)
+
+        let hc = query_health(g, .Cycles)
+        assert(hc.cycles.len() == 1)
+        assert(hc.cycles[0].files.len() == 2)
+        assert(hc.cycles[0].files[0] == "src/a.rs")
+        assert(hc.cycles[0].files[1] == "src/b.rs")
+    }
+}
+
+test "e2e rust inline mod super imports stay scoped to enclosing file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dora-rs-super")?
+        defer { dir.close_quiet() }
+        let root = dir.path()
+        let src_dir = std.path.join(root, "src")
+        std.sys.Fs.make_dir_all(src_dir)?
+        let cargo_toml = "[package]\nname = \"sample\"\n"
+        let lib_rs = "mod snap;\nmod sibling;\nuse crate::snap::Thing;\n"
+        let snap_rs = "pub struct Thing;\n#[cfg(test)]\nmod tests {\n    use super::*;\n    use super::super::sibling::Helper;\n}\n"
+        let sibling_rs = "pub struct Helper;\n"
+        std.sys.write_text(std.path.join(root, "Cargo.toml"), cargo_toml)?
+        std.sys.write_text(std.path.join(src_dir, "lib.rs"), lib_rs)?
+        std.sys.write_text(std.path.join(src_dir, "snap.rs"), snap_rs)?
+        std.sys.write_text(std.path.join(src_dir, "sibling.rs"), sibling_rs)?
+
+        let f_lib = make_rust_facts("src/lib.rs", lib_rs)
+        let f_snap = make_rust_facts("src/snap.rs", snap_rs)
+        let f_sibling = make_rust_facts("src/sibling.rs", sibling_rs)
+        assert(f_snap.imports.len() == 1)
+        assert(f_snap.imports[0].specifier == "super::sibling::Helper")
+
+        let files: Vec<FileFacts> = [f_lib, f_snap, f_sibling]
+        let resolved = resolve_project(root, files)
+        let scan = ScanSummary {
+            files: files,
+            total_files: 3,
+            reparsed: 3,
+            cached: 0,
+            cache_path: "",
+            cache_hit: false,
+            manifest_sig: "",
+            is_dirty: false,
+        }
+        let g = build_code_graph(root, move scan, move resolved)
+
+        let hc = query_health(g, .Cycles)
+        assert(hc.cycles.len() == 0)
+
+        let d_snap = query_deps(g, "src/snap.rs", 1)
+        assert(d_snap.found)
+        assert(d_snap.deps.len() == 1)
+        assert(d_snap.deps[0].path == "src/sibling.rs")
+    }
+}

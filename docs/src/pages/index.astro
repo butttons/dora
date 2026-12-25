@@ -1,499 +1,385 @@
 ---
-import {
-	Apple,
-	ArrowRight,
-	BookOpen,
-	Box,
-	Database,
-	FileCode,
-	GitBranch,
-	Github,
-	Monitor,
-	Network,
-	Search,
-	Terminal,
-	Zap,
-} from "lucide-astro";
-import QuickStart from "../components/QuickStart.astro";
-import TerminalCarousel from "../components/TerminalCarousel.astro";
+import CommandSwitcher from "../components/CommandSwitcher.astro";
+import ImpactChart from "../components/ImpactChart.astro";
+import InstallCard from "../components/InstallCard.astro";
 import Layout from "../layouts/Layout.astro";
+
+const comparisonRows = [
+	{
+		file: "packages/auth/src/index.ts",
+		mobileFile: "auth/src/index.ts",
+		grep: "Not found",
+		found: false,
+		hops: "1 hop",
+	},
+	{
+		file: "packages/auth/test/session.test.ts",
+		mobileFile: "auth/test/session.test.ts",
+		grep: "2 matches",
+		found: true,
+		hops: "1 hop",
+	},
+	{
+		file: "apps/api/src/middleware.ts",
+		mobileFile: "api/src/middleware.ts",
+		grep: "2 matches",
+		found: true,
+		hops: "2 hops",
+	},
+	{
+		file: "apps/api/src/routes/login.ts",
+		mobileFile: "api/src/routes/login.ts",
+		grep: "2 matches",
+		found: true,
+		hops: "2 hops",
+	},
+	{
+		file: "apps/api/src/index.ts",
+		mobileFile: "api/src/index.ts",
+		grep: "Not found",
+		found: false,
+		hops: "2 hops",
+	},
+	{
+		file: "apps/web/src/routes/account.tsx",
+		mobileFile: "web/src/routes/account.tsx",
+		grep: "Not found",
+		found: false,
+		hops: "2 hops",
+	},
+	{
+		file: "apps/api/src/routes/orders.ts",
+		mobileFile: "api/src/routes/orders.ts",
+		grep: "Not found",
+		found: false,
+		hops: "3 hops",
+	},
+	{
+		file: "apps/web/src/index.ts",
+		mobileFile: "web/src/index.ts",
+		grep: "Not found",
+		found: false,
+		hops: "3 hops",
+	},
+];
+
+const skillSteps = [
+	{ num: "1", title: "Orient first", cmd: "dora map" },
+	{ num: "2", title: "Browse structure", cmd: "dora ls [dir]" },
+	{ num: "3", title: "Inspect target", cmd: "dora inspect <file|symbol>" },
+	{ num: "4", title: "Trace callers and refs", cmd: "dora refs <symbol>" },
+	{ num: "5", title: "Check blast radius before editing", cmd: "dora impact --diff" },
+	{ num: "6", title: "Trace imports", cmd: "dora deps <file> --depth N" },
+	{ num: "7", title: "Audit health", cmd: "dora health --cycles" },
+];
+
+const skillMarkdown = `---
+name: dora
+description: Use dora v3 CLI for fast codebase maps, symbol/file inspection, references, blast-radius impact, dependencies, paths, and health checks before reading files or grepping blindly.
 ---
 
-<Layout
-    title="dora - The explorer for your codebase"
-    description="Query symbols, dependencies, and references without reading files. Built for AI agents, useful for humans too."
->
-    <div class="max-w-6xl mx-auto px-6 py-20">
-        <!-- Hero -->
-        <div class="text-center mb-16 md:mb-20">
-            <div class="text-xs md:text-sm text-zinc-500 mb-8 px-3 py-1">
-                CLI made for AI agents
-            </div>
-            <h1
-                class="text-5xl md:text-6xl font-bold mb-4 md:mb-6 text-blue-500 flex items-center justify-center gap-3 md:gap-4"
-            >
-                <Terminal class="w-12 h-12 md:w-16 md:h-16" />
-                <span>dora</span>
+# dora v3
+
+Zero-config codebase graph CLI (\`~/.local/bin/dora\`, ~5–25 ms warm). Prefer \`dora\` over broad \`grep\`/\`find\` when orienting in a repo or tracing changes.
+
+## Core workflow
+
+1. **Orient first:** \`dora map\` (or \`dora map --root <dir>\`) for languages, packages, entrypoints, and hub files.
+2. **Browse structure:** \`dora ls [dir]\` for symbol, dep, and reverse-dep counts.
+3. **Inspect target:** \`dora inspect <file|symbol>\` for definitions and 1-hop context.
+4. **Trace callers & refs:** \`dora refs <symbol>\` (splits exact vs likely, prod vs test).
+5. **Check blast radius before editing:** \`dora impact <file|symbol>\`, \`dora impact --diff\`, or \`dora changes [ref]\`.
+6. **Trace imports:** \`dora deps <file> --depth N\` and \`dora path <from> <to>\`.
+7. **Search project docs:** \`dora docs [search <q>]\` to list or search indexed markdown docs.
+8. **Audit health:** \`dora health --cycles | --dead | --smells | --unresolved\`.
+9. **Cache stats:** \`dora status\` (add \`--no-cache\` only to force a full cold rebuild).
+
+## Flags
+
+- \`--json\` for structured output (default is compact text)
+- \`--limit N\` to cap list output (default \`25\`)
+- \`--depth N\` for \`deps\` / \`impact\` traversal
+- \`--root DIR\` when querying outside cwd
+
+## Rules
+
+- Do not assume \`.dora/\` exists; v3 caches automatically in \`~/.cache/dora/\`.
+- Treat \`exact\` refs as import-verified and \`likely\` refs as name matches to confirm.
+- Use \`dora mcp\` only when a host explicitly configures MCP over stdio.`;
+---
+
+<Layout title="dora v3 — Give your coding agent a map">
+    <!-- Hero -->
+    <section class="mx-auto flex max-w-[1440px] flex-col gap-5 px-5 pb-16 pt-8 lg:flex-row lg:items-center lg:justify-between lg:gap-0 lg:px-20 lg:pb-16 lg:pt-6">
+        <div class="flex w-full flex-col gap-5 lg:w-[490px] lg:shrink-0 lg:gap-7">
+            <h1 class="max-w-[330px] text-[52px] font-semibold leading-[52px] tracking-[-0.04em] text-paper lg:max-w-[460px] lg:text-[76px] lg:leading-[76px]">
+                Give your coding agent a map.
             </h1>
-            <div
-                class="text-sm md:text-base text-zinc-400 px-3 py-1 mb-6 md:mb-8 border-t border-zinc-800 inline-block"
-            >
-                the explorer for your codebase
-            </div>
-
-            <TerminalCarousel />
-            <div class="flex gap-3 justify-center flex-wrap">
-                <a
-                    href="#quick-start"
-                    class="bg-blue-500 hover:bg-blue-600 text-white px-4 py-2 md:px-6 md:py-3 rounded-lg font-semibold transition-colors flex items-center gap-2 text-sm md:text-base"
-                >
-                    <Zap class="w-4 h-4 md:w-5 md:h-5" />
-                    Quick Start
-                </a>
-                <a
-                    href="/docs"
-                    class="border-2 border-blue-500 hover:bg-blue-500/10 text-blue-400 px-4 py-2 md:px-6 md:py-3 rounded-lg font-semibold transition-colors flex items-center gap-2 text-sm md:text-base"
-                >
-                    <BookOpen class="w-4 h-4 md:w-5 md:h-5" />
-                    Documentation
-                </a>
-            </div>
-        </div>
-
-        <!-- Problem Statement -->
-        <div class="mb-20">
-            <div
-                class="bg-blue-950/20 border border-blue-900/50 rounded-lg p-8 max-w-4xl mx-auto"
-            >
-                <h2 class="text-2xl font-bold mb-4 text-blue-300">Why dora?</h2>
-                <p class="text-zinc-300 text-lg leading-relaxed">
-                    AI coding assistants waste tokens on grep/find/glob to
-                    understand code structure. Text-based search gives false
-                    positives and misses relationships. dora indexes your
-                    codebase so agents can query symbols, dependencies, and
-                    references instantly, without reading files.
-                </p>
-            </div>
-        </div>
-    </div>
-
-    <!-- AI Agent Examples -->
-    <div class="mb-20">
-        <h2 class="text-3xl font-bold mb-8 text-center px-6">
-            Steer your AI agent with better alternatives
-        </h2>
-        <!-- Visual Demo Comparison -->
-        <div class="grid md:grid-cols-2 gap-8 mb-12 px-6">
-                    <h3 class="text-sm font-semibold text-zinc-400 mb-4">
-                        Typical AI Agent Workflow
-                    </h3>
-                    <h3 class="text-sm font-semibold text-blue-400 mb-4">
-                        With dora
-                    </h3>
-                    <img
-                        src="/baseline-cli.gif"
-                        alt="Typical grep and find workflow without dora"
-                        class="rounded border border-zinc-700 w-full h-auto"
-                    />
-                    <img
-                        src="/dora-cli.gif"
-                        alt="Fast structured queries with dora CLI"
-                        class="rounded border border-blue-800/50 w-full h-auto"
-                    />
-                </div>
-
-                <!-- Headers (desktop only) -->
-                <div class="hidden md:grid md:grid-cols-2 gap-8 mb-4 max-w-screen-2xl mx-auto">
-                    <h3 class="text-lg font-semibold text-zinc-300">
-                        Typical AI agent workflow
-                    </h3>
-                    <h3 class="text-lg font-semibold text-zinc-300">
-                        With dora
-                    </h3>
-                </div>
-
-                <!-- Example pairs -->
-                <div class="space-y-6 md:space-y-3 text-sm font-mono max-w-screen-2xl mx-auto">
-                    <!-- Example 1: Directory Structure -->
-                    <div class="grid md:grid-cols-2 gap-3">
-                        <div
-                            class="bg-zinc-900 border border-zinc-800 rounded p-3"
-                        >
-                            <div class="text-zinc-500 mb-1">
-                                # Explore directory structure
-                            </div>
-                            <div class="text-zinc-300">
-                                tree -L 2 src -I 'node_modules'
-                            </div>
-                        </div>
-                        <div
-                            class="bg-zinc-900 border border-blue-900/50 rounded p-3"
-                        >
-                            <div class="text-zinc-500 mb-1">
-                                # Explore directory structure
-                            </div>
-                            <div class="text-blue-300">
-                                dora ls src --sort symbols
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- Example 2: Finding Exports -->
-                    <div class="grid md:grid-cols-2 gap-3">
-                        <div
-                            class="bg-zinc-900 border border-zinc-800 rounded p-3"
-                        >
-                            <div class="text-zinc-500 mb-1">
-                                # Find what a file exports
-                            </div>
-                            <div class="text-zinc-300">
-                                grep "^export function" src/db/queries.ts
-                            </div>
-                        </div>
-                        <div
-                            class="bg-zinc-900 border border-blue-900/50 rounded p-3"
-                        >
-                            <div class="text-zinc-500 mb-1">
-                                # Find what a file exports
-                            </div>
-                            <div class="text-blue-300">
-                                dora exports src/db/queries.ts
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- Example 3: Counting Files -->
-                    <div class="grid md:grid-cols-2 gap-3">
-                        <div
-                            class="bg-zinc-900 border border-zinc-800 rounded p-3"
-                        >
-                            <div class="text-zinc-500 mb-1">
-                                # Count TypeScript files
-                            </div>
-                            <div class="text-zinc-300">
-                                find src -type f -name "*.ts" | wc -l
-                            </div>
-                        </div>
-                        <div
-                            class="bg-zinc-900 border border-blue-900/50 rounded p-3"
-                        >
-                            <div class="text-zinc-500 mb-1">
-                                # Count TypeScript files
-                            </div>
-                            <div class="text-blue-300">dora ls src</div>
-                        </div>
-                    </div>
-
-                    <!-- Example 4: Code Search -->
-                    <div class="grid md:grid-cols-2 gap-3">
-                        <div
-                            class="bg-zinc-900 border border-zinc-800 rounded p-3"
-                        >
-                            <div class="text-zinc-500 mb-1">
-                                # Search for symbol definitions
-                            </div>
-                            <div class="text-zinc-300">
-                                grep -r "language" src/converter/ | head -5
-                            </div>
-                        </div>
-                        <div
-                            class="bg-zinc-900 border border-blue-900/50 rounded p-3"
-                        >
-                            <div class="text-zinc-500 mb-1">
-                                # Search for symbol definitions
-                            </div>
-                            <div class="text-blue-300">
-                                dora symbol language
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- Example 5: Understanding Dependencies -->
-                    <div class="grid md:grid-cols-2 gap-3">
-                        <div
-                            class="bg-zinc-900 border border-zinc-800 rounded p-3"
-                        >
-                            <div class="text-zinc-500 mb-1">
-                                # Understand file dependencies
-                            </div>
-                            <div class="text-zinc-300">
-                                grep -A 10 '"dependencies"' package.json
-                            </div>
-                        </div>
-                        <div
-                            class="bg-zinc-900 border border-blue-900/50 rounded p-3"
-                        >
-                            <div class="text-zinc-500 mb-1">
-                                # Understand file dependencies
-                            </div>
-                            <div class="text-blue-300">
-                                dora file src/converter/convert.ts
-                            </div>
-                        </div>
-                    </div>
-
-                    <!-- Example 6: Database Status -->
-                    <div class="grid md:grid-cols-2 gap-3">
-                        <div
-                            class="bg-zinc-900 border border-zinc-800 rounded p-3"
-                        >
-                            <div class="text-zinc-500 mb-1">
-                                # Check index status
-                            </div>
-                            <div class="text-zinc-300">
-                                ls -lh .dora/dora.db
-                            </div>
-                        </div>
-                        <div
-                            class="bg-zinc-900 border border-blue-900/50 rounded p-3"
-                        >
-                            <div class="text-zinc-500 mb-1">
-                                # Check index status
-                            </div>
-                            <div class="text-blue-300">dora status</div>
-                        </div>
-                    </div>
-
-                    <!-- Example 7: Documentation Search -->
-                    <div class="grid md:grid-cols-2 gap-3">
-                        <div
-                            class="bg-zinc-900 border border-zinc-800 rounded p-3"
-                        >
-                            <div class="text-zinc-500 mb-1">
-                                # Find documentation about a symbol
-                            </div>
-                            <div class="text-zinc-300">
-                                grep -r "AuthService" docs/ README.md
-                            </div>
-                        </div>
-                        <div
-                            class="bg-zinc-900 border border-blue-900/50 rounded p-3"
-                        >
-                            <div class="text-zinc-500 mb-1">
-                                # Find where symbol is documented
-                            </div>
-                            <div class="text-blue-300">
-                                dora symbol AuthService
-                            </div>
-                        </div>
-                    </div>
-                </div>
-            </div>
-            <p class="text-center text-zinc-500 mt-8 text-sm px-6">
-                grep/find/glob work on text patterns. dora understands your code
-                structure.
+            <p class="max-w-[470px] text-[17px] leading-[27px] text-fog lg:text-[19px] lg:leading-[30px]">
+                Dora shows where code lives, who calls it and what a change will reach. You and your agent get the answer in one command, before opening a single file.
             </p>
-    </div>
-
-    <div class="max-w-6xl mx-auto px-6 py-20">
-        <!-- Quick Start -->
-        <QuickStart />
-
-        <!-- What it does -->
-        <div class="mb-20">
-            <h2 class="text-3xl font-bold mb-12 text-center">
-                What your AI agent can do
-            </h2>
-            <div class="grid md:grid-cols-2 lg:grid-cols-3 gap-6">
-                <div class="bg-zinc-900 border border-zinc-800 rounded-lg p-6">
-                    <div
-                        class="w-12 h-12 rounded-lg bg-blue-500/10 flex items-center justify-center mb-4"
-                    >
-                        <Search class="w-6 h-6 text-blue-400" />
-                    </div>
-                    <h3 class="text-xl font-semibold mb-2">Find symbols</h3>
-                    <p class="text-zinc-400">
-                        Locate definitions instantly without reading files or
-                        parsing false positives from text search.
-                    </p>
-                </div>
-
-                <div class="bg-zinc-900 border border-zinc-800 rounded-lg p-6">
-                    <div
-                        class="w-12 h-12 rounded-lg bg-blue-500/10 flex items-center justify-center mb-4"
-                    >
-                        <Network class="w-6 h-6 text-blue-400" />
-                    </div>
-                    <h3 class="text-xl font-semibold mb-2">
-                        Track dependencies
-                    </h3>
-                    <p class="text-zinc-400">
-                        Understand impact before making changes. Know exactly
-                        what depends on each file without reading imports.
-                    </p>
-                </div>
-
-                <div class="bg-zinc-900 border border-zinc-800 rounded-lg p-6">
-                    <div
-                        class="w-12 h-12 rounded-lg bg-blue-500/10 flex items-center justify-center mb-4"
-                    >
-                        <GitBranch class="w-6 h-6 text-blue-400" />
-                    </div>
-                    <h3 class="text-xl font-semibold mb-2">Find references</h3>
-                    <p class="text-zinc-400">
-                        See usage across the entire codebase in milliseconds. No
-                        more grepping through thousands of files.
-                    </p>
-                </div>
-
-                <div class="bg-zinc-900 border border-zinc-800 rounded-lg p-6">
-                    <div
-                        class="w-12 h-12 rounded-lg bg-blue-500/10 flex items-center justify-center mb-4"
-                    >
-                        <Database class="w-6 h-6 text-blue-400" />
-                    </div>
-                    <h3 class="text-xl font-semibold mb-2">Detect cycles</h3>
-                    <p class="text-zinc-400">
-                        Identify circular dependencies and architectural issues
-                        instantly with pre-computed relationship data.
-                    </p>
-                </div>
-
-                <div class="bg-zinc-900 border border-zinc-800 rounded-lg p-6">
-                    <div
-                        class="w-12 h-12 rounded-lg bg-blue-500/10 flex items-center justify-center mb-4"
-                    >
-                        <Zap class="w-6 h-6 text-blue-400" />
-                    </div>
-                    <h3 class="text-xl font-semibold mb-2">Find unused code</h3>
-                    <p class="text-zinc-400">
-                        Spot dead code instantly. See which symbols have zero
-                        references without scanning every file.
-                    </p>
-                </div>
-
-                <div class="bg-zinc-900 border border-zinc-800 rounded-lg p-6">
-                    <div
-                        class="w-12 h-12 rounded-lg bg-blue-500/10 flex items-center justify-center mb-4"
-                    >
-                        <Terminal class="w-6 h-6 text-blue-400" />
-                    </div>
-                    <h3 class="text-xl font-semibold mb-2">
-                        Write custom queries
-                    </h3>
-                    <p class="text-zinc-400">
-                        Answer complex questions about code structure with SQL.
-                        No limitations, just structured data.
-                    </p>
-                </div>
-
-                <div class="bg-zinc-900 border border-zinc-800 rounded-lg p-6">
-                    <div
-                        class="w-12 h-12 rounded-lg bg-blue-500/10 flex items-center justify-center mb-4"
-                    >
-                        <BookOpen class="w-6 h-6 text-blue-400" />
-                    </div>
-                    <h3 class="text-xl font-semibold mb-2">Search documentation</h3>
-                    <p class="text-zinc-400">
-                        Find documentation mentioning symbols or files. Link code to docs without manual searching.
-                    </p>
-                </div>
-            </div>
-        </div>
-    </div>
-
-    <!-- How It Works -->
-    <div class="mb-20 px-8">
-        <h2 class="text-3xl font-bold mb-16 text-center">How it works</h2>
-        <div class="max-w-4xl mx-auto">
-            <div class="relative">
-                <!-- Connecting line (desktop only) -->
-                <div
-                    class="hidden md:block absolute top-8 left-0 right-0 h-0.5 bg-gradient-to-r from-blue-500/20 via-blue-500/40 to-blue-500/20"
+            <div class="flex items-center gap-3 pt-1 lg:pt-2">
+                <a
+                    href="#install"
+                    class="flex h-12 w-full items-center justify-center rounded-[var(--radius-sm)] bg-needle px-[22px] text-[16px] font-semibold leading-5 text-on-needle transition-opacity hover:opacity-90 lg:w-auto"
                 >
-                </div>
-
-                <!-- Steps -->
-                <div class="grid md:grid-cols-3 gap-12 md:gap-8 relative">
-                    <!-- Step 1 -->
-                    <div class="flex flex-col items-center text-center">
-                        <div
-                            class="w-16 h-16 rounded-full bg-blue-500 flex items-center justify-center mb-6 relative z-10"
-                        >
-                            <span class="text-2xl font-bold text-zinc-950"
-                                >1</span
-                            >
-                        </div>
-                        <h3 class="text-xl font-semibold mb-3">Index</h3>
-                        <p class="text-zinc-400 text-sm leading-relaxed">
-                            SCIP indexer extracts symbols, definitions, and
-                            relationships from your code
-                        </p>
-                    </div>
-
-                    <!-- Step 2 -->
-                    <div class="flex flex-col items-center text-center">
-                        <div
-                            class="w-16 h-16 rounded-full bg-blue-500 flex items-center justify-center mb-6 relative z-10"
-                        >
-                            <span class="text-2xl font-bold text-zinc-950"
-                                >2</span
-                            >
-                        </div>
-                        <h3 class="text-xl font-semibold mb-3">Store</h3>
-                        <p class="text-zinc-400 text-sm leading-relaxed">
-                            dora converts to SQLite with pre-computed aggregates
-                            for instant queries
-                        </p>
-                    </div>
-
-                    <!-- Step 3 -->
-                    <div class="flex flex-col items-center text-center">
-                        <div
-                            class="w-16 h-16 rounded-full bg-blue-500 flex items-center justify-center mb-6 relative z-10"
-                        >
-                            <span class="text-2xl font-bold text-zinc-950"
-                                >3</span
-                            >
-                        </div>
-                        <h3 class="text-xl font-semibold mb-3">Query</h3>
-                        <p class="text-zinc-400 text-sm leading-relaxed">
-                            AI agents get structured answers without reading
-                            files or wasting tokens
-                        </p>
-                    </div>
-                </div>
+                    Install Dora
+                </a>
             </div>
         </div>
 
-        <!-- CTA Section -->
-        <div class="border-t border-zinc-800 mt-20">
-            <div class="max-w-4xl mx-auto px-6 py-16 text-center">
-                <h3 class="text-2xl font-bold mb-4">Ready to get started?</h3>
-                <p class="text-zinc-400 mb-8">
-                    Install dora and start exploring your codebase with
-                    structured queries.
+        <ImpactChart />
+    </section>
+
+    <!-- Why Dora -->
+    <section id="why-dora" class="border-t border-ring">
+        <div class="mx-auto flex max-w-[1440px] flex-col gap-5 px-5 py-14 lg:flex-row lg:gap-[88px] lg:px-20 lg:py-[88px]">
+            <!-- Heading + copy + (desktop features) -->
+            <div class="flex w-full shrink-0 flex-col gap-5 lg:w-[480px] lg:gap-6">
+                <h2 class="text-[36px] font-semibold leading-10 tracking-[-0.035em] text-paper lg:text-[42px] lg:leading-[46px]">
+                    Grep misses five of these eight files
+                </h2>
+                <p class="text-[17px] leading-[27px] text-fog">
+                    All eight depend on AuthService, but five never mention it by name. An agent using text search spends turns and tokens opening files to find them. Dora lists them in one call.
                 </p>
-                <div class="flex flex-wrap gap-4 justify-center mb-10">
-                    <a
-                        href="#quick-start"
-                        class="bg-blue-500 hover:bg-blue-600 text-white px-6 py-3 rounded-lg font-semibold transition-colors flex items-center gap-2"
-                    >
-                        <Zap class="w-5 h-5" />
-                        Get Started
-                    </a>
-                    <a
-                        href="https://github.com/butttons/dora"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="border-2 border-blue-500 hover:bg-blue-500/10 text-blue-400 px-6 py-3 rounded-lg font-semibold transition-colors flex items-center gap-2"
-                    >
-                        <Github class="w-5 h-5" />
-                        View on GitHub
-                    </a>
+
+                <!-- Desktop feature list -->
+                <div class="hidden flex-col gap-5 pt-4 lg:flex">
+                    <div class="flex flex-col gap-0.5">
+                        <p class="text-[18px] font-semibold leading-[26px] text-paper">Exact line ranges</p>
+                        <p class="text-[16px] leading-6 text-fog">Read session.ts lines 4 to 8, and leave the rest closed.</p>
+                    </div>
+                    <div class="flex flex-col gap-0.5">
+                        <p class="text-[18px] font-semibold leading-[26px] text-paper">Callers and tests</p>
+                        <p class="text-[16px] leading-6 text-fog">References come back checked against imports, with tests listed apart.</p>
+                    </div>
+                    <div class="flex flex-col gap-0.5">
+                        <p class="text-[18px] font-semibold leading-[26px] text-paper">Monorepo links</p>
+                        <p class="text-[16px] leading-6 text-fog">Imports are followed across packages, path aliases and barrels.</p>
+                    </div>
                 </div>
-                <div class="text-zinc-500 text-sm">
-                    Powered by{" "}
-                    <a
-                        href="https://github.com/sourcegraph/scip"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        class="text-blue-400 hover:text-blue-300 transition-colors font-semibold"
-                    >
-                        SCIP
-                    </a>
+            </div>
+
+            <!-- Comparison table -->
+            <div class="flex min-w-0 flex-1 flex-col pt-3 lg:pt-0">
+                <div class="flex items-end border-b border-border-strong pb-2.5 lg:h-[52px] lg:pb-3.5">
+                    <p class="flex-1 text-[14px] leading-5 text-haze lg:text-[15px] lg:leading-6">Affected file</p>
+                    <p class="w-[76px] shrink-0 font-mono text-[13px] leading-5 text-fog lg:w-[140px] lg:text-[14px] lg:leading-6">grep</p>
+                    <p class="w-[56px] shrink-0 font-mono text-[13px] leading-5 text-needle lg:w-[116px] lg:text-[14px] lg:leading-6">
+                        <span class="hidden lg:inline">dora impact</span>
+                        <span class="lg:hidden">dora</span>
+                    </p>
+                </div>
+
+                {comparisonRows.map((row) => (
+                    <div class="flex h-12 items-center border-b border-ring lg:h-[60px]">
+                        <p class="min-w-0 flex-1 truncate pr-2 font-mono text-[12px] leading-5 text-paper lg:text-[14px] lg:leading-6">
+                            <span class="hidden lg:inline">{row.file}</span>
+                            <span class="lg:hidden">{row.mobileFile}</span>
+                        </p>
+                        <p
+                            class:list={[
+                                "w-[76px] shrink-0 text-[14px] leading-5 lg:w-[140px] lg:text-[16px] lg:leading-6",
+                                row.found ? "text-fog" : "text-haze",
+                            ]}
+                        >
+                            {row.grep}
+                        </p>
+                        <div class="flex w-[56px] shrink-0 items-center gap-2.5 lg:w-[116px]">
+                            <svg width="10" height="10" viewBox="0 0 10 10" class="hidden shrink-0 lg:block" aria-hidden="true">
+                                <circle cx="5" cy="5" r="5" fill="#2DD4BF" />
+                            </svg>
+                            <p class="text-[14px] font-semibold leading-5 text-paper lg:text-[16px] lg:leading-6">
+                                {row.hops}
+                            </p>
+                        </div>
+                    </div>
+                ))}
+            </div>
+
+            <!-- Mobile feature list (below table matching a2) -->
+            <div class="flex flex-col gap-5 pt-4 lg:hidden">
+                <div class="flex flex-col gap-0.5">
+                    <p class="text-[18px] font-semibold leading-[26px] text-paper">Exact line ranges</p>
+                    <p class="text-[16px] leading-6 text-fog">Read session.ts lines 4 to 8, and leave the rest closed.</p>
+                </div>
+                <div class="flex flex-col gap-0.5">
+                    <p class="text-[18px] font-semibold leading-[26px] text-paper">Callers and tests</p>
+                    <p class="text-[16px] leading-6 text-fog">References come back checked against imports, with tests listed apart.</p>
+                </div>
+                <div class="flex flex-col gap-0.5">
+                    <p class="text-[18px] font-semibold leading-[26px] text-paper">Monorepo links</p>
+                    <p class="text-[16px] leading-6 text-fog">Imports are followed across packages, path aliases and barrels.</p>
                 </div>
             </div>
         </div>
-    </div>
+    </section>
+
+    <!-- Commands (interactive 6-command switcher) -->
+    <CommandSwitcher />
+
+    <!-- Agents (SKILL.md + MCP) -->
+    <section id="agents" class="bg-hull">
+        <div class="mx-auto flex max-w-[1440px] flex-col gap-8 px-5 py-14 lg:flex-row lg:items-center lg:justify-between lg:gap-12 lg:p-20">
+            <!-- Left copy + desktop MCP -->
+            <div class="flex w-full shrink-0 flex-col gap-5 lg:w-[520px] lg:gap-6">
+                <h2 class="text-[36px] font-semibold leading-10 tracking-[-0.035em] text-paper lg:text-[42px] lg:leading-[46px]">
+                    One page teaches your agent all of it
+                </h2>
+                <p class="max-w-[480px] text-[17px] leading-[27px] text-fog lg:text-[18px] lg:leading-7">
+                    Give your agent SKILL.md and it knows when to map, trace and check impact before it opens a file. Output is short text by default. Add <code class="font-mono text-[15px] text-paper">--json</code> for structured data.
+                </p>
+
+                <div class="hidden flex-col gap-3 pt-4 lg:flex">
+                    <p class="text-[18px] font-semibold leading-[26px] text-paper">
+                        Prefer MCP? The server is in the same binary.
+                    </p>
+                    <div class="flex h-[52px] w-full items-center justify-between rounded-[var(--radius-sm)] border border-ring bg-ink px-5">
+                        <code class="whitespace-pre font-mono text-[13px] leading-[26px] text-code">claude mcp add --transport stdio dora -- dora mcp</code>
+                        <button
+                            type="button"
+                            id="copy-mcp-desktop"
+                            data-copy-mcp="claude mcp add --transport stdio dora -- dora mcp"
+                            class="copy-mcp-btn shrink-0 cursor-pointer pl-4 font-sans text-[13px] font-semibold text-fog transition-colors hover:text-needle"
+                        >
+                            Copy
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Light SKILL.md sheet -->
+            <div class="flex w-full shrink-0 flex-col gap-6 rounded-[var(--radius-sm)] bg-paper px-5 pb-7 pt-6 lg:w-[620px] lg:px-11 lg:pb-11 lg:pt-10">
+                <div class="flex flex-col gap-2">
+                    <p class="text-[24px] font-semibold leading-[30px] tracking-[-0.025em] text-ink lg:text-[28px] lg:leading-[34px]">
+                        dora v3
+                    </p>
+                    <p class="text-[15px] leading-6 text-sheet-muted lg:text-[16px]">
+                        Prefer dora over broad grep or find when orienting in a repo or tracing changes.
+                    </p>
+                </div>
+
+                <div class="flex w-full flex-col">
+                    {skillSteps.map((step) => (
+                        <div class="flex items-start border-t border-sheet-rule py-3 lg:h-[46px] lg:items-center lg:py-0">
+                            <span class="w-[26px] shrink-0 text-[15px] leading-6 text-sheet-num lg:w-7 lg:text-[16px]">
+                                {step.num}
+                            </span>
+                            <div class="flex min-w-0 flex-1 flex-col gap-0.5 lg:flex-row lg:items-center">
+                                <span class="text-[15px] font-medium leading-6 text-ink lg:w-[270px] lg:shrink-0 lg:text-[16px]">
+                                    {step.title}
+                                </span>
+                                <code class="font-mono text-[13px] leading-6 text-sheet-teal lg:text-[14px]">
+                                    {step.cmd}
+                                </code>
+                            </div>
+                        </div>
+                    ))}
+                </div>
+
+                <button
+                    type="button"
+                    id="copy-skill-btn"
+                    data-skill-md={skillMarkdown}
+                    class="flex h-11 w-full cursor-pointer items-center justify-center rounded-[var(--radius-sm)] border border-sheet-teal/30 font-sans text-[15px] font-semibold leading-6 text-sheet-teal transition-colors hover:bg-sheet-teal/10 lg:h-auto lg:w-fit lg:justify-start lg:border-0 lg:text-[16px] lg:hover:bg-transparent lg:hover:underline"
+                >
+                    Copy SKILL.md
+                </button>
+            </div>
+
+            <!-- Mobile MCP block (below sheet matching a2) -->
+            <div class="flex flex-col gap-3 pt-2 lg:hidden">
+                <p class="text-[18px] font-semibold leading-[26px] text-paper">
+                    Prefer MCP? The server is in the same binary.
+                </p>
+                <div class="flex items-center justify-between gap-3 rounded-[var(--radius-sm)] border border-ring bg-ink px-4 py-3.5">
+                    <pre class="min-w-0 flex-1 overflow-x-auto font-mono text-[13px] leading-[22px] text-code"><code set:text={`claude mcp add --transport stdio\n  dora -- dora mcp`} /></pre>
+                    <button
+                        type="button"
+                        data-copy-mcp="claude mcp add --transport stdio dora -- dora mcp"
+                        class="copy-mcp-btn shrink-0 cursor-pointer font-sans text-[13px] font-semibold text-fog transition-colors hover:text-needle"
+                    >
+                        Copy
+                    </button>
+                </div>
+            </div>
+        </div>
+    </section>
+
+    <!-- Speed & Languages -->
+    <section class="mx-auto flex max-w-[1440px] flex-col gap-9 px-5 py-14 lg:flex-row lg:gap-[88px] lg:px-20 lg:py-[88px]">
+        <div class="flex w-full shrink-0 flex-col gap-3 lg:w-[480px]">
+            <h2 class="text-[26px] font-semibold leading-8 tracking-[-0.03em] text-paper lg:text-[28px] lg:leading-[34px]">
+                Fast enough to run every time
+            </h2>
+            <p class="max-w-[430px] text-[17px] leading-[27px] text-fog">
+                About <strong class="font-semibold text-paper">60&nbsp;ms</strong> cold and <strong class="font-semibold text-paper">25&nbsp;ms</strong> warm on a 27-package TS monorepo (1,514 files · 575k LOC), macOS arm64.
+            </p>
+        </div>
+        <div class="flex min-w-0 flex-1 flex-col gap-3">
+            <h2 class="text-[26px] font-semibold leading-8 tracking-[-0.03em] text-paper lg:text-[28px] lg:leading-[34px]">
+                Ten languages built in
+            </h2>
+            <p class="text-[17px] leading-[27px] text-fog">
+                TypeScript and JavaScript, Rust, Go, Python, Swift, Kotlin, Blood, Astro, SQL and Markdown. Workspaces, tsconfig paths and barrel files resolve without setup.
+            </p>
+        </div>
+    </section>
+
+    <!-- Install -->
+    <section id="install" class="border-t border-ring">
+        <div class="mx-auto flex max-w-[1440px] flex-col items-center gap-8 px-5 py-14 lg:gap-10 lg:px-20 lg:py-[88px]">
+            <h2 class="text-center text-[40px] font-semibold leading-[44px] tracking-[-0.04em] text-paper lg:text-[48px] lg:leading-[52px]">
+                One command to install
+            </h2>
+
+            <InstallCard />
+
+            <p class="text-center text-[16px] leading-6 text-fog lg:text-[17px] lg:leading-[26px]">
+                No config and no indexer to add. The cache lives in <code class="font-mono text-[15px] text-paper">~/.cache/dora</code>, outside your repo.
+            </p>
+
+            <div class="flex w-full max-w-[880px] flex-col gap-2 rounded-[var(--radius-lg)] bg-deck px-5 py-5 lg:flex-row lg:gap-8 lg:px-7">
+                <p class="shrink-0 text-[16px] font-semibold leading-[26px] text-paper">
+                    Upgrading from v2?
+                </p>
+                <p class="flex-1 text-[16px] leading-[26px] text-fog">
+                    Version 3 is a native rewrite. You can delete the <code class="font-mono text-[14px] text-paper">.dora</code> folder and any index hooks. Common v2 command names still work.
+                </p>
+            </div>
+        </div>
+    </section>
+
+    <script>
+        const skillBtn = document.getElementById("copy-skill-btn");
+        skillBtn?.addEventListener("click", async () => {
+            const md = skillBtn.dataset.skillMd ?? "";
+            try {
+                await navigator.clipboard.writeText(md);
+                skillBtn.textContent = "Copied SKILL.md";
+                setTimeout(() => {
+                    skillBtn.textContent = "Copy SKILL.md";
+                }, 1800);
+            } catch {
+                // ignore clipboard failure
+            }
+        });
+
+        document.querySelectorAll<HTMLButtonElement>(".copy-mcp-btn").forEach((btn) => {
+            btn.addEventListener("click", async () => {
+                const text = btn.dataset.copyMcp ?? "";
+                try {
+                    await navigator.clipboard.writeText(text);
+                    btn.textContent = "Copied";
+                    btn.classList.add("text-needle");
+                    setTimeout(() => {
+                        btn.textContent = "Copy";
+                        btn.classList.remove("text-needle");
+                    }, 1800);
+                } catch {
+                    // ignore clipboard failure
+                }
+            });
+        });
+    </script>
 </Layout>

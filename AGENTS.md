@@ -1,80 +1,41 @@
-# CLAUDE.md
+# AGENTS.md
 
-dora is a CLI that converts SCIP indexes into a queryable SQLite database. AI agents use it to answer questions about large codebases without reading files or tracing imports manually.
+dora v3 is a standalone codebase graph & query CLI written in Blood (`blood 0.0.19+`).
 
-## Stack
+## Layout
 
-- Runtime: Bun
-- Database: SQLite via `bun:sqlite`
-- Language: TypeScript
-- Protobuf parsing: `@bufbuild/protobuf`
-- AST parsing: `web-tree-sitter` (on-demand, per file)
-- Output format: TOON by default (`dora status`), JSON via `--json` (`dora status --json`)
-
-## Source layout
-
-```
+```text
 src/
-├── commands/       # one file per CLI command
-├── converter/      # SCIP protobuf parser + SQLite converter
-├── db/             # schema and all SQL queries
-├── mcp/            # MCP server, tool definitions, handlers
-├── schemas/        # Zod schemas and inferred types
-├── tree-sitter/    # grammar discovery, parser, language registry
-└── utils/          # config, errors, output formatting
+├── main.blood        # CLI parsing, dispatch, cache+graph orchestration
+├── mcp.blood         # JSON-RPC 2.0 MCP server over stdio
+├── lex.blood         # Shared tokenizer and O(1) line_slice_at helper
+├── model.blood       # FileFacts, SymbolDef, ImportEntry, RefSite, Lang
+├── index/
+│   ├── scan.blood    # Walk, mtime/size incremental refresh, par_map extraction
+│   ├── cache.blood   # Binary cache (.bin for FileFacts, .bin.res for ResolvedProject)
+│   └── graph.blood   # CodeGraph, adjacency lists, symbol index, exact ref matching
+├── lang/             # Per-language extractors (ts, rust, go, python, swift, kotlin, blood, astro, sql, md)
+├── resolve/          # Workspace & import resolvers (ts, rust, go, python, jsonc, project)
+├── query/            # map, ls, inspect, refs, impact, deps, path, health, status
+├── format/           # Text and JSON formatters
+└── *_tests.blood     # Unit & end-to-end tests
 ```
 
-## Two indexing layers
+## Workflow
 
-**SCIP** — runs the configured indexer (e.g. `scip-typescript`), produces a `.scip` protobuf, converts it to SQLite. Gives you symbols, references, and file-to-file dependencies derived from actual import resolution.
+- **Inner loop:** `blood test` (runs affected sibling/caller tests quickly)
+- **Finish gate:** `blood check && blood lint && blood test`
+- **Build:** `blood build -o dora`
+- **Install:** `cp ./dora ~/.local/bin/dora && chmod +x ~/.local/bin/dora`
 
-**Tree-sitter** — parses source files on-demand using wasm grammars. Covers what SCIP doesn't: function signatures, cyclomatic complexity, class hierarchy, code smells. Grammar discovery checks local `node_modules`, then global bun packages, then explicit config paths.
+## Architecture notes
 
-## Database design
+- **Binary cache:** Stored at `$XDG_CACHE_HOME/dora/<fnv1a64>.bin` (default `~/.cache/dora/`). A sibling `.res` file caches `ResolvedProject` keyed by a manifest fingerprint (`package.json`, `pnpm-workspace.yaml`, `tsconfig*.json`, `jsconfig*.json`, `Cargo.toml`, `go.mod`, `pyproject.toml`, `package.blood`).
+- **Incremental scanning:** `load_or_refresh` walks via `pkg/walk`, skips build/cache dirs (`.git`, `node_modules`, `dist`, `target`, `.next`, `.expo`, `.wrangler`, `build`, `.turbo`, `.blood`, `.dora`), and parses only dirty files with `std.tasks.par_map`.
+- **Performance:** Use `line_slice_at(src, tok.start)` (O(line length)), never `line_slice(src, line)` (O(file size)), in hot extractors. Avoid cloning `Vec`s inside `Map` accumulation loops.
 
-Denormalized counts (`symbol_count`, `dependency_count`, `dependent_count`, `reference_count`) are pre-computed at index time. Most queries are index lookups, not aggregations.
+## Conventions
 
-Local symbols (function parameters, closure variables) are flagged `is_local = 1` and filtered out by default. Symbol kinds are extracted from SCIP documentation strings since `scip-typescript` doesn't populate the kind field.
-
-Schema: `src/converter/schema.sql`. All queries: `src/db/queries.ts`.
-
-## Config file: `.dora/config.json`
-
-```json
-{
-  "root": "/absolute/path/to/repo",
-  "scip": ".dora/index.scip",
-  "db": ".dora/dora.db",
-  "commands": {
-    "index": "scip-typescript index --output .dora/index.scip"
-  },
-  "lastIndexed": "2025-01-15T10:30:00Z",
-  "ignore": ["test/**", "**/*.generated.ts"],
-  "treeSitter": {
-    "grammars": {
-      "typescript": "/explicit/path/to/tree-sitter-typescript.wasm"
-    }
-  }
-}
-```
-
-## Code conventions
-
-- Single object parameter — never multiple positional params
-- No inline comments, no section separators, no file headers
-- No `any` — use `unknown` or proper types
-- Boolean variables prefixed with `is` or `has`
-- Use `type` not `interface`
-- No emojis
-- Output JSON to stdout, errors to stderr as `{"error": "message"}`, exit 1 on error
-
-## Adding a tree-sitter language
-
-1. Create `src/tree-sitter/languages/mylang.ts` — export `functionQueryString`, `classQueryString`, `parseFunctionCaptures`, `parseClassCaptures`
-2. Register in `src/tree-sitter/languages/registry.ts` with grammar name and extensions
-3. Add tests in `test/tree-sitter/` — see `function-captures.test.ts` as the reference. Tests mock `Parser.QueryCapture[]` objects directly; no wasm or disk I/O needed.
-
-## Hooks (`.claude/settings.json`)
-
-- **Stop**: runs `dora index` in the background after each turn
-- **SessionStart**: checks index health, prompts to init if missing
+- Follow Blood `0.0.19` idioms: `//` comments only, explicit `mut`/`move`, `pub`/`priv` visibility, `.Some`/`.None`/`.Ok`/`.Err`.
+- No emojis. Errors to stderr as `{"error":"..."}` with exit code `1`.
+- Never commit, push, or merge without explicit user approval.

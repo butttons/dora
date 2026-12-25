@@ -8,25 +8,56 @@ on:
     branches:
       - main
 
+env:
+  BLOOD_VERSION: "0.0.19"
+
 jobs:
   test:
-    name: Run tests
+    name: Build & test (linux-x86_64)
     runs-on: ubuntu-latest
 
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v1
-        with:
-          bun-version: latest
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp=$(mktemp -d)
+          curl -fsSL "$base/$archive" -o "$tmp/$archive"
+          curl -fsSL "$base/SHA256SUMS.txt" -o "$tmp/SHA256SUMS.txt"
+          (
+            cd "$tmp"
+            grep "  $archive\$" SHA256SUMS.txt > archive.sha256
+            if command -v sha256sum >/dev/null; then sha256sum -c archive.sha256
+            else shasum -a 256 -c archive.sha256; fi
+          )
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$tmp/$archive" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          rm -rf "$tmp"
+          "$HOME/.local/blood/blood" --version
+          clang --version
 
-      - name: Install dependencies
-        run: bun install
+      - name: Fetch dependencies
+        run: blood pkg fetch
 
       - name: Type check
-        run: bun run type-check
+        run: blood check
+
+      - name: Lint
+        run: blood lint
 
       - name: Run tests
-        run: bun test
+        run: blood test
+
+      - name: Build binary & smoke test
+        run: |
+          blood build -o dora
+          ./dora --version
+          ./dora status
+          ./dora map
+          ./dora health --unresolved

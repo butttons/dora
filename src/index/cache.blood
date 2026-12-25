@@ -1,0 +1,493 @@
+namespace dora
+
+priv const CACHE_VERSION: u32 = 3
+
+@overflow(wrap)
+priv fn fnv1a_64(s: str) -> u64 {
+    let h: u64 = 14695981039346656037
+    let prime: u64 = 1099511628211
+    let n = s.len()
+    for i in 0..n {
+        let b = s.byte(i).to_u64()
+        h = (h ^ b) * prime
+    }
+    h
+}
+
+pub fn hex_fnv1a64(s: str) -> str {
+    let h = fnv1a_64(s)
+    let buf = std.bytes.Bytes.with_capacity(16)
+    let hex = "0123456789abcdef"
+    let shift: u64 = 60
+    loop (i: u64 = 0) {
+        if (i >= 16) {
+            break
+        }
+        let nibble = (h >> (shift - i * 4)) & 15
+        buf.push_byte(hex.byte(nibble))
+        continue(i + 1)
+    }
+    buf.to_str() catch { std.Malformed { .. } => "0000000000000000" }
+}
+
+pub fn cache_path_for(root: str) -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let base = match (std.sys.Env.var("XDG_CACHE_HOME")) {
+        .Some(v) if !v.is_empty() => std.path.join(v, "dora"),
+        _ => match (std.sys.Env.var("HOME")) {
+            .Some(h) if !h.is_empty() => std.path.join(std.path.join(h, ".cache"), "dora"),
+            _ => std.path.join(".cache", "dora"),
+        },
+    }
+    std.sys.Fs.make_dir_all(base)?
+    let norm = std.path.normalize(root)
+    let hash = hex_fnv1a64(norm)
+    std.path.join(base, "$hash.bin")
+}
+
+priv fn lang_to_u8(lang: Lang) -> u8 {
+    match (lang) {
+        .Ts => 0,
+        .Tsx => 1,
+        .Js => 2,
+        .Jsx => 3,
+        .Rust => 4,
+        .Go => 5,
+        .Python => 6,
+        .Swift => 7,
+        .Kotlin => 8,
+        .Blood => 9,
+        .Astro => 10,
+        .Sql => 11,
+        .Markdown => 12,
+        .Unknown => 13,
+    }
+}
+
+priv fn u8_to_lang(v: u8) -> Option<Lang> {
+    match (v) {
+        0 => .Some(.Ts),
+        1 => .Some(.Tsx),
+        2 => .Some(.Js),
+        3 => .Some(.Jsx),
+        4 => .Some(.Rust),
+        5 => .Some(.Go),
+        6 => .Some(.Python),
+        7 => .Some(.Swift),
+        8 => .Some(.Kotlin),
+        9 => .Some(.Blood),
+        10 => .Some(.Astro),
+        11 => .Some(.Sql),
+        12 => .Some(.Markdown),
+        13 => .Some(.Unknown),
+        _ => .None,
+    }
+}
+
+priv fn symbol_kind_to_u8(kind: SymbolKind) -> u8 {
+    match (kind) {
+        .Function => 0,
+        .Method => 1,
+        .ArrowFn => 2,
+        .Class => 3,
+        .Interface => 4,
+        .TypeAlias => 5,
+        .Struct => 6,
+        .Enum => 7,
+        .Trait => 8,
+        .Impl => 9,
+        .Component => 10,
+        .Const => 11,
+        .Module => 12,
+        .Protocol => 13,
+        .Extension => 14,
+        .Actor => 15,
+        .Object => 16,
+        .Table => 17,
+        .View => 18,
+        .Index => 19,
+        .Trigger => 20,
+        .Heading => 21,
+    }
+}
+
+priv fn u8_to_symbol_kind(v: u8) -> Option<SymbolKind> {
+    match (v) {
+        0 => .Some(.Function),
+        1 => .Some(.Method),
+        2 => .Some(.ArrowFn),
+        3 => .Some(.Class),
+        4 => .Some(.Interface),
+        5 => .Some(.TypeAlias),
+        6 => .Some(.Struct),
+        7 => .Some(.Enum),
+        8 => .Some(.Trait),
+        9 => .Some(.Impl),
+        10 => .Some(.Component),
+        11 => .Some(.Const),
+        12 => .Some(.Module),
+        13 => .Some(.Protocol),
+        14 => .Some(.Extension),
+        15 => .Some(.Actor),
+        16 => .Some(.Object),
+        17 => .Some(.Table),
+        18 => .Some(.View),
+        19 => .Some(.Index),
+        20 => .Some(.Trigger),
+        21 => .Some(.Heading),
+        _ => .None,
+    }
+}
+
+priv fn put_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+priv fn get_str(mut r: std.bytes.Reader) -> Option<str> {
+    let len = r.u32_le()?.to_u64()
+    if (len > r.remaining()) {
+        return .None
+    }
+    let slice = r.take(len)?
+    let s = std.text.from_utf8_slice(slice) catch {
+        std.Malformed { .. } => { return .None },
+    }
+    .Some(s)
+}
+
+pub fn encode_cache(files: [FileFacts]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64 + files.len() * 128)
+    b.push_str("DORA")
+    b.push_u32_le(CACHE_VERSION)
+    b.push_u32_le(files.len().to_u32())
+    for f in files {
+        put_str(mut b, f.path)
+        b.push_byte(lang_to_u8(f.lang))
+        b.push_u64_le(f.mtime_ns)
+        b.push_u64_le(f.size)
+        b.push_u64_le(f.loc)
+        b.push_u64_le(f.sloc)
+
+        b.push_u32_le(f.defs.len().to_u32())
+        for d in f.defs {
+            put_str(mut b, d.name)
+            b.push_byte(symbol_kind_to_u8(d.kind))
+            b.push_byte(if (d.exported) { 1 } else { 0 })
+            b.push_u64_le(d.start_line)
+            b.push_u64_le(d.end_line)
+            put_str(mut b, d.signature)
+            put_str(mut b, d.enclosing)
+            b.push_u64_le(d.complexity)
+            b.push_u64_le(d.param_count)
+        }
+
+        b.push_u32_le(f.imports.len().to_u32())
+        for im in f.imports {
+            put_str(mut b, im.specifier)
+            b.push_u32_le(im.names.len().to_u32())
+            for nm in im.names {
+                put_str(mut b, nm)
+            }
+            let flags: u8 = 0
+            if (im.is_reexport) { flags = flags | 1 }
+            if (im.is_star) { flags = flags | 2 }
+            if (im.is_type_only) { flags = flags | 4 }
+            if (im.is_mod_decl) { flags = flags | 8 }
+            b.push_byte(flags)
+            b.push_u64_le(im.line)
+        }
+
+        b.push_u32_le(f.refs.len().to_u32())
+        for rf in f.refs {
+            put_str(mut b, rf.name)
+            put_str(mut b, rf.qualifier)
+            b.push_u64_le(rf.line)
+            put_str(mut b, rf.enclosing)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_cache(bytes: [u8]) -> Option<Vec<FileFacts>> {
+    let r = std.bytes.Reader.new(bytes)
+    let magic = r.take(4)?
+    if (magic.len() != 4 || magic[0] != 68 || magic[1] != 79 || magic[2] != 82 || magic[3] != 65) {
+        return .None
+    }
+    let version = r.u32_le()?
+    if (version != CACHE_VERSION) {
+        return .None
+    }
+    let file_count = r.u32_le()?.to_u64()
+    if (file_count > r.remaining() / 4) {
+        return .None
+    }
+    let files: Vec<FileFacts> = Vec.with_capacity(file_count)
+    for _ in 0..file_count {
+        let path = get_str(mut r)?
+        let lang = u8_to_lang(r.u8()?)?
+        let mtime_ns = r.u64_le()?
+        let size = r.u64_le()?
+        let loc = r.u64_le()?
+        let sloc = r.u64_le()?
+
+        let def_count = r.u32_le()?.to_u64()
+        if (def_count > r.remaining() / 4) {
+            return .None
+        }
+        let defs: Vec<SymbolDef> = Vec.with_capacity(def_count)
+        for _ in 0..def_count {
+            let name = get_str(mut r)?
+            let kind = u8_to_symbol_kind(r.u8()?)?
+            let exp_byte = r.u8()?
+            if (exp_byte > 1) {
+                return .None
+            }
+            let exported = exp_byte == 1
+            let start_line = r.u64_le()?
+            let end_line = r.u64_le()?
+            let signature = get_str(mut r)?
+            let enclosing = get_str(mut r)?
+            let complexity = r.u64_le()?
+            let param_count = r.u64_le()?
+            defs.push(SymbolDef {
+                name: name,
+                kind: kind,
+                exported: exported,
+                start_line: start_line,
+                end_line: end_line,
+                signature: signature,
+                enclosing: enclosing,
+                complexity: complexity,
+                param_count: param_count,
+            })
+        }
+
+        let imp_count = r.u32_le()?.to_u64()
+        if (imp_count > r.remaining() / 4) {
+            return .None
+        }
+        let imports: Vec<ImportEntry> = Vec.with_capacity(imp_count)
+        for _ in 0..imp_count {
+            let specifier = get_str(mut r)?
+            let name_count = r.u32_le()?.to_u64()
+            if (name_count > r.remaining() / 4) {
+                return .None
+            }
+            let names: Vec<str> = Vec.with_capacity(name_count)
+            for _ in 0..name_count {
+                names.push(get_str(mut r)?)
+            }
+            let flags = r.u8()?
+            let line = r.u64_le()?
+            imports.push(ImportEntry {
+                specifier: specifier,
+                names: names,
+                is_reexport: (flags & 1) != 0,
+                is_star: (flags & 2) != 0,
+                is_type_only: (flags & 4) != 0,
+                is_mod_decl: (flags & 8) != 0,
+                line: line,
+            })
+        }
+
+        let ref_count = r.u32_le()?.to_u64()
+        if (ref_count > r.remaining() / 4) {
+            return .None
+        }
+        let refs: Vec<RefSite> = Vec.with_capacity(ref_count)
+        for _ in 0..ref_count {
+            let name = get_str(mut r)?
+            let qualifier = get_str(mut r)?
+            let line = r.u64_le()?
+            let enclosing = get_str(mut r)?
+            refs.push(RefSite {
+                name: name,
+                qualifier: qualifier,
+                line: line,
+                enclosing: enclosing,
+            })
+        }
+
+        files.push(FileFacts {
+            path: path,
+            lang: lang,
+            mtime_ns: mtime_ns,
+            size: size,
+            loc: loc,
+            sloc: sloc,
+            defs: defs,
+            imports: imports,
+            refs: refs,
+        })
+    }
+    if (r.remaining() != 0) {
+        return .None
+    }
+    .Some(files)
+}
+
+pub fn save_cache(path: str, files: [FileFacts]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let encoded = encode_cache(files)
+    std.sys.Fs.write_atomic(path, encoded)?
+}
+
+pub fn load_cache(path: str) -> Option<Vec<FileFacts>> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    decode_cache(bytes)
+}
+
+pub fn resolved_cache_path(cache_path: str) -> str {
+    if (cache_path.is_empty()) {
+        return ""
+    }
+    "${cache_path}.res"
+}
+
+pub fn encode_resolved(manifest_sig: str, res: ResolvedProject) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(64 + res.edges.len() * 48)
+    b.push_str("DRES")
+    b.push_u32_le(CACHE_VERSION)
+    put_str(mut b, manifest_sig)
+    b.push_u64_le(res.internal_total)
+    b.push_u64_le(res.internal_resolved)
+    b.push_u64_le(res.external_count)
+
+    b.push_u32_le(res.workspace_packages.len().to_u32())
+    for wp in res.workspace_packages {
+        put_str(mut b, wp)
+    }
+
+    b.push_u32_le(res.edges.len().to_u32())
+    for e in res.edges {
+        b.push_u64_le(e.from_idx)
+        b.push_u64_le(e.to_idx)
+        put_str(mut b, e.specifier)
+        b.push_u32_le(e.names.len().to_u32())
+        for nm in e.names {
+            put_str(mut b, nm)
+        }
+        let flags: u8 = 0
+        if (e.is_reexport) { flags = flags | 1 }
+        if (e.is_star) { flags = flags | 2 }
+        if (e.is_mod_decl) { flags = flags | 8 }
+        b.push_byte(flags)
+        b.push_u64_le(e.line)
+    }
+
+    b.push_u32_le(res.unresolved_internal.len().to_u32())
+    for u in res.unresolved_internal {
+        put_str(mut b, u.file)
+        put_str(mut b, u.specifier)
+        b.push_u64_le(u.line)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+pub fn decode_resolved(bytes: [u8], expected_sig: str) -> Option<ResolvedProject> {
+    let r = std.bytes.Reader.new(bytes)
+    let magic = r.take(4)?
+    if (magic.len() != 4 || magic[0] != 68 || magic[1] != 82 || magic[2] != 69 || magic[3] != 83) {
+        return .None
+    }
+    let version = r.u32_le()?
+    if (version != CACHE_VERSION) {
+        return .None
+    }
+    let sig = get_str(mut r)?
+    if (sig != expected_sig) {
+        return .None
+    }
+    let internal_total = r.u64_le()?
+    let internal_resolved = r.u64_le()?
+    let external_count = r.u64_le()?
+
+    let wp_count = r.u32_le()?.to_u64()
+    if (wp_count > r.remaining() / 4) {
+        return .None
+    }
+    let workspace_packages: Vec<str> = Vec.with_capacity(wp_count)
+    for _ in 0..wp_count {
+        workspace_packages.push(get_str(mut r)?)
+    }
+
+    let edge_count = r.u32_le()?.to_u64()
+    if (edge_count > r.remaining() / 4) {
+        return .None
+    }
+    let edges: Vec<ResolvedEdge> = Vec.with_capacity(edge_count)
+    for _ in 0..edge_count {
+        let from_idx = r.u64_le()?
+        let to_idx = r.u64_le()?
+        let specifier = get_str(mut r)?
+        let name_count = r.u32_le()?.to_u64()
+        if (name_count > r.remaining() / 4) {
+            return .None
+        }
+        let names: Vec<str> = Vec.with_capacity(name_count)
+        for _ in 0..name_count {
+            names.push(get_str(mut r)?)
+        }
+        let flags = r.u8()?
+        let line = r.u64_le()?
+        edges.push(ResolvedEdge {
+            from_idx: from_idx,
+            to_idx: to_idx,
+            specifier: specifier,
+            names: names,
+            is_reexport: (flags & 1) != 0,
+            is_star: (flags & 2) != 0,
+            is_mod_decl: (flags & 8) != 0,
+            line: line,
+        })
+    }
+
+    let unres_count = r.u32_le()?.to_u64()
+    if (unres_count > r.remaining() / 4) {
+        return .None
+    }
+    let unresolved_internal: Vec<UnresolvedImport> = Vec.with_capacity(unres_count)
+    for _ in 0..unres_count {
+        let file = get_str(mut r)?
+        let specifier = get_str(mut r)?
+        let line = r.u64_le()?
+        unresolved_internal.push(UnresolvedImport {
+            file: file,
+            specifier: specifier,
+            line: line,
+        })
+    }
+    if (r.remaining() != 0) {
+        return .None
+    }
+    .Some(ResolvedProject {
+        edges: edges,
+        unresolved_internal: unresolved_internal,
+        internal_total: internal_total,
+        internal_resolved: internal_resolved,
+        external_count: external_count,
+        workspace_packages: workspace_packages,
+    })
+}
+
+pub fn save_resolved_cache(cache_path: str, manifest_sig: str, res: ResolvedProject) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = resolved_cache_path(cache_path)
+    if (p.is_empty()) {
+        return
+    }
+    let encoded = encode_resolved(manifest_sig, res)
+    std.sys.Fs.write_atomic(p, encoded)?
+}
+
+pub fn load_resolved_cache(cache_path: str, expected_sig: str) -> Option<ResolvedProject> needs { std.sys.Fs } {
+    let p = resolved_cache_path(cache_path)
+    if (p.is_empty()) {
+        return .None
+    }
+    let bytes = std.sys.Fs.read(p) catch {
+        std.sys.IoError { .. } => { return .None },
+    }
+    decode_resolved(bytes, expected_sig)
+}

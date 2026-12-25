@@ -1,0 +1,298 @@
+namespace dora
+
+@derive(std.Json)
+pub struct ImpactEntry {
+    pub path: str,
+    pub distance: u64,
+    pub is_test: bool,
+    pub is_entrypoint: bool,
+}
+
+@derive(std.Json)
+pub struct ImpactResult {
+    pub targets: Vec<str>,
+    pub depth: u64,
+    pub affected: Vec<ImpactEntry>,
+    pub entrypoints: Vec<str>,
+    pub tests: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct DepsResult {
+    pub file: str,
+    pub depth: u64,
+    pub found: bool,
+    pub deps: Vec<ImpactEntry>,
+}
+
+@derive(std.Json)
+pub struct PathResult {
+    pub from: str,
+    pub to: str,
+    pub found: bool,
+    pub hops: u64,
+    pub nodes: Vec<str>,
+}
+
+priv fn compute_impact_for_indices(g: CodeGraph, targets: Vec<str>, start_indices: [u64], depth: u64) -> ImpactResult {
+    let min_dist: Map<u64, u64> = Map.new()
+    let start_set: Set<u64> = Set.new()
+    for s in start_indices {
+        let _ = start_set.insert(s)
+        let sid = graph.NodeId.from_u32(s.to_u32())
+        let tree_opt: Option<graph.BfsTree> = try { g.rev.bfs_tree(sid)? }
+        let .Some(tree) = tree_opt else { continue }
+        for i in 0..g.files.len() {
+            if (start_set.contains(i)) {
+                continue
+            }
+            let nid = graph.NodeId.from_u32(i.to_u32())
+            if (tree.distance(nid) is .Some(d)) {
+                if (d > 0 && d <= depth) {
+                    let keep = match (min_dist.lookup(i)) {
+                        .Some(prev) => d < prev,
+                        .None => true,
+                    }
+                    if (keep) {
+                        min_dist.insert(i, d)
+                    }
+                }
+            }
+        }
+    }
+
+    let affected: Vec<ImpactEntry> = []
+    let entrypoints: Vec<str> = []
+    let tests: Vec<str> = []
+    min_dist.for_each { idx, dist =>
+        let p = g.files[idx].path.clone()
+        let is_t = is_test_path(p)
+        let is_e = is_entrypoint_path(p)
+        affected.push(ImpactEntry {
+            path: p.clone(),
+            distance: dist,
+            is_test: is_t,
+            is_entrypoint: is_e,
+        })
+        if (is_e) {
+            entrypoints.push(p.clone())
+        }
+        if (is_t) {
+            tests.push(p)
+        }
+    }
+
+    affected.sort_by { a, b =>
+        if (a.distance < b.distance) { .Less }
+        else if (a.distance > b.distance) { .Greater }
+        else { cmp_text(a.path, b.path) }
+    }
+    entrypoints.sort_by { a, b => cmp_text(a, b) }
+    tests.sort_by { a, b => cmp_text(a, b) }
+
+    ImpactResult {
+        targets: targets.clone(),
+        depth: depth,
+        affected: affected,
+        entrypoints: entrypoints,
+        tests: tests,
+    }
+}
+
+pub fn query_impact(g: CodeGraph, target: str, depth: u64) -> ImpactResult {
+    let eff_depth = if (depth == 0) { 10 } else { depth }
+    let start_indices: Vec<u64> = []
+    let label_targets: Vec<str> = []
+
+    if (find_file_idx(g, target) is .Some(fidx)) {
+        start_indices.push(fidx)
+        label_targets.push(g.files[fidx].path.clone())
+    } else {
+        let defs = find_symbol_defs(g, target)
+        let seen: Set<u64> = Set.new()
+        for (fidx, _) in defs {
+            if (seen.insert(fidx)) {
+                start_indices.push(fidx)
+                label_targets.push(g.files[fidx].path.clone())
+            }
+        }
+        if (label_targets.is_empty()) {
+            label_targets.push(target.clone())
+        }
+    }
+
+    compute_impact_for_indices(g, label_targets, start_indices, eff_depth)
+}
+
+pub fn query_impact_diff(g: CodeGraph, depth: u64) -> ImpactResult needs { std.sys.Fs } {
+    let eff_depth = if (depth == 0) { 10 } else { depth }
+    let start_indices: Vec<u64> = []
+    let label_targets: Vec<str> = []
+    let seen: Set<u64> = Set.new()
+
+    let repo_opt: Option<git.Repo> = try { git.open(g.root)? }
+    if (repo_opt is .Some(repo)) {
+        let opts = git.status.Options.default()
+        let entries_opt: Option<Vec<git.status.Entry>> = try { git.status.status(repo, opts)? }
+        if (entries_opt is .Some(entries)) {
+            for ent in entries {
+                if (find_file_idx(g, ent.path) is .Some(fidx)) {
+                    if (seen.insert(fidx)) {
+                        start_indices.push(fidx)
+                        label_targets.push(g.files[fidx].path.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    label_targets.sort_by { a, b => cmp_text(a, b) }
+    compute_impact_for_indices(g, label_targets, start_indices, eff_depth)
+}
+
+pub fn query_impact_base(g: CodeGraph, base_ref: str, depth: u64) -> ImpactResult needs { std.sys.Fs } {
+    let eff_depth = if (depth == 0) { 10 } else { depth }
+    let start_indices: Vec<u64> = []
+    let label_targets: Vec<str> = []
+    let seen: Set<u64> = Set.new()
+
+    let repo_opt: Option<git.Repo> = try { git.open(g.root)? }
+    if (repo_opt is .Some(repo)) {
+        let store_opt: Option<git.object.Store> = try { git.object.Store.open(repo)? }
+        if (store_opt is .Some(store)) {
+            let base_opt: Option<git.Oid> = try { git.rev.rev_parse(repo, mut store, base_ref)? }
+            let head_opt: Option<git.Oid> = try { git.rev.rev_parse(repo, mut store, "HEAD")? }
+            if (base_opt is .Some(base_oid) && head_opt is .Some(head_oid)) {
+                let mb_outer: Option<Option<git.Oid>> = try { git.rev.merge_base(mut store, base_oid, head_oid)? }
+                let mb_oid = match (mb_outer) {
+                    .Some(inner) => inner ?? base_oid,
+                    .None => base_oid,
+                }
+                let mb_tree_opt: Option<git.Oid> = try { store.peel_to_tree(mb_oid)? }
+                let head_tree_opt: Option<git.Oid> = try { store.peel_to_tree(head_oid)? }
+                if (mb_tree_opt is .Some(mb_tree) && head_tree_opt is .Some(head_tree)) {
+                    let diff_opts = git.diff.TreeDiffOptions.default()
+                    let diffs_opt: Option<Vec<git.diff.FileDiff>> = try {
+                        git.diff.diff_trees(mut store, .Some(mb_tree), .Some(head_tree), diff_opts)?
+                    }
+                    if (diffs_opt is .Some(diffs)) {
+                        for d in diffs {
+                            if (find_file_idx(g, d.path) is .Some(fidx)) {
+                                if (seen.insert(fidx)) {
+                                    start_indices.push(fidx)
+                                    label_targets.push(g.files[fidx].path.clone())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let status_opts = git.status.Options.default()
+        let entries_opt: Option<Vec<git.status.Entry>> = try { git.status.status(repo, status_opts)? }
+        if (entries_opt is .Some(entries)) {
+            for ent in entries {
+                if (find_file_idx(g, ent.path) is .Some(fidx)) {
+                    if (seen.insert(fidx)) {
+                        start_indices.push(fidx)
+                        label_targets.push(g.files[fidx].path.clone())
+                    }
+                }
+            }
+        }
+    }
+
+    label_targets.sort_by { a, b => cmp_text(a, b) }
+    compute_impact_for_indices(g, label_targets, start_indices, eff_depth)
+}
+
+pub fn query_deps(g: CodeGraph, file: str, depth: u64) -> DepsResult {
+    let eff_depth = if (depth == 0) { 1 } else { depth }
+    let .Some(fidx) = find_file_idx(g, file) else {
+        return DepsResult {
+            file: file.clone(),
+            depth: eff_depth,
+            found: false,
+            deps: [],
+        }
+    }
+    let sid = graph.NodeId.from_u32(fidx.to_u32())
+    let deps: Vec<ImpactEntry> = []
+    let tree_opt: Option<graph.BfsTree> = try { g.fwd.bfs_tree(sid)? }
+    if (tree_opt is .Some(tree)) {
+        for i in 0..g.files.len() {
+            if (i == fidx) {
+                continue
+            }
+            let nid = graph.NodeId.from_u32(i.to_u32())
+            if (tree.distance(nid) is .Some(d)) {
+                if (d > 0 && d <= eff_depth) {
+                    let p = g.files[i].path.clone()
+                    deps.push(ImpactEntry {
+                        path: p.clone(),
+                        distance: d,
+                        is_test: is_test_path(p),
+                        is_entrypoint: is_entrypoint_path(p),
+                    })
+                }
+            }
+        }
+    }
+    deps.sort_by { a, b =>
+        if (a.distance < b.distance) { .Less }
+        else if (a.distance > b.distance) { .Greater }
+        else { cmp_text(a.path, b.path) }
+    }
+    DepsResult {
+        file: g.files[fidx].path.clone(),
+        depth: eff_depth,
+        found: true,
+        deps: deps,
+    }
+}
+
+pub fn query_path(g: CodeGraph, from_target: str, to_target: str) -> PathResult {
+    let from_opt = find_file_idx(g, from_target)
+    let to_opt = find_file_idx(g, to_target)
+    let .Some(from_idx) = from_opt else {
+        return PathResult { from: from_target.clone(), to: to_target.clone(), found: false, hops: 0, nodes: [] }
+    }
+    let .Some(to_idx) = to_opt else {
+        return PathResult { from: from_target.clone(), to: to_target.clone(), found: false, hops: 0, nodes: [] }
+    }
+    let from_path = g.files[from_idx].path.clone()
+    let to_path = g.files[to_idx].path.clone()
+    if (from_idx == to_idx) {
+        return PathResult { from: from_path.clone(), to: to_path, found: true, hops: 0, nodes: [from_path] }
+    }
+    let start = graph.NodeId.from_u32(from_idx.to_u32())
+    let goal = graph.NodeId.from_u32(to_idx.to_u32())
+    let outer_opt: Option<Option<graph.PathU64>> = try { g.fwd.dijkstra_u64_to(start, goal)? }
+    let path_opt: Option<graph.PathU64> = match (outer_opt) {
+        .Some(inner) => inner,
+        .None => .None,
+    }
+    match (path_opt) {
+        .Some(p) => {
+            let nodes: Vec<str> = []
+            for nid in p.nodes {
+                nodes.push(g.files[nid.index()].path.clone())
+            }
+            let hops = if (nodes.len() > 0) { nodes.len() - 1 } else { 0 }
+            PathResult {
+                from: from_path,
+                to: to_path,
+                found: true,
+                hops: hops,
+                nodes: nodes,
+            }
+        },
+        .None => PathResult {
+            from: from_path,
+            to: to_path,
+            found: false,
+            hops: 0,
+            nodes: [],
+        },
+    }
+}

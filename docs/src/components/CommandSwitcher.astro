@@ -1,0 +1,265 @@
+---
+const commands = [
+	{
+		id: "map",
+		question: "Where do I start?",
+		cmd: "dora map",
+		summary: "4 packages · 84 files · 3 entrypoints",
+		lines: [
+			{ prefix: "languages", value: "ts (72), sql (6), md (6)" },
+			{ prefix: "packages ", value: "@shop/web, @shop/api, @shop/auth, @shop/db" },
+			{ prefix: "entries  ", value: "apps/web/src/index.ts, apps/api/src/index.ts" },
+			{ prefix: "hubs     ", value: "packages/auth/src/session.ts (rdeps: 8)" },
+			{ prefix: "         ", value: "packages/db/src/client.ts (rdeps: 6)" },
+		],
+	},
+	{
+		id: "inspect",
+		question: "What is in this file or symbol?",
+		cmd: "dora inspect AuthService",
+		summary: "class · packages/auth/src/session.ts:4-58",
+		lines: [
+			{ prefix: "exports  ", value: "AuthService (class), verifyToken (fn)" },
+			{ prefix: "methods  ", value: "signIn (12-26), refresh (28-44), revoke (46-58)" },
+			{ prefix: "deps     ", value: "packages/db/src/index.ts" },
+			{ prefix: "rdeps    ", value: "packages/auth/src/index.ts" },
+			{ prefix: "         ", value: "apps/api/src/middleware.ts, apps/api/src/routes/login.ts" },
+		],
+	},
+	{
+		id: "refs",
+		question: "Who calls it?",
+		cmd: "dora refs AuthService",
+		summary: "4 exact · 1 test",
+		lines: [
+			{ prefix: "def      ", value: "packages/auth/src/session.ts:4" },
+			{ prefix: "exact    ", value: "apps/api/src/middleware.ts:14" },
+			{ prefix: "         ", value: "apps/api/src/routes/login.ts:22" },
+			{ prefix: "re-export", value: "packages/auth/src/index.ts:1" },
+			{ prefix: "test     ", value: "packages/auth/test/session.test.ts:9" },
+		],
+	},
+	{
+		id: "path",
+		question: "How are these two files connected?",
+		cmd: "dora path apps/web/src/index.ts packages/db/src/client.ts",
+		summary: "5 hops",
+		hops: [
+			{ file: "apps/web/src/index.ts", pkg: "@shop/web", endpoint: true },
+			{ file: "apps/web/src/routes/account.tsx", pkg: "" },
+			{ file: "packages/auth/src/index.ts", pkg: "@shop/auth" },
+			{ file: "packages/auth/src/session.ts", pkg: "" },
+			{ file: "packages/db/src/index.ts", pkg: "@shop/db" },
+			{ file: "packages/db/src/client.ts", pkg: "", endpoint: true },
+		],
+	},
+	{
+		id: "impact",
+		question: "What did my branch touch?",
+		cmd: "dora impact --base main",
+		summary: "2 changed · 8 affected across 3 hops",
+		lines: [
+			{ prefix: "changed  ", value: "packages/auth/src/session.ts" },
+			{ prefix: "hop 1    ", value: "packages/auth/src/index.ts, session.test.ts" },
+			{ prefix: "hop 2    ", value: "apps/api/src/middleware.ts, routes/login.ts" },
+			{ prefix: "         ", value: "apps/api/src/index.ts, web/routes/account.tsx" },
+			{ prefix: "hop 3    ", value: "apps/api/src/routes/orders.ts, apps/web/src/index.ts" },
+		],
+	},
+	{
+		id: "health",
+		question: "What can I clean up?",
+		cmd: "dora health --dead",
+		summary: "3 unused exports · 0 cycles",
+		lines: [
+			{ prefix: "dead     ", value: "packages/auth/src/legacy.ts:18  parseOldCookie" },
+			{ prefix: "dead     ", value: "apps/web/src/utils/format.ts:41  formatLegacyDate" },
+			{ prefix: "dead     ", value: "apps/api/src/debug.ts:7  dumpHeaders" },
+			{ prefix: "cycles   ", value: "none detected" },
+		],
+	},
+];
+
+const defaultId = "path";
+---
+
+<section id="commands" class="border-t border-ring">
+    <div class="mx-auto flex max-w-[1440px] flex-col gap-9 px-5 py-14 lg:flex-row lg:gap-20 lg:px-20 lg:py-[88px]">
+        <!-- Left column: heading + 6 questions (desktop right panel; mobile inline expansion) -->
+        <div class="flex w-full shrink-0 flex-col gap-8 lg:w-[540px] lg:gap-9">
+            <h2 class="text-[36px] font-semibold leading-10 tracking-[-0.035em] text-paper lg:text-[42px] lg:leading-[46px]">
+                Ask the question you were about to grep for
+            </h2>
+
+            <div class="flex w-full flex-col" role="tablist" aria-label="Dora commands">
+                {commands.map((item) => {
+                    const active = item.id === defaultId;
+                    return (
+                        <div class="cmd-group flex flex-col" data-cmd-id={item.id}>
+                            <button
+                                type="button"
+                                role="tab"
+                                aria-selected={active ? "true" : "false"}
+                                data-cmd-btn={item.id}
+                                class:list={[
+                                    "cmd-btn flex w-full cursor-pointer flex-col gap-0.5 rounded-[var(--radius-sm)] px-0 py-3.5 text-left transition-colors lg:px-5",
+                                    active ? "lg:bg-deck" : "lg:hover:bg-deck/50",
+                                ]}
+                            >
+                                <span
+                                    class:list={[
+                                        "cmd-question text-[19px] font-semibold leading-[26px] transition-colors",
+                                        active ? "text-paper" : "text-fog",
+                                    ]}
+                                >
+                                    {item.question}
+                                </span>
+                                <span
+                                    class:list={[
+                                        "cmd-sub font-mono text-[14px] leading-[22px] transition-colors break-words",
+                                        active ? "hidden text-needle lg:block" : "text-haze",
+                                    ]}
+                                >
+                                    {item.cmd}
+                                </span>
+                            </button>
+
+                            <!-- Mobile inline answer panel -->
+                            <div
+                                data-cmd-mobile-panel={item.id}
+                                class:list={[
+                                    "cmd-mobile-panel mt-2 mb-3 overflow-hidden rounded-[var(--radius-lg)] border border-ring bg-hull px-4 py-5 lg:hidden",
+                                    active ? "block" : "hidden",
+                                ]}
+                            >
+                                <pre class="overflow-x-auto font-mono text-[13px] leading-[22px] text-haze"><code><span class="text-haze">$ </span><span class="text-paper">{item.cmd}</span><br /><span class="text-needle">{item.summary}</span></code></pre>
+
+                                {item.hops ? (
+                                    <div class="mt-5 flex flex-col">
+                                        {item.hops.map((hop, idx) => (
+                                            <div class="flex h-11 items-center gap-3.5">
+                                                <svg width="20" height="44" viewBox="0 0 20 44" class="shrink-0" aria-hidden="true">
+                                                    {idx > 0 && <line x1="10" y1="0" x2="10" y2="15" stroke="#4C6A78" stroke-width="1.5" />}
+                                                    {idx < item.hops.length - 1 && <line x1="10" y1="29" x2="10" y2="44" stroke="#4C6A78" stroke-width="1.5" />}
+                                                    <circle cx="10" cy="22" r="5" fill={hop.endpoint ? "#2DD4BF" : "#9DB0BA"} />
+                                                </svg>
+                                                <span class:list={["min-w-0 flex-1 truncate font-mono text-[12px] leading-5", hop.endpoint ? "text-paper" : "text-code"]}>
+                                                    {hop.file}
+                                                </span>
+                                                {hop.pkg && (
+                                                    <span class="hidden shrink-0 font-mono text-[12px] text-haze sm:inline">
+                                                        {hop.pkg}
+                                                    </span>
+                                                )}
+                                            </div>
+                                        ))}
+                                    </div>
+                                ) : (
+                                    <pre class="mt-4 overflow-x-auto font-mono text-[12px] leading-6 text-code"><code>{item.lines?.map((l) => `${l.prefix}  ${l.value}`).join("\n")}</code></pre>
+                                )}
+                            </div>
+                        </div>
+                    );
+                })}
+            </div>
+
+            <p class="pl-0 text-[16px] leading-6 text-fog lg:pl-5">
+                See all twelve commands with <code class="font-mono text-[14px] text-paper">dora --help</code>
+            </p>
+        </div>
+
+        <!-- Desktop right column: answer panel -->
+        <div class="hidden min-w-0 flex-1 self-start rounded-[var(--radius-lg)] border border-ring bg-hull px-8 pb-8 pt-7 lg:flex lg:flex-col lg:gap-8">
+            {commands.map((item) => {
+                const active = item.id === defaultId;
+                return (
+                    <div
+                        data-cmd-desktop-panel={item.id}
+                        role="tabpanel"
+                        class:list={["cmd-desktop-panel flex flex-col gap-8", active ? "flex" : "hidden"]}
+                    >
+                        <pre class="overflow-x-auto font-mono text-[14px] leading-6 text-haze"><code>$ <span class="text-paper">{item.cmd}</span><br /><span class="text-needle">{item.summary}</span></code></pre>
+
+                        {item.hops ? (
+                            <div class="flex w-full flex-col">
+                                {item.hops.map((hop, idx) => (
+                                    <div class="flex h-[76px] w-full items-center gap-5">
+                                        <svg width="20" height="76" viewBox="0 0 20 76" class="shrink-0" aria-hidden="true">
+                                            {idx > 0 && <line x1="10" y1="0" x2="10" y2="29" stroke="#4C6A78" stroke-width="1.5" />}
+                                            {idx < item.hops.length - 1 && <line x1="10" y1="47" x2="10" y2="76" stroke="#4C6A78" stroke-width="1.5" />}
+                                            <circle cx="10" cy="38" r="6" fill={hop.endpoint ? "#2DD4BF" : "#9DB0BA"} />
+                                        </svg>
+                                        <p class:list={["min-w-0 flex-1 font-mono text-[15px] leading-6", hop.endpoint ? "text-paper" : "text-code"]}>
+                                            {hop.file}
+                                        </p>
+                                        {hop.pkg && (
+                                            <p class="w-[100px] shrink-0 font-mono text-[14px] leading-6 text-haze">
+                                                {hop.pkg}
+                                            </p>
+                                        )}
+                                    </div>
+                                ))}
+                            </div>
+                        ) : (
+                            <div class="flex flex-col border-t border-ring pt-6">
+                                {item.lines?.map((line) => (
+                                    <div class="flex gap-6 py-2.5 font-mono text-[14px] leading-6">
+                                        <span class="w-24 shrink-0 text-haze">{line.prefix.trim()}</span>
+                                        <span class="min-w-0 flex-1 text-code">{line.value}</span>
+                                    </div>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                );
+            })}
+        </div>
+    </div>
+</section>
+
+<script>
+    const buttons = document.querySelectorAll<HTMLButtonElement>("[data-cmd-btn]");
+    const desktopPanels = document.querySelectorAll<HTMLElement>("[data-cmd-desktop-panel]");
+    const mobilePanels = document.querySelectorAll<HTMLElement>("[data-cmd-mobile-panel]");
+
+    function selectCommand(id: string) {
+        buttons.forEach((btn) => {
+            const isActive = btn.dataset.cmdBtn === id;
+            btn.setAttribute("aria-selected", String(isActive));
+            btn.classList.toggle("lg:bg-deck", isActive);
+            btn.classList.toggle("lg:hover:bg-deck/50", !isActive);
+
+            const q = btn.querySelector(".cmd-question");
+            const s = btn.querySelector(".cmd-sub");
+            if (q) {
+                q.classList.toggle("text-paper", isActive);
+                q.classList.toggle("text-fog", !isActive);
+            }
+            if (s) {
+                s.classList.toggle("hidden", isActive);
+                s.classList.toggle("lg:block", isActive);
+                s.classList.toggle("text-needle", isActive);
+                s.classList.toggle("text-haze", !isActive);
+            }
+        });
+
+        desktopPanels.forEach((panel) => {
+            const isActive = panel.dataset.cmdDesktopPanel === id;
+            panel.classList.toggle("flex", isActive);
+            panel.classList.toggle("hidden", !isActive);
+        });
+
+        mobilePanels.forEach((panel) => {
+            const isActive = panel.dataset.cmdMobilePanel === id;
+            panel.classList.toggle("block", isActive);
+            panel.classList.toggle("hidden", !isActive);
+        });
+    }
+
+    buttons.forEach((btn) => {
+        btn.addEventListener("click", () => {
+            const id = btn.dataset.cmdBtn;
+            if (id) selectCommand(id);
+        });
+    });
+</script>
