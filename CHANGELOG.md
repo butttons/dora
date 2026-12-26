@@ -1,5 +1,23 @@
 # dora
 
+## 3.1.0
+
+### Highlights
+
+- **Full 10-language extractor & resolver audit:** Every built-in language now has a dedicated, audited extractor and import/reference resolver wired into `resolve_project`, with binary cache bumped to `CACHE_VERSION = 4`.
+  - **Kotlin:** New `kotlin_resolve.blood` supporting Gradle (`settings.gradle[.kts]`, `build.gradle[.kts]`) and Maven (`pom.xml`) multi-module projects, explicit/aliased/nested/wildcard imports without self-edges, plus improved extractor handling for constructor params, modifiers, `fun interface`, and anonymous objects.
+  - **TypeScript / JavaScript:** Improved generic classes, anonymous `extends`, arrow-function scoping, false-arrow suppression, and external scoped packages alongside workspace scopes.
+  - **Rust:** Workspace glob `members`, custom `[[bin]]`/`[[test]]` paths, `self::` local and `super::` main/lib resolution, and improved Rust extractor coverage.
+  - **Go:** Nested `go.mod` modules, `go.work`, `replace` directives, relative paths, and package file preference (verified at 100.0% precision against `go list -json ./...` on `cli/cli`).
+  - **Python:** Multi-target `from ... import` resolution, `pyproject.toml` source roots, `__init__.py` re-export tracing, and fixed raw-string escaped-quote lexing (100.0% top-level def recall against `ast.parse` on `pydantic`).
+  - **Swift:** New `swift_resolve.blood` parsing `Package.swift` targets (including custom `path:`) and standard `Sources/`/`Tests/` layouts with reference-backed resolution, plus `Tests/` test-path detection and `.build`/`.swiftpm` directory skipping.
+  - **Blood:** New `blood_resolve.blood` parsing `package.blood`, explicit `use` imports, and same-namespace cross-file reference edges, plus `needs`/`fails`, `type` aliases, and type-ref extraction.
+  - **Astro:** Frontmatter/script/style/comment/dotted-tag extraction, workspace `**` globstar expansion, `/index.astro` resolution, `.jsonc` asset handling, and `astro:` built-in classification.
+  - **SQL:** New `sql_resolve.blood` for psql `\i`/`\ir` includes and cross-file table/view/function reference edges, plus SQL backtick identifier lexing.
+  - **Markdown / MDX:** New `md_resolve.blood` for relative/root/wikilink doc links and MDX `import`/`export` resolution via `ts_resolve`, with nested-fence and YAML frontmatter awareness.
+- **Performance optimizations:** Language-gated resolver construction in `resolve_project`, fast-path `norm_path` byte scan, O(1) `Set<u64>` edge deduplication in `build_code_graph`, precomputed Kotlin module prefixes & per-file ref set reuse, zero-move warm-cache fast path in `load_or_refresh`, and empty-string fast path in binary cache decoding (-12% to -26% cold times on large OSS repos).
+- **CI & regression testing:** Added 10-language polyglot end-to-end tests and maintainer-gated `/test` PR CI workflow reporting `ci/test` commit status.
+
 ## 3.0.0
 
 ### Major Changes

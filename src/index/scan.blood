@@ -19,6 +19,12 @@ priv fn is_manifest_name(rel: str) -> bool {
     base == "go.mod" ||
     base == "pyproject.toml" ||
     base == "package.blood" ||
+    base == "Package.swift" ||
+    base == "settings.gradle" ||
+    base == "settings.gradle.kts" ||
+    base == "build.gradle" ||
+    base == "build.gradle.kts" ||
+    base == "pom.xml" ||
     ((base.starts_with("tsconfig") || base.starts_with("jsconfig")) && base.ends_with(".json"))
 }
 
@@ -40,7 +46,9 @@ priv fn is_skipped_dir(seg: str) -> bool {
     seg == "build" ||
     seg == ".turbo" ||
     seg == ".blood" ||
-    seg == ".dora"
+    seg == ".dora" ||
+    seg == ".build" ||
+    seg == ".swiftpm"
 }
 
 priv fn should_skip_rel(rel: str) -> bool {
@@ -120,49 +128,24 @@ pub fn load_or_refresh(root: str, no_cache: bool) -> ScanSummary needs { std.sys
         load_cache(cache_path)
     }
     let cache_hit = loaded.is_some()
-    let cache_slots: Vec<Option<FileFacts>> = []
+    let prev_files: Vec<FileFacts> = match (loaded) {
+        .Some(pf) => pf,
+        .None => [],
+    }
     let cache_index: Map<str, u64> = Map.new()
-    match (loaded) {
-        .Some(prev_files) => {
-            for i in 0..prev_files.len() {
-                let f = std.mem.replace(mut prev_files[i], FileFacts {
-                    path: "",
-                    lang: .Unknown,
-                    mtime_ns: 0,
-                    size: 0,
-                    loc: 0,
-                    sloc: 0,
-                    defs: [],
-                    imports: [],
-                    refs: [],
-                })
-                let idx = cache_slots.len()
-                cache_index.insert(f.path.clone(), idx)
-                cache_slots.push(.Some(f))
-            }
-        },
-        .None => {},
+    for i in 0..prev_files.len() {
+        cache_index.insert(prev_files[i].path.clone(), i)
     }
 
-    let kept_indices: Vec<u64> = []
+    let kept_indices: Vec<u64> = Vec.with_capacity(discovered.len())
     let dirty: Vec<DiscoveredFile> = []
     for df in discovered {
         let is_cached = false
         match (cache_index.lookup(df.rel_path)) {
             .Some(idx) => {
-                match (cache_slots.get_view(idx)) {
-                    .Some(slot_view) => {
-                        match (slot_view) {
-                            .Some(cf) => {
-                                if (cf.mtime_ns == df.mtime_ns && cf.size == df.size) {
-                                    kept_indices.push(idx)
-                                    is_cached = true
-                                }
-                            },
-                            .None => {},
-                        }
-                    },
-                    .None => {},
+                if (prev_files[idx].mtime_ns == df.mtime_ns && prev_files[idx].size == df.size) {
+                    kept_indices.push(idx)
+                    is_cached = true
                 }
             },
             .None => {},
@@ -174,6 +157,25 @@ pub fn load_or_refresh(root: str, no_cache: bool) -> ScanSummary needs { std.sys
                 mtime_ns: df.mtime_ns,
                 size: df.size,
             })
+        }
+    }
+
+    manifest_entries.sort_by { a, b => cmp_str(a, b) }
+    let manifest_sig = hex_fnv1a64(std.text.join(manifest_entries, "\n"))
+
+    let cached_count = kept_indices.len()
+    let had_deleted = cached_count != prev_files.len()
+    if (cache_hit && !had_deleted && dirty.is_empty()) {
+        let total = prev_files.len()
+        return ScanSummary {
+            files: prev_files,
+            total_files: total,
+            reparsed: 0,
+            cached: cached_count,
+            cache_path: cache_path,
+            cache_hit: true,
+            manifest_sig: manifest_sig,
+            is_dirty: false,
         }
     }
 
@@ -189,14 +191,20 @@ pub fn load_or_refresh(root: str, no_cache: bool) -> ScanSummary needs { std.sys
         }
     }
 
-    let cached_count = kept_indices.len()
-    let had_deleted = cached_count != cache_slots.len()
     let merged: Vec<FileFacts> = Vec.with_capacity(cached_count + parsed_opts.len())
     for idx in kept_indices {
-        let taken = std.mem.replace(mut cache_slots[idx], .None)
-        if (taken is .Some(cf)) {
-            merged.push(cf)
-        }
+        let taken = std.mem.replace(mut prev_files[idx], FileFacts {
+            path: "",
+            lang: .Unknown,
+            mtime_ns: 0,
+            size: 0,
+            loc: 0,
+            sloc: 0,
+            defs: [],
+            imports: [],
+            refs: [],
+        })
+        merged.push(taken)
     }
     let reparsed_count: u64 = 0
     for i in 0..parsed_opts.len() {
@@ -212,9 +220,6 @@ pub fn load_or_refresh(root: str, no_cache: bool) -> ScanSummary needs { std.sys
     if (need_save && !cache_path.is_empty()) {
         let _ = try { save_cache(cache_path, merged)? }
     }
-
-    manifest_entries.sort_by { a, b => cmp_str(a, b) }
-    let manifest_sig = hex_fnv1a64(std.text.join(manifest_entries, "\n"))
 
     let total = merged.len()
     ScanSummary {

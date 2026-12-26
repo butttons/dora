@@ -333,3 +333,750 @@ test "real repo resolution accuracy" {
         assert(checked > 0)
     }
 }
+
+// --- feat-kotlin-resolver ---
+priv fn make_kt_facts(rel_path: str, src: str) -> FileFacts {
+    let toks = lex(src, .Kotlin)
+    let (defs, imports, refs) = extract_kotlin(src, toks)
+    FileFacts {
+        path: rel_path.clone(),
+        lang: .Kotlin,
+        mtime_ns: 1,
+        size: src.len(),
+        loc: count_lines(src),
+        sloc: count_sloc(src, .Kotlin),
+        defs: defs,
+        imports: imports,
+        refs: refs,
+    }
+}
+
+test "kotlin explicit aliased nested wildcard and external imports" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-kt-res")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write("$root/settings.gradle.kts", """
+rootProject.name = "sample-kt"
+include(":core", ":api")
+""")?
+        ensure_write("$root/core/build.gradle.kts", "plugins { kotlin(\"jvm\") }\n")?
+        ensure_write("$root/api/build.gradle.kts", "plugins { kotlin(\"jvm\") }\n")?
+
+        let f_models = make_kt_facts("core/src/commonMain/kotlin/custom_dir/Models.kt", """
+package com.example.core
+
+data class User(val id: String)
+sealed class ResultState {
+    object Ok : ResultState()
+}
+enum class Role { ADMIN, USER }
+typealias UserId = String
+const val DEFAULT_ROLE = "USER"
+fun formatUser(u: User): String = u.id
+class Outer {
+    class Inner
+    companion object {
+        fun create(): Outer = Outer()
+    }
+}
+""")
+        let f_wild_a = make_kt_facts("core/src/main/kotlin/com/example/dto/UserDto.kt", """
+package com.example.dto
+data class UserDto(val name: String)
+""")
+        let f_wild_b = make_kt_facts("core/src/main/kotlin/com/example/dto/UnusedDto.kt", """
+package com.example.dto
+data class UnusedDto(val id: Int)
+""")
+        let f_app = make_kt_facts("api/src/main/kotlin/com/example/api/App.kt", """
+package com.example.api
+
+import com.example.core.User
+import com.example.core.UserId as IdAlias
+import com.example.core.DEFAULT_ROLE
+import com.example.core.formatUser
+import com.example.core.Outer.Inner
+import com.example.core.Role.ADMIN
+import com.example.core.Outer.Companion.create
+import com.example.dto.*
+import kotlin.collections.List
+import java.util.UUID
+import javax.sql.DataSource
+import org.springframework.stereotype.Service
+
+fun run(): String {
+    val dto = UserDto("alice")
+    val u = User(dto.name)
+    return formatUser(u)
+}
+""")
+        let f_script = make_kt_facts("api/script.kts", """
+import com.example.core.ResultState
+val s = ResultState.Ok
+""")
+        let f_root_def = make_kt_facts("core/src/main/kotlin/RootHelper.kt", """
+fun rootHelper(): Int = 42
+""")
+        let f_root_use = make_kt_facts("api/src/main/kotlin/RootUse.kt", """
+import rootHelper
+fun callRoot() = rootHelper()
+""")
+
+        // Verify aliased import specifier is clean and names populated
+        assert(f_app.imports[1].specifier == "com.example.core.UserId")
+        assert(f_app.imports[1].names.contains("UserId"))
+        assert(f_app.imports[1].names.contains("IdAlias"))
+        // Verify top-level typealias & val extracted
+        let has_typealias = false
+        let has_const = false
+        for d in f_models.defs {
+            if (d.name == "UserId" && d.kind == .TypeAlias) { has_typealias = true }
+            if (d.name == "DEFAULT_ROLE" && d.kind == .Const) { has_const = true }
+        }
+        assert(has_typealias)
+        assert(has_const)
+
+        let files = [f_models, f_wild_a, f_wild_b, f_app, f_script, f_root_def, f_root_use]
+        let resolved = resolve_project(root, files)
+        assert(resolved.workspace_packages.contains(":core"))
+        assert(resolved.workspace_packages.contains(":api"))
+        // 8 internal in f_app + 1 in f_script + 1 in f_root_use = 10
+        assert(resolved.internal_total == 10)
+        assert(resolved.internal_resolved == 10)
+        // 4 external stdlib/framework imports in f_app
+        assert(resolved.external_count == 4)
+
+        // Wildcard import should resolve to UserDto (ref-backed) and NOT UnusedDto or self
+        let dto_hit = false
+        let unused_hit = false
+        for e in resolved.edges {
+            if (e.from_idx == 3 && e.is_star) {
+                if (e.to_idx == 1) { dto_hit = true }
+                if (e.to_idx == 2) { unused_hit = true }
+                assert(e.to_idx != 3)
+            }
+        }
+        assert(dto_hit)
+        assert(!unused_hit)
+    }
+}
+
+test "kotlin wildcard import avoids self-edges" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-kt-wild")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        let f_a = make_kt_facts("src/main/kotlin/p/A.kt", """
+package p
+import p.*
+class A
+""")
+        let f_b = make_kt_facts("src/main/kotlin/p/B.kt", """
+package p
+class B
+""")
+        let files = [f_a, f_b]
+        let resolved = resolve_project(root, files)
+        assert(resolved.internal_total == 1)
+        assert(resolved.internal_resolved == 1)
+        for e in resolved.edges {
+            assert(e.from_idx != e.to_idx)
+        }
+        assert(resolved.edges[0].to_idx == 1)
+    }
+}
+
+test "kotlin constructor params modifiers fun interface and anon object" {
+    let f = make_kt_facts("src/main/kotlin/p/Sample.kt", """
+package p
+
+data class Person(val name: String, val age: Int)
+private data class Secret(val token: String)
+private const val INTERNAL_KEY = "k"
+fun interface Predicate {
+    fun test(x: Int): Boolean
+}
+fun walk() {
+    val v = object : Runnable {
+        override fun run() {}
+    }
+}
+""")
+    let has_name_const = false
+    let has_age_const = false
+    let has_secret_exported = false
+    let has_key_exported = false
+    let has_predicate_iface = false
+    let has_top_run = false
+    for d in f.defs {
+        if (d.name == "name" && d.kind == .Const) { has_name_const = true }
+        if (d.name == "age" && d.kind == .Const) { has_age_const = true }
+        if (d.name == "Secret" && d.exported) { has_secret_exported = true }
+        if (d.name == "INTERNAL_KEY" && d.exported) { has_key_exported = true }
+        if (d.name == "Predicate" && d.kind == .Interface) { has_predicate_iface = true }
+        if (d.name == "run" && d.kind == .Function && d.enclosing.is_empty()) { has_top_run = true }
+    }
+    assert(!has_name_const)
+    assert(!has_age_const)
+    assert(!has_secret_exported)
+    assert(!has_key_exported)
+    assert(has_predicate_iface)
+    assert(!has_top_run)
+}
+
+
+// --- feat-audit-ts ---
+
+test "ts extractor handles generic classes anonymous extends arrow scoping and false arrows" {
+    let src = """
+class Box<
+  E,
+  S = {},
+> {
+  value!: E;
+  constructor(v: E) {
+    this.value = v;
+  }
+  get<T>(fallback: T): T {
+    return fallback;
+  }
+}
+
+const make = () => {
+  const inner = () => 1;
+  return inner();
+};
+
+const s = String(x);
+const later = (): (() => number) => () => 2;
+
+const Sub = class extends Base {};
+"""
+    let f = extract_file("src/box.ts", src, 0)
+    let found_box = false
+    let found_ctor = false
+    let found_get = false
+    let found_inner = false
+    let found_s = false
+    let found_later = false
+    let found_extends = false
+    for d in f.defs {
+        if (d.name == "Box") {
+            found_box = true
+            assert(d.kind == .Class)
+            assert(d.end_line == 12)
+        }
+        if (d.name == "constructor") {
+            found_ctor = true
+            assert(d.kind == .Method)
+            assert(d.enclosing == "Box")
+        }
+        if (d.name == "get") {
+            found_get = true
+            assert(d.kind == .Method)
+            assert(d.enclosing == "Box")
+        }
+        if (d.name == "inner") {
+            found_inner = true
+            assert(d.kind == .ArrowFn)
+            assert(d.enclosing == "make")
+        }
+        if (d.name == "s") {
+            found_s = true
+        }
+        if (d.name == "later") {
+            found_later = true
+            assert(d.kind == .ArrowFn)
+        }
+        if (d.name == "extends") {
+            found_extends = true
+        }
+    }
+    assert(found_box)
+    assert(found_ctor)
+    assert(found_get)
+    assert(found_inner)
+    assert(!found_s)
+    assert(found_later)
+    assert(!found_extends)
+}
+
+test "ts external scoped package alongside workspace scope is external" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-ts-scope")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write("$root/pnpm-workspace.yaml", "packages:\n  - \"packages/*\"\n")?
+        ensure_write("$root/packages/core/package.json", "{\"name\":\"@acme/core\"}")?
+        let f_app = "$root/src/app.ts"
+        let f_core = "$root/packages/core/src/index.ts"
+        let files = [
+            make_facts(f_app, .Ts, move [
+                make_imp("@acme/core", move ["core"], false, false, 1),
+                make_imp("@acme/external-pkg", move ["ext"], false, false, 2),
+            ], move []),
+            make_facts(f_core, .Ts, move [], move [make_def("core", .Function, true, 1)]),
+        ]
+        let resolved = resolve_project(root, files)
+        assert(resolved.internal_total == 1)
+        assert(resolved.internal_resolved == 1)
+        assert(resolved.external_count == 1)
+        assert(resolved.unresolved_internal.is_empty())
+    }
+}
+
+// --- feat-audit-rust ---
+test "rust glob members custom bin test paths self local and super main" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-rust-adv")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write("$root/Cargo.toml", """
+[package]
+name = "app"
+
+[workspace]
+members = ["app-*"]
+
+[[bin]]
+name = "app"
+path = "core/main.rs"
+
+[[test]]
+name = "integration"
+path = "tests/tests.rs"
+""")?
+        ensure_write("$root/app-extra/Cargo.toml", "[package]\nname = \"app-extra\"\n")?
+        let f_core_main = "$root/core/main.rs"
+        let f_core_sub = "$root/core/sub.rs"
+        let f_tests_root = "$root/tests/tests.rs"
+        let f_tests_util = "$root/tests/util.rs"
+        let f_extra_lib = "$root/app-extra/src/lib.rs"
+        let f_extra_tests = "$root/app-extra/src/tests.rs"
+        let f_extra_main = "$root/app-extra/src/main.rs"
+        let files = [
+            make_facts(f_core_main, .Rust, move [
+                make_imp("mod sub", move [], false, false, 1),
+                make_imp("crate::sub::Run", move ["Run"], false, false, 2),
+                make_imp("self::LocalKind::*", move [], false, true, 3),
+                make_imp("app_extra::helper", move ["helper"], false, false, 4),
+            ], move [
+                make_def("LocalKind", .Enum, false, 1),
+            ]),
+            make_facts(f_core_sub, .Rust, move [
+                make_imp("super::*", move [], false, true, 1),
+            ], move [
+                make_def("Run", .Trait, true, 1),
+            ]),
+            make_facts(f_tests_root, .Rust, move [
+                make_imp("mod util", move [], false, false, 1),
+            ], move []),
+            make_facts(f_tests_util, .Rust, move [
+                make_imp("crate::util::helper", move ["helper"], false, false, 1),
+            ], move [
+                make_def("helper", .Function, true, 1),
+            ]),
+            make_facts(f_extra_lib, .Rust, move [
+                make_imp("crate::lib_fn", move ["lib_fn"], false, false, 1),
+            ], move [
+                make_def("helper", .Function, true, 1),
+            ]),
+            make_facts(f_extra_main, .Rust, move [], move []),
+            make_facts(f_extra_tests, .Rust, move [
+                make_imp("super::*", move [], false, true, 1),
+            ], move []),
+        ]
+        let resolved = resolve_project(root, files)
+        assert(resolved.internal_total == 9)
+        assert(resolved.internal_resolved == 9)
+        assert(resolved.unresolved_internal.is_empty())
+    }
+}
+
+
+// --- feat-audit-go ---
+test "go relative paths nested modules go.work replace and pkg file pref" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-go-nested")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write("$root/go.mod", "module github.com/acme/app // main mod\n\ngo 1.24\n")?
+        ensure_write("$root/go.work", "go 1.24\nuse (\n  ./tools // workspace tool\n)\n")?
+        ensure_write("$root/tools/go.mod", "module github.com/acme/tools\n\ngo 1.24\nreplace (\n  example.com/shared v0.1.0 => ../internal/shared // local replace\n)\n")?
+        ensure_write("$root/script/submod/go.mod", "module github.com/acme/app/submod\n\ngo 1.24\n")?
+
+        let files = [
+            make_facts("cmd/main.go", .Go, move [
+                make_imp("github.com/acme/app/internal/store", move [], false, false, 1),
+                make_imp("github.com/acme/app/submod/helper", move [], false, false, 2),
+                make_imp("github.com/acme/tools/cli", move [], false, false, 3),
+                make_imp("example.com/shared", move [], false, false, 4),
+                make_imp("github.com/acme/app/internal/missing", move [], false, false, 5),
+                make_imp("fmt", move [], false, false, 6),
+            ], move []),
+            make_facts("internal/store/alpha.go", .Go, move [], move []),
+            make_facts("internal/store/store_test.go", .Go, move [], move []),
+            make_facts("internal/store/store.go", .Go, move [], move []),
+            make_facts("script/submod/helper/helper.go", .Go, move [], move []),
+            make_facts("tools/cli/cli.go", .Go, move [], move []),
+            make_facts("internal/shared/shared.go", .Go, move [], move []),
+        ]
+        let resolved = resolve_project(root, files)
+        assert(resolved.internal_total == 5)
+        assert(resolved.internal_resolved == 4)
+        assert(resolved.external_count == 1)
+        assert(resolved.unresolved_internal.len() == 1)
+        assert(resolved.unresolved_internal[0].specifier == "github.com/acme/app/internal/missing")
+        // First edge should prefer internal/store/store.go (index 3) over alpha.go (1) or store_test.go (2).
+        assert(resolved.edges[0].to_idx == 3)
+        // Second edge should match nested module script/submod/helper/helper.go (index 4).
+        assert(resolved.edges[1].to_idx == 4)
+        // Third edge should match go.work module tools/cli/cli.go (index 5).
+        assert(resolved.edges[2].to_idx == 5)
+        // Fourth edge should match replace directive internal/shared/shared.go (index 6).
+        assert(resolved.edges[3].to_idx == 6)
+    }
+}
+
+
+// --- feat-audit-python ---
+test "python relative submodules pyproject roots and init reexport tracing" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-py-res")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write("$root/core/pyproject.toml", "[tool.maturin]\npython-source = \"python\"\n")?
+        let f_main = "$root/app/main.py"
+        let f_a = "$root/app/a.py"
+        let f_b = "$root/app/b.py"
+        let f_init = "$root/app/__init__.py"
+        let f_r_init = "$root/app/routers/__init__.py"
+        let f_items = "$root/app/routers/items.py"
+        let f_users = "$root/app/routers/users.py"
+        let f_core = "$root/core/python/mycore/__init__.py"
+        let f_consumer = "$root/app/consumer.py"
+        let files = [
+            make_facts(f_main, .Python, move [
+                make_imp(".", move ["a", "b"], false, false, 1),
+                make_imp(".routers", move ["items", "users"], false, false, 2),
+                make_imp("mycore", move ["Engine"], false, false, 3),
+            ], move []),
+            make_facts(f_a, .Python, move [], move [make_def("a_fn", .Function, true, 1)]),
+            make_facts(f_b, .Python, move [], move [make_def("b_fn", .Function, true, 1)]),
+            make_facts(f_init, .Python, move [
+                make_imp(".a", move ["a_fn"], true, false, 1),
+            ], move []),
+            make_facts(f_r_init, .Python, move [], move []),
+            make_facts(f_items, .Python, move [], move [make_def("router", .Const, true, 1)]),
+            make_facts(f_users, .Python, move [], move [make_def("router", .Const, true, 1)]),
+            make_facts(f_core, .Python, move [], move [make_def("Engine", .Class, true, 1)]),
+            make_facts(f_consumer, .Python, move [
+                make_imp(".", move ["a_fn"], false, false, 1),
+            ], move []),
+        ]
+        let resolved = resolve_project(root, files)
+        // main: . -> a.py, b.py (2); .routers -> items.py, users.py (2); mycore -> core/python/mycore/__init__.py (1)
+        // init: .a -> a.py (1)
+        // consumer: . -> __init__.py (1)
+        assert(resolved.internal_total == 7)
+        assert(resolved.internal_resolved == 7)
+        assert(resolved.unresolved_internal.is_empty())
+        // Trace a_fn from consumer -> app/__init__.py -> app/a.py (index 1)
+        let origin = trace_symbol_origin(files, resolved, 8, "a_fn")
+        assert(origin == .Some((1, 0)))
+    }
+}
+
+
+// --- feat-audit-swift ---
+test "swiftpm custom path target and reference-backed resolution" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-swift-res")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write("$root/Package.swift", """
+// swift-tools-version: 6.0
+import PackageDescription
+let package = Package(
+    name: "Demo",
+    targets: [
+        .target(name: "CoreLib", path: "Source"),
+        .systemLibrary(name: "CSysLib"),
+        .testTarget(name: "CoreLibTests", dependencies: ["CoreLib"], path: "Tests"),
+    ]
+)
+""")?
+        let f_entry = "$root/Source/CoreLib.swift"
+        let f_client = "$root/Source/Client.swift"
+        let f_other = "$root/Source/Other.swift"
+        let f_test = "$root/Tests/ClientTests.swift"
+        let f_scoped = "$root/Tests/ScopedTests.swift"
+        let f_empty = "$root/Tests/FallbackTests.swift"
+        let files = [
+            make_facts(f_entry, .Swift, move [
+                make_imp("Foundation", move [], false, true, 1),
+                make_imp("CSysLib", move [], false, true, 2),
+            ], move [make_def("CoreLib", .Struct, true, 3)]),
+            make_facts(f_client, .Swift, move [], move [make_def("Client", .Class, true, 1)]),
+            make_facts(f_other, .Swift, move [], move [make_def("Other", .Struct, true, 1)]),
+            FileFacts {
+                path: f_test.clone(),
+                lang: .Swift,
+                mtime_ns: 0,
+                size: 0,
+                loc: 1,
+                sloc: 1,
+                defs: [],
+                imports: [
+                    make_imp("CoreLib", move [], false, true, 1),
+                    make_imp("SwiftUI", move [], false, true, 2),
+                ],
+                refs: [RefSite { name: "Client", qualifier: "", line: 4, enclosing: "" }],
+            },
+            make_facts(f_scoped, .Swift, move [
+                make_imp("CoreLib.Other", move ["Other"], false, false, 1),
+            ], move []),
+            make_facts(f_empty, .Swift, move [
+                make_imp("CoreLib", move [], false, true, 1),
+            ], move []),
+        ]
+        let resolved = resolve_project(root, files)
+        assert(resolved.external_count == 3)
+        assert(resolved.internal_total == 3)
+        assert(resolved.internal_resolved == 3)
+        assert(resolved.unresolved_internal.is_empty())
+        assert(resolved.edges.len() == 3)
+        // ClientTests -> Client.swift (ref-backed, NOT Other.swift)
+        assert(resolved.edges[0].from_idx == 3 && resolved.edges[0].to_idx == 1)
+        // ScopedTests -> Other.swift (import struct CoreLib.Other)
+        assert(resolved.edges[1].from_idx == 4 && resolved.edges[1].to_idx == 2)
+        // FallbackTests -> CoreLib.swift (entry file fallback when no refs match)
+        assert(resolved.edges[2].from_idx == 5 && resolved.edges[2].to_idx == 0)
+        assert(is_test_path("Tests/ClientTests.swift"))
+        assert(!is_test_path("Source/Client.swift"))
+    }
+}
+
+
+// --- feat-audit-blood ---
+test "blood package namespace and explicit import resolution" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-blood-res")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write("$root/package.blood", """
+Package {
+    name: "demo"
+    version: "0.1.0"
+    entry: "demo.main"
+    src: "src"
+    deps: [
+        Dep { name: "extpkg", source: .Blood }
+    ]
+}
+""")?
+        let model_src = "namespace demo\npub struct Config { pub port: u64 }\npub fn default_cfg() -> Config { Config { port: 8080 } }\npriv fn local_only() -> u64 { 1 }\npub fn shared_name() -> u64 { 1 }\n"
+        let util_src = "namespace demo\nuse demo.model\npub fn boot(c: Config) -> u64 {\n    let _ = local_only()\n    let _ = shared_name()\n    c.port\n}\npub fn shared_name() -> u64 { 2 }\n"
+        let main_src = "namespace demo\nimport std.sys.Fs\npub fn main() -> u64 {\n    let c = default_cfg()\n    boot(c)\n}\n"
+        ensure_write("$root/src/model.blood", model_src)?
+        ensure_write("$root/src/util.blood", util_src)?
+        ensure_write("$root/src/main.blood", main_src)?
+
+        let files: Vec<FileFacts> = [
+            extract_file("src/model.blood", model_src, 0),
+            extract_file("src/util.blood", util_src, 0),
+            extract_file("src/main.blood", main_src, 0),
+        ]
+        let resolved = resolve_project(root, files)
+        assert(resolved.workspace_packages.len() == 1)
+        assert(resolved.workspace_packages[0] == "demo")
+        assert(resolved.external_count == 1)
+        assert(resolved.unresolved_internal.len() == 0)
+
+        let scan = ScanSummary {
+            files: files,
+            total_files: 3,
+            reparsed: 3,
+            cached: 0,
+            cache_path: "",
+            cache_hit: false,
+            manifest_sig: "",
+            is_dirty: false,
+        }
+        let g = build_code_graph(root, move scan, move resolved)
+        let d_main = query_deps(g, "src/main.blood", 1)
+        assert(d_main.found)
+        assert(d_main.deps.len() == 2)
+        let d_util = query_deps(g, "src/util.blood", 1)
+        assert(d_util.found)
+        assert(d_util.deps.len() == 1)
+        assert(d_util.deps[0].path == "src/model.blood")
+
+        // Exact cross-file ref matching via populated edge.names
+        let cfg_refs = find_refs(g, "default_cfg")
+        assert(cfg_refs.len() == 1)
+        assert(cfg_refs[0].is_exact)
+        assert(cfg_refs[0].file == "src/main.blood")
+
+        // Self-edges must never exist
+        for e in g.resolved.edges {
+            assert(e.from_idx != e.to_idx)
+        }
+    }
+}
+
+
+// --- feat-audit-astro ---
+test "astro resolution workspace globstar index and builtins" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-astro-res")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write("$root/pnpm-workspace.yaml", """
+packages:
+  - 'packages/**/*'
+  - 'docs'
+""")?
+        ensure_write("$root/packages/ui/package.json", """
+{
+  "name": "@demo/ui",
+  "exports": {
+    ".": "./src/index.ts",
+    "./Card": "./src/Card.astro"
+  }
+}
+""")?
+        ensure_write("$root/docs/package.json", """
+{
+  "name": "demo-docs"
+}
+""")?
+        ensure_write("$root/docs/tsconfig.json", """
+{
+  "compilerOptions": {
+    "paths": {
+      "@/*": ["./src/*"]
+    }
+  }
+}
+""")?
+        let f_ui_idx = "$root/packages/ui/src/index.ts"
+        let f_ui_card = "$root/packages/ui/src/Card.astro"
+        let f_doc_nav = "$root/docs/src/components/Nav/index.astro"
+        let f_doc_page = "$root/docs/src/pages/index.astro"
+        let f_doc_script = "$root/docs/src/scripts/theme.ts"
+        let files = [
+            make_facts(f_ui_idx, .Ts, move [
+                make_imp("./Card.astro", move ["Card"], true, false, 1),
+            ], move []),
+            make_facts(f_ui_card, .Astro, move [], move [
+                make_def("Props", .Interface, true, 2),
+            ]),
+            make_facts(f_doc_nav, .Astro, move [], move []),
+            make_facts(f_doc_page, .Astro, move [
+                make_imp("@demo/ui/Card", move ["Card"], false, false, 2),
+                make_imp("@/components/Nav", move ["Nav"], false, false, 3),
+                make_imp("@/scripts/theme", move [], false, false, 4),
+                make_imp("astro:content", move ["getCollection"], false, false, 5),
+                make_imp("./theme.jsonc?raw", move ["rawTheme"], false, false, 6),
+            ], move []),
+            make_facts(f_doc_script, .Ts, move [], move [
+                make_def("initTheme", .Function, true, 1),
+            ]),
+        ]
+        let resolved = resolve_project(root, files)
+        assert(resolved.workspace_packages.len() == 2)
+        assert(resolved.internal_total == 4)
+        assert(resolved.internal_resolved == 4)
+        assert(resolved.unresolved_internal.len() == 0)
+        assert(resolved.external_count == 2)
+    }
+}
+
+
+// --- feat-audit-sql ---
+test "sql psql includes and cross-file reference edges" {
+    let load_src = "\\ir schema.sql\n\\ir data.sql\n"
+    let schema_src = """
+CREATE TABLE public.users (id INT PRIMARY KEY);
+CREATE VIEW active_users AS SELECT * FROM public.users;
+"""
+    let data_src = """
+INSERT INTO users VALUES (1);
+SELECT * FROM active_users;
+"""
+    let other_schema_src = """
+CREATE TABLE public.users (id INT PRIMARY KEY);
+"""
+    let files = [
+        extract_file("/repo/main/load.sql", load_src, 0),
+        extract_file("/repo/main/schema.sql", schema_src, 0),
+        extract_file("/repo/main/data.sql", data_src, 0),
+        extract_file("/repo/other/schema.sql", other_schema_src, 0),
+    ]
+    provide { std.sys.Host } {
+        let resolved = resolve_project("/repo", files)
+        let has_load_schema = false
+        let has_load_data = false
+        let has_data_schema = false
+        let has_data_other = false
+        let has_self = false
+        for e in resolved.edges {
+            if (e.from_idx == e.to_idx) {
+                has_self = true
+            }
+            if (e.from_idx == 0 && e.to_idx == 1) { has_load_schema = true }
+            if (e.from_idx == 0 && e.to_idx == 2) { has_load_data = true }
+            if (e.from_idx == 2 && e.to_idx == 1) { has_data_schema = true }
+            if (e.from_idx == 2 && e.to_idx == 3) { has_data_other = true }
+        }
+        assert(!has_self)
+        assert(has_load_schema)
+        assert(has_load_data)
+        assert(has_data_schema)
+        assert(!has_data_other)
+    }
+}
+
+
+// --- feat-audit-md ---
+test "markdown link and mdx import resolution" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dora-md-res") catch {
+            std.sys.IoError { .. } => { assert(false); return },
+        }
+        let root = dir.path()
+        let f_index = extract_file(
+            std.path.join(root, "docs/index.mdx"),
+            "---\ntitle: Docs\n---\nimport Card from './Card.tsx'\nSee [Intro](./intro.mdx#top), [Api](/docs/api/ref), and [[deep-note]].\n",
+            0,
+        )
+        let f_intro = extract_file(
+            std.path.join(root, "docs/intro.mdx"),
+            "# Intro\nBack to [Home](./index.mdx).\n",
+            0,
+        )
+        let f_api = extract_file(
+            std.path.join(root, "docs/api/ref.md"),
+            "# API Ref\n",
+            0,
+        )
+        let f_note = extract_file(
+            std.path.join(root, "notes/deep-note.md"),
+            "# Deep Note\n",
+            0,
+        )
+        let f_card = extract_file(
+            std.path.join(root, "docs/Card.tsx"),
+            "export function Card() { return null }\n",
+            0,
+        )
+        let resolved = resolve_project(root, [f_index, f_intro, f_api, f_note, f_card])
+        assert(resolved.edges.len() == 5)
+        assert(resolved.internal_resolved == 5)
+        assert(resolved.unresolved_internal.is_empty())
+        dir.close_quiet()
+    }
+}
+

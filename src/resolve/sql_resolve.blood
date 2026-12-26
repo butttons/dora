@@ -1,0 +1,262 @@
+namespace dora
+
+pub struct SqlResolver {
+    pub root: str,
+    pub file_by_path: Map<str, u64>,
+}
+
+pub fn build_sql_resolver(root: str, file_by_path: Map<str, u64>) -> SqlResolver {
+    SqlResolver {
+        root: norm_path(root),
+        file_by_path: file_by_path.clone(),
+    }
+}
+
+pub fn resolve_sql_import(res: SqlResolver, from_file: str, raw_spec: str) -> ResolveOutcome {
+    let spec = raw_spec.trim()
+    if (spec.is_empty()) {
+        return ResolveOutcome { status: .External, target_idx: 0 }
+    }
+    let from_dir = dir_of(norm_path(from_file))
+    let rel_cand = join_norm(from_dir, spec)
+    if (res.file_by_path.lookup(rel_cand) is .Some(idx)) {
+        return ResolveOutcome { status: .Resolved, target_idx: idx }
+    }
+    let root_cand = join_norm(res.root, spec)
+    if (res.file_by_path.lookup(root_cand) is .Some(idx)) {
+        return ResolveOutcome { status: .Resolved, target_idx: idx }
+    }
+    if (spec.ends_with(".sql") || spec.contains("/")) {
+        return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+    }
+    ResolveOutcome { status: .External, target_idx: 0 }
+}
+
+priv fn sql_bare_name(name: str) -> str {
+    let n = name.len()
+    let i = n
+    while (i > 0) {
+        i -= 1
+        if (name.byte(i) == 46) {
+            return name[(i + 1)..n].clone()
+        }
+    }
+    name.clone()
+}
+
+priv fn common_prefix_len(a: str, b: str) -> u64 {
+    let al = a.len()
+    let bl = b.len()
+    let m = if (al < bl) { al } else { bl }
+    let last_slash: u64 = 0
+    for i in 0..m {
+        let ab = a.byte(i)
+        if (ab != b.byte(i)) {
+            return last_slash
+        }
+        if (ab == 47) {
+            last_slash = i + 1
+        }
+    }
+    if (al == bl) {
+        return al
+    }
+    last_slash
+}
+
+priv fn pick_best_sql_target(
+    files: [FileFacts],
+    from_idx: u64,
+    from_dir: str,
+    candidates: [u64],
+) -> Option<u64> {
+    let same_dir_match: Option<u64> = .None
+    let same_dir_count: u64 = 0
+    for cidx in candidates {
+        if (cidx == from_idx) {
+            continue
+        }
+        if (dir_of(norm_path(files[cidx].path)) == from_dir) {
+            same_dir_match = .Some(cidx)
+            same_dir_count += 1
+        }
+    }
+    if (same_dir_count == 1) {
+        return same_dir_match
+    }
+    if (same_dir_count > 1) {
+        return .None
+    }
+
+    let best_idx: u64 = 0
+    let best_score: u64 = 0
+    let best_count: u64 = 0
+    for cidx in candidates {
+        if (cidx == from_idx) {
+            continue
+        }
+        let cdir = dir_of(norm_path(files[cidx].path))
+        let score = common_prefix_len(from_dir, cdir)
+        if (best_count == 0 || score > best_score) {
+            best_idx = cidx
+            best_score = score
+            best_count = 1
+        } else if (score == best_score) {
+            best_count += 1
+        }
+    }
+    if (best_count == 1) {
+        return .Some(best_idx)
+    }
+    .None
+}
+
+priv fn add_sym_bucket(
+    mut buckets: Map<str, u64>,
+    mut lists: Vec<Vec<u64>>,
+    key: str,
+    file_idx: u64,
+) {
+    if (key.is_empty()) {
+        return
+    }
+    match (buckets.lookup(key)) {
+        .Some(bidx) => {
+            for existing in lists[bidx] {
+                if (existing == file_idx) {
+                    return
+                }
+            }
+            lists[bidx].push(file_idx)
+        },
+        .None => {
+            let bidx = lists.len()
+            lists.push([file_idx])
+            buckets.insert(key.clone(), bidx)
+        },
+    }
+}
+
+priv fn sql_is_refable_kind(k: SymbolKind) -> bool {
+    k == .Table || k == .View || k == .Function || k == .TypeAlias || k == .Module
+}
+
+pub fn add_sql_ref_edges(files: [FileFacts], mut edges: Vec<ResolvedEdge>) -> (u64, u64) {
+    let exact_buckets: Map<str, u64> = Map.new()
+    let exact_lists: Vec<Vec<u64>> = []
+    let bare_buckets: Map<str, u64> = Map.new()
+    let bare_lists: Vec<Vec<u64>> = []
+
+    let sql_file_count: u64 = 0
+    for i in 0..files.len() {
+        let f = files[i]
+        if (f.lang != .Sql) {
+            continue
+        }
+        sql_file_count += 1
+        for d in f.defs {
+            if (!sql_is_refable_kind(d.kind)) {
+                continue
+            }
+            add_sym_bucket(mut exact_buckets, mut exact_lists, d.name, i)
+            let bare = sql_bare_name(d.name)
+            if (bare != d.name) {
+                add_sym_bucket(mut bare_buckets, mut bare_lists, bare, i)
+            } else {
+                add_sym_bucket(mut bare_buckets, mut bare_lists, d.name, i)
+            }
+        }
+    }
+
+    if (sql_file_count < 2) {
+        return (0, 0)
+    }
+
+    let added_edges: u64 = 0
+    let seen_edge_keys: Set<str> = Set.new()
+    for e in edges {
+        let _ = seen_edge_keys.insert("${e.from_idx}:${e.to_idx}")
+    }
+
+    for i in 0..files.len() {
+        let f = files[i]
+        if (f.lang != .Sql || f.refs.is_empty()) {
+            continue
+        }
+        let local_defs: Set<str> = Set.new()
+        for d in f.defs {
+            let _ = local_defs.insert(d.name.clone())
+            let _ = local_defs.insert(sql_bare_name(d.name))
+        }
+        let from_dir = dir_of(norm_path(f.path))
+        let target_buckets: Map<u64, u64> = Map.new()
+        let target_names: Vec<Vec<str>> = []
+        let target_lines: Vec<u64> = []
+        let target_ids: Vec<u64> = []
+
+        for rf in f.refs {
+            let bare = sql_bare_name(rf.name)
+            if (local_defs.contains(rf.name) || local_defs.contains(bare)) {
+                continue
+            }
+            let target_opt: Option<u64> = .None
+            if (exact_buckets.lookup(rf.name) is .Some(bidx)) {
+                target_opt = pick_best_sql_target(files, i, from_dir, exact_lists[bidx])
+            }
+            if (target_opt.is_none()) {
+                if (bare_buckets.lookup(bare) is .Some(bidx)) {
+                    target_opt = pick_best_sql_target(files, i, from_dir, bare_lists[bidx])
+                }
+            }
+            if (target_opt is .Some(to_idx)) {
+                if (to_idx == i) {
+                    continue
+                }
+                match (target_buckets.lookup(to_idx)) {
+                    .Some(tidx) => {
+                        let dup = for existing in target_names[tidx] {
+                            if (existing == rf.name) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if (!dup) {
+                            target_names[tidx].push(rf.name.clone())
+                        }
+                    },
+                    .None => {
+                        let tidx = target_ids.len()
+                        target_ids.push(to_idx)
+                        target_names.push([rf.name.clone()])
+                        target_lines.push(rf.line)
+                        target_buckets.insert(to_idx, tidx)
+                    },
+                }
+            }
+        }
+
+        for tidx in 0..target_ids.len() {
+            let to_idx = target_ids[tidx]
+            let ekey = "$i:$to_idx"
+            if (!seen_edge_keys.insert(ekey)) {
+                continue
+            }
+            let names = std.mem.replace(mut target_names[tidx], [])
+            let spec = if (names.is_empty()) { "" } else { names[0].clone() }
+            edges.push(ResolvedEdge {
+                from_idx: i,
+                to_idx: to_idx,
+                specifier: spec,
+                names: names,
+                is_reexport: false,
+                is_star: false,
+                is_mod_decl: false,
+                line: target_lines[tidx],
+            })
+            added_edges += 1
+        }
+    }
+
+    (added_edges, added_edges)
+}

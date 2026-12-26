@@ -2,23 +2,171 @@ namespace dora
 
 pub struct PyResolver {
     pub root: str,
-    pub src_root: str,
+    pub src_roots: Vec<str>,
     pub file_by_path: Map<str, u64>,
 }
 
-pub fn build_py_resolver(root: str, file_by_path: Map<str, u64>) -> PyResolver {
+priv fn py_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(res)
+}
+
+priv fn py_strip_toml_comment(line: str) -> str {
+    let in_double = false
+    let in_single = false
+    let n = line.len()
+    for i in 0..n {
+        let b = line.byte(i)
+        if (b == '"' && !in_single) {
+            in_double = !in_double
+        } else if (b == '\'' && !in_double) {
+            in_single = !in_single
+        } else if (b == '#' && !in_double && !in_single) {
+            return line[0..i].trim()
+        }
+    }
+    line.trim()
+}
+
+priv fn py_extract_toml_quoted(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while (i < n) {
+        let b = line.byte(i)
+        if (b == '"' || b == '\'') {
+            let q = b
+            let start = i + 1
+            let j = start
+            while (j < n && line.byte(j) != q) {
+                j += 1
+            }
+            if (j < n && j > start) {
+                out.push(line[start..j].clone())
+            }
+            i = j + 1
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn py_add_src_root(mut roots: Vec<str>, mut seen: Set<str>, candidate: str) {
+    let np = norm_path(candidate)
+    if (!np.is_empty() && seen.insert(np.clone())) {
+        roots.push(np)
+    }
+}
+
+priv fn py_parse_pyproject_roots(pyproject_path: str, pkg_dir: str, mut roots: Vec<str>, mut seen: Set<str>) needs { std.sys.Fs } {
+    let .Some(text) = py_read_text_opt(pyproject_path) else { return }
+    let section = ""
+    let in_where = false
+    let in_packages = false
+    for raw_line in text.lines() {
+        let line = py_strip_toml_comment(raw_line)
+        if (line.is_empty()) {
+            continue
+        }
+        if (line.starts_with("[")) {
+            section = line.clone()
+            in_where = false
+            in_packages = false
+            continue
+        }
+        if (section == "[tool.maturin]" && line.starts_with("python-source") && line.contains("=")) {
+            let vals = py_extract_toml_quoted(line)
+            if (!vals.is_empty()) {
+                py_add_src_root(mut roots, mut seen, join_norm(pkg_dir, vals[0]))
+            }
+        } else if (section == "[tool.setuptools.packages.find]") {
+            if (line.starts_with("where") && line.contains("=")) {
+                in_where = true
+            }
+            if (in_where) {
+                let vals = py_extract_toml_quoted(line)
+                for v in vals {
+                    py_add_src_root(mut roots, mut seen, join_norm(pkg_dir, v))
+                }
+                if (line.contains("]")) {
+                    in_where = false
+                }
+            }
+        } else if (section == "[tool.hatch.build.targets.wheel]") {
+            if (line.starts_with("packages") && line.contains("=")) {
+                in_packages = true
+            }
+            if (in_packages) {
+                let vals = py_extract_toml_quoted(line)
+                for v in vals {
+                    let full = join_norm(pkg_dir, v)
+                    py_add_src_root(mut roots, mut seen, dir_of(full))
+                }
+                if (line.contains("]")) {
+                    in_packages = false
+                }
+            }
+        } else if (section == "[tool.poetry]") {
+            if (line.starts_with("packages") && line.contains("=")) {
+                in_packages = true
+            }
+            if (in_packages) {
+                if (line.contains("from")) {
+                    let vals = py_extract_toml_quoted(line)
+                    if (vals.len() >= 2) {
+                        py_add_src_root(mut roots, mut seen, join_norm(pkg_dir, vals[vals.len() - 1]))
+                    }
+                }
+                if (line.contains("]")) {
+                    in_packages = false
+                }
+            }
+        }
+    }
+}
+
+pub fn build_py_resolver(root: str, file_by_path: Map<str, u64>, abs_paths: [str]) -> PyResolver needs { std.sys.Fs } {
     let norm_root = norm_path(root)
+    let src_roots: Vec<str> = []
+    let seen: Set<str> = Set.new()
+
+    // Check root pyproject.toml and immediate subdirectory pyproject.tomls
+    py_parse_pyproject_roots(join_norm(norm_root, "pyproject.toml"), norm_root, mut src_roots, mut seen)
+    let seen_subdirs: Set<str> = Set.new()
+    let prefix = if (norm_root.ends_with("/")) { norm_root.clone() } else { "$norm_root/" }
+    for p in abs_paths {
+        if (p.starts_with(prefix)) {
+            let rel = p[prefix.len()..p.len()].clone()
+            let slash = rel.find("/") catch { NotFound { .. } => continue }
+            if (slash > 0) {
+                let subdir = rel[0..slash].clone()
+                if (!subdir.is_empty() && seen_subdirs.insert(subdir.clone())) {
+                    let sub_abs = join_norm(norm_root, subdir)
+                    let sub_toml = join_norm(sub_abs, "pyproject.toml")
+                    py_parse_pyproject_roots(sub_toml, sub_abs, mut src_roots, mut seen)
+                }
+            }
+        }
+    }
+
+    // Default src/ and root fallbacks
+    py_add_src_root(mut src_roots, mut seen, join_norm(norm_root, "src"))
+    py_add_src_root(mut src_roots, mut seen, norm_root)
+
     PyResolver {
-        root: norm_root.clone(),
-        src_root: join_norm(norm_root, "src"),
+        root: norm_root,
+        src_roots: src_roots,
         file_by_path: file_by_path.clone(),
     }
 }
 
-priv fn try_py_module(file_by_path: Map<str, u64>, base: str, dotted: str) -> Option<u64> {
+priv fn try_py_module_exact(file_by_path: Map<str, u64>, base: str, dotted: str) -> Option<u64> {
     if (dotted.is_empty()) {
-        let init_py = join_norm(base, "__init__.py")
-        return file_by_path.lookup(init_py)
+        return .None
     }
     let rel = dotted.replace(".", "/")
     let mod_file = join_norm(base, "$rel.py")
@@ -27,6 +175,17 @@ priv fn try_py_module(file_by_path: Map<str, u64>, base: str, dotted: str) -> Op
     }
     let pkg_init = join_norm(base, "$rel/__init__.py")
     if (file_by_path.lookup(pkg_init) is .Some(idx)) {
+        return .Some(idx)
+    }
+    .None
+}
+
+priv fn try_py_module(file_by_path: Map<str, u64>, base: str, dotted: str) -> Option<u64> {
+    if (dotted.is_empty()) {
+        let init_py = join_norm(base, "__init__.py")
+        return file_by_path.lookup(init_py)
+    }
+    if (try_py_module_exact(file_by_path, base, dotted) is .Some(idx)) {
         return .Some(idx)
     }
     let parts = dotted.split(".")
@@ -44,10 +203,12 @@ priv fn try_py_module(file_by_path: Map<str, u64>, base: str, dotted: str) -> Op
     .None
 }
 
-pub fn resolve_py_import(res: PyResolver, from_file: str, raw_spec: str) -> ResolveOutcome {
+pub fn resolve_py_imports(res: PyResolver, from_file: str, raw_spec: str, names: [str]) -> Vec<ResolveOutcome> {
+    let out: Vec<ResolveOutcome> = []
     let spec = raw_spec.trim()
     if (spec.is_empty()) {
-        return ResolveOutcome { status: .External, target_idx: 0 }
+        out.push(ResolveOutcome { status: .External, target_idx: 0 })
+        return out
     }
     if (spec.starts_with(".")) {
         let dots: u64 = 0
@@ -59,16 +220,75 @@ pub fn resolve_py_import(res: PyResolver, from_file: str, raw_spec: str) -> Reso
         for _ in 1..dots {
             base = dir_of(base)
         }
-        if (try_py_module(res.file_by_path, base, rest) is .Some(idx)) {
-            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        if (rest.is_empty()) {
+            // `from . import a, b` -> resolve sibling submodules, fallback to `__init__.py`
+            let unmatched = false
+            for name in names {
+                if (try_py_module_exact(res.file_by_path, base, name) is .Some(idx)) {
+                    out.push(ResolveOutcome { status: .Resolved, target_idx: idx })
+                } else {
+                    unmatched = true
+                }
+            }
+            if (names.is_empty() || unmatched) {
+                if (try_py_module(res.file_by_path, base, "") is .Some(init_idx)) {
+                    out.push(ResolveOutcome { status: .Resolved, target_idx: init_idx })
+                }
+            }
+            if (out.is_empty()) {
+                out.push(ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 })
+            }
+            return out
         }
-        return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+        // `from .pkg import submod, sym` -> prefer submodule files when present
+        let unmatched = false
+        for name in names {
+            let full = "$rest.$name"
+            if (try_py_module_exact(res.file_by_path, base, full) is .Some(idx)) {
+                out.push(ResolveOutcome { status: .Resolved, target_idx: idx })
+            } else {
+                unmatched = true
+            }
+        }
+        if (names.is_empty() || unmatched) {
+            if (try_py_module(res.file_by_path, base, rest) is .Some(idx)) {
+                out.push(ResolveOutcome { status: .Resolved, target_idx: idx })
+            }
+        }
+        if (out.is_empty()) {
+            out.push(ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 })
+        }
+        return out
     }
-    if (try_py_module(res.file_by_path, res.src_root, spec) is .Some(idx)) {
-        return ResolveOutcome { status: .Resolved, target_idx: idx }
+    for sr in res.src_roots {
+        let local_out: Vec<ResolveOutcome> = []
+        let unmatched = false
+        for name in names {
+            let full = "$spec.$name"
+            if (try_py_module_exact(res.file_by_path, sr, full) is .Some(idx)) {
+                local_out.push(ResolveOutcome { status: .Resolved, target_idx: idx })
+            } else {
+                unmatched = true
+            }
+        }
+        if (names.is_empty() || unmatched) {
+            if (try_py_module(res.file_by_path, sr, spec) is .Some(idx)) {
+                local_out.push(ResolveOutcome { status: .Resolved, target_idx: idx })
+            }
+        }
+        if (!local_out.is_empty()) {
+            return local_out
+        }
     }
-    if (try_py_module(res.file_by_path, res.root, spec) is .Some(idx)) {
-        return ResolveOutcome { status: .Resolved, target_idx: idx }
+    out.push(ResolveOutcome { status: .External, target_idx: 0 })
+    out
+}
+
+pub fn resolve_py_import(res: PyResolver, from_file: str, raw_spec: str) -> ResolveOutcome {
+    let outcomes = resolve_py_imports(res, from_file, raw_spec, [])
+    if (outcomes.is_empty()) {
+        ResolveOutcome { status: .External, target_idx: 0 }
+    } else {
+        outcomes[0]
     }
-    ResolveOutcome { status: .External, target_idx: 0 }
 }

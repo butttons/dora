@@ -54,10 +54,95 @@ priv fn py_complexity(src: str, toks: [Token], start_idx: u64, end_idx: u64) -> 
 }
 
 priv fn py_is_control_kw(src: str, tok: Token) -> bool {
-    tok_is(src, tok, "if") || tok_is(src, tok, "elif") || tok_is(src, tok, "for") ||
-    tok_is(src, tok, "while") || tok_is(src, tok, "return") || tok_is(src, tok, "def") ||
-    tok_is(src, tok, "class") || tok_is(src, tok, "with") || tok_is(src, tok, "except") ||
-    tok_is(src, tok, "not") || tok_is(src, tok, "and") || tok_is(src, tok, "or")
+    tok_is(src, tok, "if") || tok_is(src, tok, "elif") || tok_is(src, tok, "else") ||
+    tok_is(src, tok, "for") || tok_is(src, tok, "while") || tok_is(src, tok, "return") ||
+    tok_is(src, tok, "def") || tok_is(src, tok, "class") || tok_is(src, tok, "with") ||
+    tok_is(src, tok, "except") || tok_is(src, tok, "try") || tok_is(src, tok, "finally") ||
+    tok_is(src, tok, "not") || tok_is(src, tok, "and") || tok_is(src, tok, "or") ||
+    tok_is(src, tok, "assert") || tok_is(src, tok, "yield") || tok_is(src, tok, "await") ||
+    tok_is(src, tok, "raise") || tok_is(src, tok, "lambda") || tok_is(src, tok, "del") ||
+    tok_is(src, tok, "in") || tok_is(src, tok, "is") || tok_is(src, tok, "as") ||
+    tok_is(src, tok, "from") || tok_is(src, tok, "import") || tok_is(src, tok, "global") ||
+    tok_is(src, tok, "nonlocal") || tok_is(src, tok, "pass") || tok_is(src, tok, "async") ||
+    tok_is(src, tok, "match") || tok_is(src, tok, "case")
+}
+
+priv fn py_is_upper_const(name: str) -> bool {
+    if (name == "__version__" || name == "__all__") {
+        return true
+    }
+    let n = name.len()
+    if (n < 2) {
+        return false
+    }
+    let has_upper = false
+    for i in 0..n {
+        let b = name.byte(i)
+        if (b >= 65 && b <= 90) {
+            has_upper = true
+        } else if ((b >= 48 && b <= 57) || b == 95) {
+            // digit or underscore allowed
+        } else {
+            return false
+        }
+    }
+    has_upper
+}
+
+priv fn py_is_type_alias_rhs(src: str, toks: [Token], start_idx: u64) -> bool {
+    let n = toks.len()
+    if (start_idx >= n) {
+        return false
+    }
+    let t = toks[start_idx]
+    if (t.kind != .Ident) {
+        return false
+    }
+    tok_is(src, t, "TypeVar") || tok_is(src, t, "ParamSpec") ||
+    tok_is(src, t, "TypeVarTuple") || tok_is(src, t, "NewType") ||
+    tok_is(src, t, "TypeAlias") || tok_is(src, t, "Union") ||
+    tok_is(src, t, "Optional") || tok_is(src, t, "Callable") ||
+    tok_is(src, t, "Literal") || tok_is(src, t, "Annotated") ||
+    tok_is(src, t, "dict") || tok_is(src, t, "list") ||
+    tok_is(src, t, "tuple") || tok_is(src, t, "set") ||
+    tok_is(src, t, "frozenset") || tok_is(src, t, "Dict") ||
+    tok_is(src, t, "List") || tok_is(src, t, "Tuple") ||
+    tok_is(src, t, "Set") || tok_is(src, t, "FrozenSet") ||
+    tok_is(src, t, "Sequence") || tok_is(src, t, "Mapping")
+}
+
+priv fn py_is_type_checking_if(src: str, toks: [Token], if_idx: u64) -> bool {
+    let n = toks.len()
+    let p = if_idx + 1
+    if (p < n && tok_is(src, toks[p], "TYPE_CHECKING")) {
+        return true
+    }
+    if (p + 2 < n && toks[p].kind == .Ident && toks[p + 1].kind == .Dot && tok_is(src, toks[p + 2], "TYPE_CHECKING")) {
+        return true
+    }
+    false
+}
+
+priv fn py_is_pascal_case(name: str) -> bool {
+    if (name.len() < 2) {
+        return false
+    }
+    let b0 = name.byte(0)
+    if (b0 < 65 || b0 > 90) {
+        return false
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        if (b >= 97 && b <= 122) {
+            break true
+        }
+    } else {
+        false
+    }
+}
+
+priv fn py_is_backslash(src: str, tok: Token) -> bool {
+    tok.kind == .Other && (tok.end - tok.start) == 1 && src.byte(tok.start) == 92
 }
 
 pub fn extract_python(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
@@ -68,6 +153,8 @@ pub fn extract_python(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
     let pending_decorators: Vec<str> = []
     let scope_names: Vec<str> = []
     let scope_indents: Vec<u64> = []
+    let scope_is_class: Vec<bool> = []
+    let type_checking_indent: Option<u64> = .None
     let at_line_start = true
     let i: u64 = 0
 
@@ -78,14 +165,26 @@ pub fn extract_python(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
             i += 1
             continue
         }
+        let was_line_start = at_line_start
         if (at_line_start) {
             while (!scope_indents.is_empty() && t.col <= scope_indents[scope_indents.len() - 1]) {
                 scope_indents.pop() catch { NotFound => break }
                 scope_names.pop() catch { NotFound => break }
+                scope_is_class.pop() catch { NotFound => break }
+            }
+            if (type_checking_indent is .Some(tc_ind)) {
+                if (t.col <= tc_ind) {
+                    type_checking_indent = .None
+                }
             }
             at_line_start = false
         }
         let cur_enclosing = if (scope_names.is_empty()) { "" } else { scope_names[scope_names.len() - 1].clone() }
+        let in_class = !scope_is_class.is_empty() && scope_is_class[scope_is_class.len() - 1]
+
+        if (was_line_start && t.kind == .Ident && tok_is(src, t, "if") && py_is_type_checking_if(src, toks, i)) {
+            type_checking_indent = .Some(t.col)
+        }
 
         if (t.kind == .At && i + 1 < n && toks[i + 1].kind == .Ident) {
             let dec = tok_text(src, toks[i + 1])
@@ -115,6 +214,7 @@ pub fn extract_python(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
             }
             let names: Vec<str> = []
             let is_star = false
+            let is_reexport = false
             if (p < n && tok_is(src, toks[p], "import")) {
                 p += 1
                 if (p < n && toks[p].kind == .LParen) {
@@ -123,7 +223,11 @@ pub fn extract_python(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
                     while (q < close) {
                         if (toks[q].kind == .Ident) {
                             if (q + 2 < close && tok_is(src, toks[q + 1], "as") && toks[q + 2].kind == .Ident) {
-                                names.push(tok_text(src, toks[q + 2]))
+                                let orig = tok_text(src, toks[q])
+                                if (tok_is(src, toks[q + 2], orig)) {
+                                    is_reexport = true
+                                }
+                                names.push(orig)
                                 q += 3
                                 continue
                             }
@@ -134,9 +238,17 @@ pub fn extract_python(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
                     p = close + 1
                 } else {
                     while (p < n && toks[p].kind != .Newline) {
+                        if (py_is_backslash(src, toks[p]) && p + 1 < n && toks[p + 1].kind == .Newline) {
+                            p += 2
+                            continue
+                        }
                         if (toks[p].kind == .Ident) {
                             if (p + 2 < n && tok_is(src, toks[p + 1], "as") && toks[p + 2].kind == .Ident) {
-                                names.push(tok_text(src, toks[p + 2]))
+                                let orig = tok_text(src, toks[p])
+                                if (tok_is(src, toks[p + 2], orig)) {
+                                    is_reexport = true
+                                }
+                                names.push(orig)
                                 p += 3
                                 continue
                             }
@@ -151,9 +263,9 @@ pub fn extract_python(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
             imports.push(ImportEntry {
                 specifier: mod_path,
                 names: names,
-                is_reexport: false,
+                is_reexport: is_reexport,
                 is_star: is_star,
-                is_type_only: false,
+                is_type_only: type_checking_indent.is_some(),
                 is_mod_decl: false,
                 line: line,
             })
@@ -166,6 +278,10 @@ pub fn extract_python(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
             let line = t.line
             let p = i + 1
             while (p < n && toks[p].kind != .Newline) {
+                if (py_is_backslash(src, toks[p]) && p + 1 < n && toks[p + 1].kind == .Newline) {
+                    p += 2
+                    continue
+                }
                 if (toks[p].kind == .Ident) {
                     let mod_path = tok_text(src, toks[p])
                     p += 1
@@ -179,7 +295,7 @@ pub fn extract_python(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
                         names: [],
                         is_reexport: false,
                         is_star: false,
-                        is_type_only: false,
+                        is_type_only: type_checking_indent.is_some(),
                         is_mod_decl: false,
                         line: line,
                     })
@@ -217,7 +333,7 @@ pub fn extract_python(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
                 let (end_idx, end_line) = py_find_block_end(toks, k, base_indent)
                 let comp = py_complexity(src, toks, k, end_idx)
                 let decs = std.mem.take(mut pending_decorators)
-                let sig = line_slice(src, start_line)
+                let sig = line_slice_at(src, t.start)
                 if (!decs.is_empty()) {
                     let prefix = "@${std.text.join(decs, " @")} "
                     prefix.push(sig)
@@ -225,7 +341,7 @@ pub fn extract_python(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
                 }
                 defs.push(SymbolDef {
                     name: name.clone(),
-                    kind: if (base_indent > 0) { .Method } else { .Function },
+                    kind: if (in_class) { .Method } else { .Function },
                     exported: is_exp,
                     start_line: start_line,
                     end_line: end_line,
@@ -236,6 +352,7 @@ pub fn extract_python(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
                 })
                 scope_names.push(name)
                 scope_indents.push(base_indent)
+                scope_is_class.push(false)
                 i = k + 1
                 continue
             }
@@ -255,7 +372,7 @@ pub fn extract_python(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
             }
             let (_, end_line) = py_find_block_end(toks, k, base_indent)
             let decs = std.mem.take(mut pending_decorators)
-            let sig = line_slice(src, t.line)
+            let sig = line_slice_at(src, t.start)
             if (!decs.is_empty()) {
                 let prefix = "@${std.text.join(decs, " @")} "
                 prefix.push(sig)
@@ -274,8 +391,83 @@ pub fn extract_python(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
             })
             scope_names.push(name)
             scope_indents.push(base_indent)
+            scope_is_class.push(true)
             i = k + 1
             continue
+        }
+
+        // PEP 695: module-level `type Name = ...`
+        if (was_line_start && scope_names.is_empty() && t.col == 0 && t.kind == .Ident && tok_is(src, t, "type") && i + 2 < n && toks[i + 1].kind == .Ident) {
+            let name_tok = toks[i + 1]
+            let p = i + 2
+            if (p < n && toks[p].kind == .LBracket) {
+                p = (match_delim(toks, p, .LBracket, .RBracket) ?? p) + 1
+            }
+            if (p < n && toks[p].kind == .Eq) {
+                let name = tok_text(src, name_tok)
+                let is_exp = src.byte(name_tok.start) != 95
+                defs.push(SymbolDef {
+                    name: name,
+                    kind: .TypeAlias,
+                    exported: is_exp,
+                    start_line: t.line,
+                    end_line: t.line,
+                    signature: line_slice_at(src, t.start),
+                    enclosing: "",
+                    complexity: 1,
+                    param_count: 0,
+                })
+                pending_decorators.clear()
+                i = p + 1
+                continue
+            }
+        }
+
+        // Module-level constants and type aliases: `FOO = ...`, `FOO: T = ...`, `Alias = TypeVar(...)`, `Alias: TypeAlias = ...`
+        if (was_line_start && scope_names.is_empty() && t.col == 0 && t.kind == .Ident && !py_is_control_kw(src, t) && i + 1 < n) {
+            let name = tok_text(src, t)
+            let is_const = py_is_upper_const(name)
+            let next_k = toks[i + 1].kind
+            if (next_k == .Eq) {
+                let is_type_alias = py_is_pascal_case(name) && py_is_type_alias_rhs(src, toks, i + 2)
+                if (is_const || is_type_alias) {
+                    let is_exp = src.byte(t.start) != 95 || name == "__all__" || name == "__version__"
+                    defs.push(SymbolDef {
+                        name: name,
+                        kind: if (is_type_alias) { .TypeAlias } else { .Const },
+                        exported: is_exp,
+                        start_line: t.line,
+                        end_line: t.line,
+                        signature: line_slice_at(src, t.start),
+                        enclosing: "",
+                        complexity: 1,
+                        param_count: 0,
+                    })
+                    pending_decorators.clear()
+                    i += 2
+                    continue
+                }
+            } else if (next_k == .Colon) {
+                let is_ta_ann = i + 2 < n && (tok_is(src, toks[i + 2], "TypeAlias") || (i + 4 < n && toks[i + 2].kind == .Ident && toks[i + 3].kind == .Dot && tok_is(src, toks[i + 4], "TypeAlias")))
+                let is_final_ann = i + 2 < n && tok_is(src, toks[i + 2], "Final")
+                if (is_const || is_ta_ann || is_final_ann) {
+                    let is_exp = src.byte(t.start) != 95 || name == "__all__" || name == "__version__"
+                    defs.push(SymbolDef {
+                        name: name,
+                        kind: if (is_ta_ann) { .TypeAlias } else { .Const },
+                        exported: is_exp,
+                        start_line: t.line,
+                        end_line: t.line,
+                        signature: line_slice_at(src, t.start),
+                        enclosing: "",
+                        complexity: 1,
+                        param_count: 0,
+                    })
+                    pending_decorators.clear()
+                    i += 2
+                    continue
+                }
+            }
         }
 
         if (t.kind == .Ident && i + 1 < n && toks[i + 1].kind == .LParen && !py_is_control_kw(src, t)) {

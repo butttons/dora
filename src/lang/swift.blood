@@ -18,6 +18,53 @@ priv fn swift_complexity(src: str, toks: [Token], start_idx: u64, end_idx: u64) 
     c
 }
 
+priv fn swift_is_import_kind(src: str, tok: Token) -> bool {
+    tok.kind == .Ident && (
+        tok_is(src, tok, "typealias") ||
+        tok_is(src, tok, "struct") ||
+        tok_is(src, tok, "class") ||
+        tok_is(src, tok, "enum") ||
+        tok_is(src, tok, "protocol") ||
+        tok_is(src, tok, "let") ||
+        tok_is(src, tok, "var") ||
+        tok_is(src, tok, "func") ||
+        tok_is(src, tok, "actor")
+    )
+}
+
+priv fn swift_is_private_decl(src: str, toks: [Token], idx: u64, line: u64) -> bool {
+    let j = idx
+    while (j > 0) {
+        j -= 1
+        let pt = toks[j]
+        if (pt.line != line) {
+            break
+        }
+        if (pt.kind == .LBrace || pt.kind == .RBrace || pt.kind == .Semi || pt.kind == .Comma || pt.kind == .RParen) {
+            break
+        }
+        if (pt.kind == .Ident && (tok_is(src, pt, "private") || tok_is(src, pt, "fileprivate"))) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn swift_is_reexport_import(src: str, toks: [Token], idx: u64, line: u64) -> bool {
+    let j = idx
+    while (j > 0) {
+        j -= 1
+        let pt = toks[j]
+        if (pt.line != line) {
+            break
+        }
+        if (pt.kind == .Ident && tok_is(src, pt, "_exported")) {
+            return true
+        }
+    }
+    false
+}
+
 pub fn extract_swift(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
     let n = toks.len()
     let defs: Vec<SymbolDef> = []
@@ -49,17 +96,32 @@ pub fn extract_swift(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
 
         if (t.kind == .Ident && tok_is(src, t, "import") && i + 1 < n) {
             let p = i + 1
+            // Skip scoped import kind (`import struct Foo.Bar`, `import class Foo.Baz`, etc.).
+            if (p + 1 < n && toks[p].line == t.line && swift_is_import_kind(src, toks[p])) {
+                p += 1
+            }
             let path_s = ""
+            let last_seg = ""
+            let has_dot = false
             while (p < n && toks[p].line == t.line && (toks[p].kind == .Ident || toks[p].kind == .Dot)) {
-                path_s.push(tok_text(src, toks[p]))
+                if (toks[p].kind == .Dot) {
+                    has_dot = true
+                    path_s.push(".")
+                } else {
+                    let seg = tok_text(src, toks[p])
+                    last_seg = seg.clone()
+                    path_s.push(seg)
+                }
                 p += 1
             }
             if (!path_s.is_empty()) {
+                let imp_names: Vec<str> = if (has_dot && !last_seg.is_empty()) { [last_seg] } else { [] }
+                let is_reexport = swift_is_reexport_import(src, toks, i, t.line)
                 imports.push(ImportEntry {
                     specifier: path_s,
-                    names: [],
-                    is_reexport: false,
-                    is_star: false,
+                    names: imp_names,
+                    is_reexport: is_reexport,
+                    is_star: !has_dot,
                     is_type_only: false,
                     is_mod_decl: false,
                     line: t.line,
@@ -69,13 +131,13 @@ pub fn extract_swift(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
             continue
         }
 
-        let is_private = i > 0 && toks[i - 1].kind == .Ident && (tok_is(src, toks[i - 1], "private") || tok_is(src, toks[i - 1], "fileprivate"))
+        let is_private = swift_is_private_decl(src, toks, i, t.line)
 
         if (t.kind == .Ident && tok_is(src, t, "func") && i + 1 < n && toks[i + 1].kind == .Ident) {
             let name = tok_text(src, toks[i + 1])
             let pcount: u64 = 0
             let k = i + 2
-            while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi && toks[k].line <= t.line + 6) {
+            while (k < n && toks[k].kind != .LBrace && toks[k].kind != .RBrace && toks[k].kind != .Semi && toks[k].line <= t.line + 40) {
                 if (toks[k].kind == .LParen) {
                     let close_p = match_delim(toks, k, .LParen, .RParen) ?? k
                     pcount = count_params(toks, k, close_p)
@@ -97,7 +159,7 @@ pub fn extract_swift(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
                 exported: !is_private,
                 start_line: t.line,
                 end_line: end_line,
-                signature: line_slice(src, t.line),
+                signature: line_slice_at(src, t.start),
                 enclosing: cur_enclosing,
                 complexity: comp,
                 param_count: pcount,
@@ -117,7 +179,14 @@ pub fn extract_swift(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
             if (kind_opt is .Some(kind)) {
                 let name = tok_text(src, toks[i + 1])
                 let k = i + 2
-                while (k < n && toks[k].kind != .LBrace && toks[k].line <= t.line + 4) { k += 1 }
+                if (kind == .Extension) {
+                    while (k + 1 < n && toks[k].kind == .Dot && toks[k + 1].kind == .Ident) {
+                        name.push(".")
+                        name.push(tok_text(src, toks[k + 1]))
+                        k += 2
+                    }
+                }
+                while (k < n && toks[k].kind != .LBrace && toks[k].kind != .RBrace && toks[k].kind != .Semi && toks[k].line <= t.line + 16) { k += 1 }
                 let end_line = t.line
                 if (k < n && toks[k].kind == .LBrace) {
                     end_line = toks[match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)].line
@@ -130,7 +199,7 @@ pub fn extract_swift(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
                     exported: !is_private,
                     start_line: t.line,
                     end_line: end_line,
-                    signature: line_slice(src, t.line),
+                    signature: line_slice_at(src, t.start),
                     enclosing: cur_enclosing,
                     complexity: 1,
                     param_count: 0,

@@ -2,6 +2,14 @@ name: CI
 
 on:
   workflow_dispatch:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: read
+  statuses: write
+  issues: write
 
 env:
   BLOOD_VERSION: "0.0.19"
@@ -10,10 +18,50 @@ jobs:
   test:
     name: Build & test (linux-x86_64)
     runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
+        startsWith(trim(github.event.comment.body), '/test')
+      )
 
     steps:
+      - name: Resolve target ref & SHA
+        id: target
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "issue_comment" ]; then
+            PR_NUM="${{ github.event.issue.number }}"
+            HEAD_SHA=$(gh api "repos/${{ github.repository }}/pulls/${PR_NUM}" --jq '.head.sha')
+            echo "is_pr=true" >> "$GITHUB_OUTPUT"
+            echo "pr_num=${PR_NUM}" >> "$GITHUB_OUTPUT"
+            echo "ref=refs/pull/${PR_NUM}/head" >> "$GITHUB_OUTPUT"
+            echo "sha=${HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          else
+            echo "is_pr=false" >> "$GITHUB_OUTPUT"
+            echo "ref=${{ github.ref }}" >> "$GITHUB_OUTPUT"
+            echo "sha=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set commit status pending
+        if: steps.target.outputs.is_pr == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api "repos/${{ github.repository }}/statuses/${{ steps.target.outputs.sha }}" \
+            -f state="pending" \
+            -f context="ci/test" \
+            -f description="Running Blood checks, tests, and smoke suite..." \
+            -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+
       - name: Checkout code
         uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.target.outputs.sha }}
 
       - name: Install Blood ${{ env.BLOOD_VERSION }}
         shell: bash
@@ -51,8 +99,42 @@ jobs:
 
       - name: Build binary & smoke test
         run: |
+          set -euo pipefail
           blood build -o dora
           ./dora --version
-          ./dora status
-          ./dora map
-          ./dora health --unresolved
+          ./dora status --json | python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          assert d["files"] > 0, d
+          assert d["edges"] > 0, d
+          assert d["unresolved"] == 0, d
+          print("status ok:", d["files"], "files,", d["edges"], "edges, 0 unresolved")
+          '
+          ./dora map --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["total_files"] > 0'
+          ./dora ls --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["entries"]) > 0'
+          ./dora deps src/main.blood --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["found"] and len(d["deps"]) > 0'
+          ./dora impact src/model.blood --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["affected"]) > 0'
+          ./dora path src/main.blood src/model.blood --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["found"]'
+          ./dora refs resolve_project --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["defs"]) > 0'
+          ./dora inspect src/resolve/project.blood --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["found"] and len(d["defs"]) > 0'
+          ./dora health --unresolved --json | python3 -c 'import json,sys; d=json.load(sys.stdin); assert len(d["unresolved"]) == 0'
+          ./dora docs --json | python3 -c 'import json,sys; json.load(sys.stdin)'
+          ./dora guide --json | python3 -c 'import json,sys; json.load(sys.stdin)'
+
+      - name: Report commit status
+        if: always() && steps.target.outputs.is_pr == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ "${{ job.status }}" = "success" ]; then
+            STATE="success"
+            DESC="All Blood checks, tests, and smoke checks passed"
+          else
+            STATE="failure"
+            DESC="CI checks failed — see workflow logs"
+          fi
+          gh api "repos/${{ github.repository }}/statuses/${{ steps.target.outputs.sha }}" \
+            -f state="$STATE" \
+            -f context="ci/test" \
+            -f description="$DESC" \
+            -f target_url="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"

@@ -71,12 +71,18 @@ pub fn is_test_path(path: str) -> bool {
     let p = norm_path(path)
     p.starts_with("test/") ||
     p.starts_with("tests/") ||
+    p.starts_with("Test/") ||
+    p.starts_with("Tests/") ||
     p.contains("/test/") ||
     p.contains("/tests/") ||
+    p.contains("/Test/") ||
+    p.contains("/Tests/") ||
     p.contains(".test.") ||
     p.contains(".spec.") ||
     p.contains("_test.") ||
-    p.contains("_tests.")
+    p.contains("_tests.") ||
+    p.ends_with("Test.swift") ||
+    p.ends_with("Tests.swift")
 }
 
 pub fn is_entrypoint_path(path: str) -> bool {
@@ -108,16 +114,6 @@ pub fn is_entrypoint_path(path: str) -> bool {
     base == "index.astro"
 }
 
-priv fn add_unique_u64(mut xs: Vec<u64>, val: u64) -> bool {
-    for x in xs {
-        if (x == val) {
-            return false
-        }
-    }
-    xs.push(val)
-    true
-}
-
 pub fn build_code_graph(root: str, move scan: ScanSummary, move resolved: ResolvedProject) -> CodeGraph {
     let norm_root = norm_path(root)
     let files = scan.files
@@ -139,7 +135,7 @@ pub fn build_code_graph(root: str, move scan: ScanSummary, move resolved: Resolv
         in_edges.push([])
 
         for j in 0..files[i].defs.len() {
-            let name = files[i].defs[j].name.clone()
+            let name = files[i].defs[j].name
             if (name.is_empty()) {
                 continue
             }
@@ -150,7 +146,7 @@ pub fn build_code_graph(root: str, move scan: ScanSummary, move resolved: Resolv
                 .None => {
                     let bidx = sym_lists.len()
                     sym_lists.push([(i, j)])
-                    sym_buckets.insert(name, bidx)
+                    sym_buckets.insert(name.clone(), bidx)
                 },
             }
         }
@@ -161,12 +157,15 @@ pub fn build_code_graph(root: str, move scan: ScanSummary, move resolved: Resolv
         sym_index.insert(k.clone(), taken)
     }
 
+    let seen_edges: Set<u64> = Set.new()
     for e in resolved.edges {
         if (e.from_idx >= n || e.to_idx >= n || e.from_idx == e.to_idx) {
             continue
         }
-        if (add_unique_u64(mut out_edges[e.from_idx], e.to_idx)) {
-            let _ = add_unique_u64(mut in_edges[e.to_idx], e.from_idx)
+        let edge_key = (e.from_idx << 32) | e.to_idx
+        if (seen_edges.insert(edge_key)) {
+            out_edges[e.from_idx].push(e.to_idx)
+            in_edges[e.to_idx].push(e.from_idx)
             let from_id = graph.NodeId.from_u32(e.from_idx.to_u32())
             let to_id = graph.NodeId.from_u32(e.to_idx.to_u32())
             let _: Option<graph.EdgeId> = try { fwd.add_edge(from_id, to_id, 1)? }

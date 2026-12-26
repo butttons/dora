@@ -1,72 +1,438 @@
 namespace dora
 
+priv fn str_eq_ci(s: str, upper: str) -> bool {
+    let slen = s.len()
+    let ulen = upper.len()
+    if (slen != ulen) {
+        return false
+    }
+    for i in 0..slen {
+        let b = s.byte(i)
+        let ub = if (b >= 97 && b <= 122) { b - 32 } else { b }
+        if (ub != upper.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_sql_ident_tok(tok: Token) -> bool {
+    tok.kind == .Ident || tok.kind == .Str
+}
+
+priv fn sql_tok_name(src: str, tok: Token) -> str {
+    if (tok.kind == .Str) {
+        unquote_str(src, tok)
+    } else if (tok.kind == .Ident) {
+        tok_text(src, tok)
+    } else {
+        ""
+    }
+}
+
+priv fn parse_sql_ident(src: str, toks: [Token], start_idx: u64) -> (str, str, u64) {
+    let n = toks.len()
+    if (start_idx >= n || !is_sql_ident_tok(toks[start_idx])) {
+        return ("", "", start_idx)
+    }
+    let first = sql_tok_name(src, toks[start_idx])
+    if (first.is_empty()) {
+        return ("", "", start_idx)
+    }
+    if (start_idx + 2 < n && toks[start_idx + 1].kind == .Dot && is_sql_ident_tok(toks[start_idx + 2])) {
+        let second = sql_tok_name(src, toks[start_idx + 2])
+        if (!second.is_empty()) {
+            let full = "${first}.${second}"
+            return (full, first, start_idx + 3)
+        }
+    }
+    (first, "", start_idx + 1)
+}
+
+priv fn is_sql_ignored_ref(name: str, qualifier: str) -> bool {
+    if (name.is_empty()) {
+        return true
+    }
+    if (str_eq_ci(qualifier, "PG_CATALOG") || str_eq_ci(qualifier, "INFORMATION_SCHEMA")) {
+        return true
+    }
+    let bare = name.clone()
+    if (!qualifier.is_empty() && name.len() > qualifier.len() + 1) {
+        bare = name[(qualifier.len() + 1)..name.len()].clone()
+    }
+    str_eq_ci(bare, "SELECT") ||
+    str_eq_ci(bare, "VALUES") ||
+    str_eq_ci(bare, "LATERAL") ||
+    str_eq_ci(bare, "ONLY") ||
+    str_eq_ci(bare, "UNNEST") ||
+    str_eq_ci(bare, "GENERATE_SERIES") ||
+    str_eq_ci(bare, "JSON_TABLE") ||
+    str_eq_ci(bare, "XMLTABLE") ||
+    str_eq_ci(bare, "DUAL") ||
+    str_eq_ci(bare, "SET") ||
+    str_eq_ci(bare, "DEFAULT") ||
+    str_eq_ci(bare, "NULL") ||
+    str_eq_ci(bare, "TRUE") ||
+    str_eq_ci(bare, "FALSE") ||
+    str_eq_ci(bare, "CASE") ||
+    str_eq_ci(bare, "WHEN") ||
+    str_eq_ci(bare, "THEN") ||
+    str_eq_ci(bare, "ELSE") ||
+    str_eq_ci(bare, "END") ||
+    str_eq_ci(bare, "WHERE") ||
+    str_eq_ci(bare, "GROUP") ||
+    str_eq_ci(bare, "ORDER") ||
+    str_eq_ci(bare, "HAVING") ||
+    str_eq_ci(bare, "LIMIT") ||
+    str_eq_ci(bare, "OFFSET") ||
+    str_eq_ci(bare, "UNION") ||
+    str_eq_ci(bare, "INTERSECT") ||
+    str_eq_ci(bare, "EXCEPT") ||
+    str_eq_ci(bare, "AS") ||
+    str_eq_ci(bare, "ON") ||
+    str_eq_ci(bare, "AND") ||
+    str_eq_ci(bare, "OR") ||
+    str_eq_ci(bare, "NOT") ||
+    str_eq_ci(bare, "EXISTS") ||
+    str_eq_ci(bare, "IN") ||
+    str_eq_ci(bare, "IS") ||
+    str_eq_ci(bare, "NEW") ||
+    str_eq_ci(bare, "OLD") ||
+    str_eq_ci(bare, "TABLE") ||
+    str_eq_ci(bare, "COLUMN") ||
+    str_eq_ci(bare, "ROW") ||
+    str_eq_ci(bare, "ROWS") ||
+    str_eq_ci(bare, "EACH") ||
+    str_eq_ci(bare, "STATEMENT") ||
+    str_eq_ci(bare, "CURRENT_TIMESTAMP") ||
+    str_eq_ci(bare, "CURRENT_DATE") ||
+    str_eq_ci(bare, "CURRENT_USER") ||
+    str_eq_ci(bare, "SESSION_USER") ||
+    str_eq_ci(bare, "STDIN") ||
+    str_eq_ci(bare, "STDOUT") ||
+    str_eq_ci(bare, "PROGRAM")
+}
+
+priv fn push_sql_ref(mut refs: Vec<RefSite>, name: str, qualifier: str, line: u64, enclosing: str) {
+    if (is_sql_ignored_ref(name, qualifier)) {
+        return
+    }
+    refs.push(RefSite {
+        name: name.clone(),
+        qualifier: qualifier.clone(),
+        line: line,
+        enclosing: enclosing.clone(),
+    })
+}
+
+priv fn extract_sql_includes(src: str, mut imports: Vec<ImportEntry>) {
+    let n = src.len()
+    let i: u64 = 0
+    let line_no: u64 = 1
+    while (i < n) {
+        let p = i
+        while (p < n && (src.byte(p) == 32 || src.byte(p) == 9 || src.byte(p) == 13)) {
+            p += 1
+        }
+        // Check for \i or \ir psql include meta-command
+        if (p + 2 < n && src.byte(p) == 92 && src.byte(p + 1) == 105) {
+            let cmd_end = p + 2
+            if (cmd_end < n && src.byte(cmd_end) == 114) {
+                cmd_end += 1
+            }
+            if (cmd_end < n && (src.byte(cmd_end) == 32 || src.byte(cmd_end) == 9)) {
+                let s = cmd_end
+                while (s < n && (src.byte(s) == 32 || src.byte(s) == 9)) {
+                    s += 1
+                }
+                if (s < n && src.byte(s) != 10 && src.byte(s) != 13) {
+                    let quote: u8 = if (src.byte(s) == 39 || src.byte(s) == 34) { src.byte(s) } else { 0 }
+                    let spec_start = if (quote != 0) { s + 1 } else { s }
+                    let e = spec_start
+                    while (e < n) {
+                        let b = src.byte(e)
+                        if (quote != 0) {
+                            if (b == quote || b == 10 || b == 13) {
+                                break
+                            }
+                        } else {
+                            if (b == 32 || b == 9 || b == 10 || b == 13) {
+                                break
+                            }
+                        }
+                        e += 1
+                    }
+                    if (e > spec_start) {
+                        let spec = src[spec_start..e].clone()
+                        if (!spec.is_empty()) {
+                            imports.push(ImportEntry {
+                                specifier: spec,
+                                names: [],
+                                is_reexport: false,
+                                is_star: false,
+                                is_type_only: false,
+                                is_mod_decl: false,
+                                line: line_no,
+                            })
+                        }
+                    }
+                }
+            }
+        }
+        while (i < n && src.byte(i) != 10) {
+            i += 1
+        }
+        if (i < n) {
+            i += 1
+            line_no += 1
+        }
+    }
+}
+
+priv fn is_sql_create_modifier(src: str, tok: Token) -> bool {
+    tok_is_ci(src, tok, "TEMP") ||
+    tok_is_ci(src, tok, "TEMPORARY") ||
+    tok_is_ci(src, tok, "UNIQUE") ||
+    tok_is_ci(src, tok, "VIRTUAL") ||
+    tok_is_ci(src, tok, "UNLOGGED") ||
+    tok_is_ci(src, tok, "GLOBAL") ||
+    tok_is_ci(src, tok, "LOCAL") ||
+    tok_is_ci(src, tok, "RECURSIVE") ||
+    tok_is_ci(src, tok, "CONSTRAINT") ||
+    tok_is_ci(src, tok, "DEFINER")
+}
+
+priv fn skip_sql_only_if_exists(src: str, toks: [Token], start_idx: u64) -> u64 {
+    let n = toks.len()
+    let p = start_idx
+    if (p + 1 < n && tok_is_ci(src, toks[p], "IF") && tok_is_ci(src, toks[p + 1], "EXISTS")) {
+        p += 2
+    }
+    if (p < n && tok_is_ci(src, toks[p], "ONLY")) {
+        p += 1
+    }
+    p
+}
+
 pub fn extract_sql(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
     let n = toks.len()
     let defs: Vec<SymbolDef> = []
     let imports: Vec<ImportEntry> = []
     let refs: Vec<RefSite> = []
+
+    extract_sql_includes(src, mut imports)
+
     let i: u64 = 0
+    let pending_ddl_on = false
+    let current_enclosing = ""
 
     while (i < n) {
         let t = toks[i]
+
+        if (t.kind == .Semi) {
+            pending_ddl_on = false
+            current_enclosing = ""
+            i += 1
+            continue
+        }
+
         if (tok_is_ci(src, t, "CREATE")) {
             let start_line = t.line
             let p = i + 1
             if (p + 1 < n && tok_is_ci(src, toks[p], "OR") && tok_is_ci(src, toks[p + 1], "REPLACE")) {
                 p += 2
             }
-            if (p < n && (tok_is_ci(src, toks[p], "TEMP") || tok_is_ci(src, toks[p], "TEMPORARY") || tok_is_ci(src, toks[p], "UNIQUE") || tok_is_ci(src, toks[p], "VIRTUAL"))) {
+            while (p < n && is_sql_create_modifier(src, toks[p])) {
                 p += 1
             }
             if (p < n) {
-                let sk_opt: Option<SymbolKind> = if (tok_is_ci(src, toks[p], "TABLE")) { .Some(.Table) }
-                    else if (tok_is_ci(src, toks[p], "VIEW")) { .Some(.View) }
-                    else if (tok_is_ci(src, toks[p], "INDEX")) { .Some(.Index) }
-                    else if (tok_is_ci(src, toks[p], "TRIGGER")) { .Some(.Trigger) }
-                    else if (tok_is_ci(src, toks[p], "FUNCTION")) { .Some(.Function) }
-                    else { .None }
+                let is_idx_or_trig = false
+                let is_fn_or_proc = false
+                let sk_opt: Option<SymbolKind> = if (tok_is_ci(src, toks[p], "MATERIALIZED") && p + 1 < n && tok_is_ci(src, toks[p + 1], "VIEW")) {
+                    p += 1
+                    .Some(.View)
+                } else if (tok_is_ci(src, toks[p], "TABLE")) {
+                    .Some(.Table)
+                } else if (tok_is_ci(src, toks[p], "VIEW")) {
+                    .Some(.View)
+                } else if (tok_is_ci(src, toks[p], "INDEX")) {
+                    is_idx_or_trig = true
+                    .Some(.Index)
+                } else if (tok_is_ci(src, toks[p], "TRIGGER")) {
+                    is_idx_or_trig = true
+                    .Some(.Trigger)
+                } else if (tok_is_ci(src, toks[p], "FUNCTION") || tok_is_ci(src, toks[p], "PROCEDURE")) {
+                    is_fn_or_proc = true
+                    .Some(.Function)
+                } else if (tok_is_ci(src, toks[p], "TYPE")) {
+                    .Some(.TypeAlias)
+                } else if (tok_is_ci(src, toks[p], "SCHEMA")) {
+                    .Some(.Module)
+                } else {
+                    .None
+                }
                 if (sk_opt is .Some(sk)) {
                     p += 1
+                    if (is_idx_or_trig && p < n && tok_is_ci(src, toks[p], "CONCURRENTLY")) {
+                        p += 1
+                    }
                     if (p + 2 < n && tok_is_ci(src, toks[p], "IF") && tok_is_ci(src, toks[p + 1], "NOT") && tok_is_ci(src, toks[p + 2], "EXISTS")) {
                         p += 3
                     }
-                    if (p < n) {
-                        let name = ""
-                        if (toks[p].kind == .Str) {
-                            name = unquote_str(src, toks[p])
-                        } else if (toks[p].kind == .Ident) {
-                            name = tok_text(src, toks[p])
-                            if (p + 2 < n && toks[p + 1].kind == .Dot && toks[p + 2].kind == .Ident) {
-                                name.push(".")
-                                name.push(tok_text(src, toks[p + 2]))
-                                p += 2
+                    let (name, _, next_p) = parse_sql_ident(src, toks, p)
+                    if (!name.is_empty()) {
+                        let param_count: u64 = 0
+                        if (is_fn_or_proc && next_p < n && toks[next_p].kind == .LParen) {
+                            if (match_delim(toks, next_p, .LParen, .RParen) is .Some(close_p)) {
+                                param_count = count_params(toks, next_p, close_p)
                             }
                         }
-                        if (!name.is_empty()) {
-                            let q = p + 1
-                            let end_line = start_line
-                            while (q < n && toks[q].kind != .Semi) {
-                                end_line = toks[q].line
-                                q += 1
-                            }
-                            defs.push(SymbolDef {
-                                name: name,
-                                kind: sk,
-                                exported: true,
-                                start_line: start_line,
-                                end_line: end_line,
-                                signature: line_slice(src, start_line),
-                                enclosing: "",
-                                complexity: 1,
-                                param_count: 0,
-                            })
-                            i = q + 1
-                            continue
+                        let q = next_p
+                        let end_line = start_line
+                        while (q < n && toks[q].kind != .Semi) {
+                            end_line = toks[q].line
+                            q += 1
                         }
+                        defs.push(SymbolDef {
+                            name: name.clone(),
+                            kind: sk,
+                            exported: true,
+                            start_line: start_line,
+                            end_line: end_line,
+                            signature: line_slice_at(src, t.start),
+                            enclosing: "",
+                            complexity: 1,
+                            param_count: param_count,
+                        })
+                        current_enclosing = name
+                        pending_ddl_on = is_idx_or_trig
+                        i = next_p
+                        continue
                     }
                 }
             }
         }
+
+        // ALTER TABLE <name>
+        if (tok_is_ci(src, t, "ALTER") && i + 1 < n && tok_is_ci(src, toks[i + 1], "TABLE")) {
+            let p = skip_sql_only_if_exists(src, toks, i + 2)
+            let (name, qual, next_p) = parse_sql_ident(src, toks, p)
+            if (!name.is_empty() && next_p > p) {
+                push_sql_ref(mut refs, name, qual, toks[p].line, current_enclosing)
+                i = next_p
+                continue
+            }
+        }
+
+        // REFERENCES <name>
+        if (tok_is_ci(src, t, "REFERENCES")) {
+            let p = i + 1
+            let (name, qual, next_p) = parse_sql_ident(src, toks, p)
+            if (!name.is_empty() && next_p > p) {
+                push_sql_ref(mut refs, name, qual, toks[p].line, current_enclosing)
+                i = next_p
+                continue
+            }
+        }
+
+        // FROM <name>
+        if (tok_is_ci(src, t, "FROM")) {
+            let p = i + 1
+            if (p < n && tok_is_ci(src, toks[p], "ONLY")) {
+                p += 1
+            }
+            if (p < n && toks[p].kind != .LParen) {
+                let (name, qual, next_p) = parse_sql_ident(src, toks, p)
+                if (!name.is_empty() && next_p > p) {
+                    push_sql_ref(mut refs, name, qual, toks[p].line, current_enclosing)
+                    i = next_p
+                    continue
+                }
+            }
+        }
+
+        // JOIN <name>
+        if (tok_is_ci(src, t, "JOIN")) {
+            let p = i + 1
+            if (p < n && tok_is_ci(src, toks[p], "ONLY")) {
+                p += 1
+            }
+            if (p < n && toks[p].kind != .LParen) {
+                let (name, qual, next_p) = parse_sql_ident(src, toks, p)
+                if (!name.is_empty() && next_p > p) {
+                    push_sql_ref(mut refs, name, qual, toks[p].line, current_enclosing)
+                    i = next_p
+                    continue
+                }
+            }
+        }
+
+        // INSERT INTO <name>
+        if (tok_is_ci(src, t, "INSERT") && i + 1 < n && tok_is_ci(src, toks[i + 1], "INTO")) {
+            let p = i + 2
+            let (name, qual, next_p) = parse_sql_ident(src, toks, p)
+            if (!name.is_empty() && next_p > p) {
+                push_sql_ref(mut refs, name, qual, toks[p].line, current_enclosing)
+                i = next_p
+                continue
+            }
+        }
+
+        // UPDATE <name> (skip ON UPDATE, DO UPDATE, FOR UPDATE)
+        if (tok_is_ci(src, t, "UPDATE")) {
+            let skip_upd = false
+            if (i > 0) {
+                let prev = toks[i - 1]
+                if (tok_is_ci(src, prev, "ON") || tok_is_ci(src, prev, "DO") || tok_is_ci(src, prev, "FOR")) {
+                    skip_upd = true
+                }
+            }
+            if (!skip_upd) {
+                let p = i + 1
+                if (p < n && tok_is_ci(src, toks[p], "ONLY")) {
+                    p += 1
+                }
+                let (name, qual, next_p) = parse_sql_ident(src, toks, p)
+                if (!name.is_empty() && next_p > p) {
+                    push_sql_ref(mut refs, name, qual, toks[p].line, current_enclosing)
+                    i = next_p
+                    continue
+                }
+            }
+        }
+
+        // TRUNCATE [TABLE] [ONLY] <name>
+        if (tok_is_ci(src, t, "TRUNCATE")) {
+            let p = i + 1
+            if (p < n && tok_is_ci(src, toks[p], "TABLE")) {
+                p += 1
+            }
+            if (p < n && tok_is_ci(src, toks[p], "ONLY")) {
+                p += 1
+            }
+            let (name, qual, next_p) = parse_sql_ident(src, toks, p)
+            if (!name.is_empty() && next_p > p) {
+                push_sql_ref(mut refs, name, qual, toks[p].line, current_enclosing)
+                i = next_p
+                continue
+            }
+        }
+
+        // ON <name> for CREATE INDEX / CREATE TRIGGER
+        if (pending_ddl_on && tok_is_ci(src, t, "ON")) {
+            let p = i + 1
+            if (p < n && tok_is_ci(src, toks[p], "ONLY")) {
+                p += 1
+            }
+            let (name, qual, next_p) = parse_sql_ident(src, toks, p)
+            if (!name.is_empty() && next_p > p) {
+                push_sql_ref(mut refs, name, qual, toks[p].line, current_enclosing)
+                pending_ddl_on = false
+                i = next_p
+                continue
+            }
+        }
+
         i += 1
     }
 

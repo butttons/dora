@@ -1,0 +1,349 @@
+namespace dora
+
+pub struct BloodPackage {
+    pub name: str,
+    pub dir: str,
+    pub src_dir: str,
+    pub entry: str,
+}
+
+pub struct BloodResolver {
+    pub root: str,
+    pub packages: Vec<BloodPackage>,
+    pub file_by_path: Map<str, u64>,
+    pub ns_entry_file: Map<str, u64>,
+    pub file_ns: Vec<str>,
+    pub ns_buckets: Map<str, u64>,
+    pub ns_files: Vec<Vec<u64>>,
+}
+
+priv fn bl_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(res)
+}
+
+priv fn bl_extract_field_str(line: str, key: str) -> Option<str> {
+    if (!line.starts_with(key)) {
+        return .None
+    }
+    let rest = line[key.len()..line.len()].trim()
+    if (!rest.starts_with(":")) {
+        return .None
+    }
+    let after = rest[1..rest.len()].trim()
+    let q1 = after.find("\"") catch { NotFound { .. } => return .None }
+    let tail = after[q1 + 1..after.len()].clone()
+    let q2 = tail.find("\"") catch { NotFound { .. } => return .None }
+    .Some(tail[0..q2].clone())
+}
+
+priv fn parse_blood_package(pkg_path: str, dir: str) -> Option<BloodPackage> needs { std.sys.Fs } {
+    let .Some(text) = bl_read_text_opt(pkg_path) else { return .None }
+    let name = ""
+    let src_rel = "src"
+    let entry = ""
+    let in_deps = false
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if (line.is_empty() || line.starts_with("//")) {
+            continue
+        }
+        if (line.starts_with("deps:") || line.starts_with("deps ")) {
+            in_deps = true
+            if (line.contains("]")) {
+                in_deps = false
+            }
+            continue
+        }
+        if (in_deps) {
+            if (line.starts_with("]")) {
+                in_deps = false
+            }
+            continue
+        }
+        if (bl_extract_field_str(line, "name") is .Some(v)) {
+            if (name.is_empty()) {
+                name = v
+            }
+        } else if (bl_extract_field_str(line, "src") is .Some(v)) {
+            if (!v.is_empty()) {
+                src_rel = v
+            }
+        } else if (bl_extract_field_str(line, "entry") is .Some(v)) {
+            entry = v
+        }
+    }
+    if (name.is_empty()) {
+        return .None
+    }
+    .Some(BloodPackage {
+        name: name,
+        dir: dir.clone(),
+        src_dir: join_norm(dir, src_rel),
+        entry: entry,
+    })
+}
+
+priv fn bl_file_namespace(f: FileFacts) -> str {
+    for d in f.defs {
+        if (d.kind == .Module && !d.name.is_empty()) {
+            return d.name.clone()
+        }
+    }
+    ""
+}
+
+priv fn bl_normalize_spec(raw: str) -> str {
+    let s = raw.trim()
+    if (s.ends_with(".*")) {
+        s = s[0..s.len() - 2].clone()
+    }
+    s = s.replace("::", ".")
+    s = s.replace("/", ".")
+    while (s.ends_with(".")) {
+        s = s[0..s.len() - 1].clone()
+    }
+    s
+}
+
+priv fn bl_is_preferred_entry(path: str) -> bool {
+    let base = basename_of(norm_path(path))
+    base == "main.blood" || base == "lib.blood" || base == "mod.blood"
+}
+
+pub fn build_blood_resolver(
+    root: str,
+    files: [FileFacts],
+    file_by_path: Map<str, u64>,
+    abs_paths: [str],
+) -> BloodResolver needs { std.sys.Fs } {
+    let norm_root = norm_path(root)
+    let packages: Vec<BloodPackage> = []
+    let root_pkg = join_norm(norm_root, "package.blood")
+    if (parse_blood_package(root_pkg, norm_root) is .Some(bp)) {
+        packages.push(bp)
+    }
+
+    let file_ns: Vec<str> = Vec.with_capacity(files.len())
+    let ns_buckets: Map<str, u64> = Map.new()
+    let ns_files: Vec<Vec<u64>> = []
+    let ns_entry_file: Map<str, u64> = Map.new()
+
+    for i in 0..files.len() {
+        let f = files[i]
+        if (f.lang != .Blood) {
+            file_ns.push("")
+            continue
+        }
+        let ns = bl_file_namespace(f)
+        if (ns.is_empty()) {
+            let abs_p = abs_paths[i]
+            for pkg in packages {
+                let prefix = if (pkg.src_dir.ends_with("/")) { pkg.src_dir.clone() } else { "${pkg.src_dir}/" }
+                if (abs_p.starts_with(prefix)) {
+                    ns = pkg.name.clone()
+                    break
+                }
+            }
+        }
+        file_ns.push(ns.clone())
+        if (ns.is_empty()) {
+            continue
+        }
+        match (ns_buckets.lookup(ns)) {
+            .Some(bidx) => {
+                ns_files[bidx].push(i)
+            },
+            .None => {
+                let bidx = ns_files.len()
+                ns_files.push([i])
+                ns_buckets.insert(ns.clone(), bidx)
+            },
+        }
+        let is_test = is_test_path(f.path)
+        let is_entry = bl_is_preferred_entry(f.path)
+        match (ns_entry_file.lookup(ns)) {
+            .None => {
+                ns_entry_file.insert(ns, i)
+            },
+            .Some(prev_idx) => {
+                let prev_test = is_test_path(files[prev_idx].path)
+                let prev_entry = bl_is_preferred_entry(files[prev_idx].path)
+                if ((prev_test && !is_test) || (!prev_entry && is_entry && !is_test)) {
+                    ns_entry_file.insert(ns, i)
+                }
+            },
+        }
+    }
+
+    BloodResolver {
+        root: norm_root,
+        packages: packages,
+        file_by_path: file_by_path.clone(),
+        ns_entry_file: ns_entry_file,
+        file_ns: file_ns,
+        ns_buckets: ns_buckets,
+        ns_files: ns_files,
+    }
+}
+
+priv fn try_blood_file(file_by_path: Map<str, u64>, base: str, dotted: str) -> Option<u64> {
+    if (dotted.is_empty()) {
+        return .None
+    }
+    let rel = dotted.replace(".", "/")
+    let direct = join_norm(base, "$rel.blood")
+    if (file_by_path.lookup(direct) is .Some(idx)) {
+        return .Some(idx)
+    }
+    let mod_f = join_norm(base, "$rel/mod.blood")
+    if (file_by_path.lookup(mod_f) is .Some(idx)) {
+        return .Some(idx)
+    }
+    .None
+}
+
+pub fn resolve_blood_import(res: BloodResolver, from_file: str, raw_spec: str) -> ResolveOutcome {
+    let spec = bl_normalize_spec(raw_spec)
+    if (spec.is_empty() || spec == "std" || spec.starts_with("std.")) {
+        return ResolveOutcome { status: .External, target_idx: 0 }
+    }
+    for pkg in res.packages {
+        let pkg_prefix = "${pkg.name}."
+        if (spec == pkg.name) {
+            if (res.ns_entry_file.lookup(pkg.name) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+        }
+        let sub = if (spec.starts_with(pkg_prefix)) {
+            spec[pkg_prefix.len()..spec.len()].clone()
+        } else {
+            spec
+        }
+        if (try_blood_file(res.file_by_path, pkg.src_dir, sub) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        if (try_blood_file(res.file_by_path, pkg.dir, sub) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+    }
+    let from_dir = dir_of(norm_path(from_file))
+    if (try_blood_file(res.file_by_path, from_dir, spec) is .Some(idx)) {
+        return ResolveOutcome { status: .Resolved, target_idx: idx }
+    }
+    if (try_blood_file(res.file_by_path, join_norm(res.root, "src"), spec) is .Some(idx)) {
+        return ResolveOutcome { status: .Resolved, target_idx: idx }
+    }
+    if (try_blood_file(res.file_by_path, res.root, spec) is .Some(idx)) {
+        return ResolveOutcome { status: .Resolved, target_idx: idx }
+    }
+    if (res.ns_entry_file.lookup(spec) is .Some(idx)) {
+        return ResolveOutcome { status: .Resolved, target_idx: idx }
+    }
+    ResolveOutcome { status: .External, target_idx: 0 }
+}
+
+priv fn bl_add_unique_str(mut xs: Vec<str>, val: str) {
+    for x in xs {
+        if (x == val) {
+            return
+        }
+    }
+    xs.push(val.clone())
+}
+
+pub fn emit_blood_namespace_edges(
+    res: BloodResolver,
+    files: [FileFacts],
+    mut edges: Vec<ResolvedEdge>,
+    internal_total: u64,
+    internal_resolved: u64,
+) -> (u64, u64) {
+    let tot = internal_total
+    let res_cnt = internal_resolved
+    res.ns_buckets.for_each { ns, bidx =>
+        let group = res.ns_files[bidx]
+        if (group.len() <= 1) {
+            return
+        }
+        // Build unambiguous exported symbol -> defining file index within this namespace.
+        let sym_owner: Map<str, u64> = Map.new()
+        let sym_ambig: Set<str> = Set.new()
+        for fidx in group {
+            let f = files[fidx]
+            if (is_test_path(f.path)) {
+                continue
+            }
+            for d in f.defs {
+                if (d.kind == .Module || d.kind == .Impl || !d.exported || d.name.is_empty()) {
+                    continue
+                }
+                if (sym_ambig.contains(d.name)) {
+                    continue
+                }
+                match (sym_owner.lookup(d.name)) {
+                    .None => {
+                        sym_owner.insert(d.name.clone(), fidx)
+                    },
+                    .Some(prev) => {
+                        if (prev != fidx) {
+                            let _ = sym_ambig.insert(d.name.clone())
+                        }
+                    },
+                }
+            }
+        }
+        // Emit one reference-backed edge per (caller_file -> target_file) pair.
+        for fidx in group {
+            let f = files[fidx]
+            let target_buckets: Map<u64, u64> = Map.new()
+            let target_names: Vec<Vec<str>> = []
+            let target_lines: Vec<u64> = []
+            let target_ids: Vec<u64> = []
+            for rf in f.refs {
+                if (!rf.qualifier.is_empty() || rf.name.is_empty()) {
+                    continue
+                }
+                if (sym_ambig.contains(rf.name)) {
+                    continue
+                }
+                let .Some(owner) = sym_owner.lookup(rf.name) else { continue }
+                if (owner == fidx) {
+                    continue
+                }
+                match (target_buckets.lookup(owner)) {
+                    .Some(tb) => {
+                        bl_add_unique_str(mut target_names[tb], rf.name)
+                    },
+                    .None => {
+                        let tb = target_ids.len()
+                        target_ids.push(owner)
+                        target_lines.push(rf.line)
+                        target_names.push([rf.name.clone()])
+                        target_buckets.insert(owner, tb)
+                    },
+                }
+            }
+            for k in 0..target_ids.len() {
+                let to_idx = target_ids[k]
+                let taken = std.mem.replace(mut target_names[k], [])
+                edges.push(ResolvedEdge {
+                    from_idx: fidx,
+                    to_idx: to_idx,
+                    specifier: "ns:$ns",
+                    names: taken,
+                    is_reexport: false,
+                    is_star: false,
+                    is_mod_decl: false,
+                    line: target_lines[k],
+                })
+                tot += 1
+                res_cnt += 1
+            }
+        }
+    }
+    (tot, res_cnt)
+}

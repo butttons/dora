@@ -1,6 +1,6 @@
 # dora v3
 
-Fast, zero-config codebase graph & query CLI written in Blood (`0.0.19+`). Ships as a standalone ~1.9 MB binary with 10 built-in languages, monorepo import resolvers (TypeScript/JavaScript, Rust, Go, Python), and an atomic binary cache under `~/.cache/dora`.
+Fast, zero-config codebase graph & query CLI written in Blood (`0.0.19+`). Ships as a standalone ~2 MB binary with 10 built-in languages, full import resolvers across all 10 languages (TypeScript/JavaScript, Rust, Go, Python, Kotlin, Swift, Blood, Astro, SQL, Markdown/MDX), and an atomic binary cache under `~/.cache/dora`.
 
 No SCIP indexer, no tree-sitter WASM, no SQLite, no `init`/`index`, no per-repo `.dora/` database.
 
@@ -79,16 +79,16 @@ Errors are written to stderr as `{"error":"..."}` with exit code `1`.
 
 10 built-in extractors plus a generic file fallback (tracking LOC, SLOC, and size):
 
-- **TypeScript / JavaScript** (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) — workspace/tsconfig/jsconfig resolver
-- **Rust** (`.rs`) — `Cargo.toml` workspace resolver
-- **Go** (`.go`) — `go.mod` resolver
-- **Python** (`.py`) — `pyproject.toml` resolver
-- **Swift** (`.swift`)
-- **Kotlin** (`.kt`, `.kts`)
-- **Blood** (`.blood`)
-- **Astro** (`.astro`)
-- **SQL** (`.sql`)
-- **Markdown** (`.md`, `.mdx`)
+- **TypeScript / JavaScript** (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) — workspace/`tsconfig`/`jsconfig` resolver
+- **Rust** (`.rs`) — `Cargo.toml` workspace/crate/module resolver
+- **Go** (`.go`) — `go.mod`/`go.work` resolver
+- **Python** (`.py`) — `pyproject.toml` & relative/re-export resolver
+- **Swift** (`.swift`) — `Package.swift` & `Sources/`/`Tests/` target resolver
+- **Kotlin** (`.kt`, `.kts`) — Gradle/Maven & package/symbol resolver
+- **Blood** (`.blood`) — `package.blood` & namespace/import resolver
+- **Astro** (`.astro`) — frontmatter/script/component & workspace globstar resolver
+- **SQL** (`.sql`) — psql `\i`/`\ir` & cross-file table/view/function reference resolver
+- **Markdown** (`.md`, `.mdx`) — relative/root/wikilink & MDX import resolver
 
 ## Agent Setup
 

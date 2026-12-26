@@ -1,5 +1,276 @@
 namespace dora
 
+priv fn md_is_external(url: str) -> bool {
+    url.starts_with("http://") ||
+    url.starts_with("https://") ||
+    url.starts_with("mailto:") ||
+    url.starts_with("tel:") ||
+    url.starts_with("data:") ||
+    url.starts_with("javascript:") ||
+    url.starts_with("#")
+}
+
+priv fn md_is_image_ext(url: str) -> bool {
+    let base = strip_query_hash(url)
+    base.ends_with(".png") ||
+    base.ends_with(".jpg") ||
+    base.ends_with(".jpeg") ||
+    base.ends_with(".gif") ||
+    base.ends_with(".svg") ||
+    base.ends_with(".webp") ||
+    base.ends_with(".avif") ||
+    base.ends_with(".ico") ||
+    base.ends_with(".woff") ||
+    base.ends_with(".woff2") ||
+    base.ends_with(".ttf")
+}
+
+priv fn md_unquote(s: str) -> str {
+    let t = s.trim()
+    let n = t.len()
+    if (n >= 2) {
+        let first = t.byte(0)
+        let last = t.byte(n - 1)
+        if ((first == 34 && last == 34) || (first == 39 && last == 39)) {
+            return t[1..(n - 1)].trim()
+        }
+    }
+    t
+}
+
+priv fn md_push_link(mut imports: Vec<ImportEntry>, url: str, line: u64, is_mdx_import: bool) {
+    let cleaned = url.trim()
+    if (cleaned.is_empty() || md_is_external(cleaned)) {
+        return
+    }
+    if (!is_mdx_import && md_is_image_ext(cleaned)) {
+        return
+    }
+    imports.push(ImportEntry {
+        specifier: cleaned,
+        names: [],
+        is_reexport: false,
+        is_star: false,
+        is_type_only: false,
+        is_mod_decl: is_mdx_import,
+        line: line,
+    })
+}
+
+priv fn md_parse_fence(trimmed: str) -> (u8, u64) {
+    let n = trimmed.len()
+    if (n < 3) {
+        return (0, 0)
+    }
+    let ch = trimmed.byte(0)
+    if (ch != 96 && ch != 126) {
+        return (0, 0)
+    }
+    let count: u64 = 0
+    while (count < n && trimmed.byte(count) == ch) {
+        count += 1
+    }
+    if (count < 3) {
+        return (0, 0)
+    }
+    (ch, count)
+}
+
+priv fn md_is_image_link_at(ln_str: str, close_bracket: u64) -> bool {
+    let depth: u64 = 1
+    let j = close_bracket
+    while (j > 0) {
+        j -= 1
+        let b = ln_str.byte(j)
+        if (b == 93) {
+            depth += 1
+        } else if (b == 91) {
+            depth -= 1
+            if (depth == 0) {
+                if (j > 0 && ln_str.byte(j - 1) == 33) {
+                    return true
+                }
+                return false
+            }
+        }
+    }
+    false
+}
+
+priv fn md_extract_ref_def(trimmed: str, mut imports: Vec<ImportEntry>, line: u64) -> bool {
+    let n = trimmed.len()
+    if (n < 5 || trimmed.byte(0) != 91) {
+        return false
+    }
+    let close_idx: u64 = 0
+    let j: u64 = 1
+    while (j < n) {
+        if (trimmed.byte(j) == 93) {
+            close_idx = j
+            break
+        }
+        j += 1
+    }
+    if (close_idx == 0 || close_idx + 2 >= n || trimmed.byte(close_idx + 1) != 58) {
+        return false
+    }
+    let rest = trimmed[(close_idx + 2)..n].trim()
+    if (rest.is_empty()) {
+        return false
+    }
+    let url_start: u64 = 0
+    let rl = rest.len()
+    if (rest.byte(0) == 60) {
+        // Angle-bracketed destination: [id]: <./path with spaces.md>
+        url_start = 1
+        let q: u64 = 1
+        while (q < rl && rest.byte(q) != 62) {
+            q += 1
+        }
+        if (q > url_start && q < rl) {
+            md_push_link(mut imports, rest[url_start..q], line, false)
+            return true
+        }
+        return false
+    }
+    let q: u64 = 0
+    while (q < rl && rest.byte(q) != 32 && rest.byte(q) != 9) {
+        q += 1
+    }
+    if (q > 0) {
+        md_push_link(mut imports, rest[0..q], line, false)
+        return true
+    }
+    false
+}
+
+priv fn md_extract_mdx_import(trimmed: str, mut imports: Vec<ImportEntry>, line: u64) -> bool {
+    let is_import = trimmed.starts_with("import ")
+    let is_export = trimmed.starts_with("export ")
+    if (!is_import && !is_export) {
+        return false
+    }
+    let n = trimmed.len()
+    // Find quoted specifier after "from " or directly after "import " (side-effect import)
+    let search_start: u64 = 0
+    let from_pos_opt: Option<u64> = try { trimmed.find(" from ")? }
+    match (from_pos_opt) {
+        .Some(fp) => { search_start = fp + 6 },
+        .None => {
+            if (!is_import) {
+                return false
+            }
+            search_start = 7
+        },
+    }
+    let p = search_start
+    while (p < n && (trimmed.byte(p) == 32 || trimmed.byte(p) == 9)) {
+        p += 1
+    }
+    if (p >= n) {
+        return false
+    }
+    let quote = trimmed.byte(p)
+    if (quote != 34 && quote != 39) {
+        return false
+    }
+    let q = p + 1
+    while (q < n && trimmed.byte(q) != quote) {
+        q += 1
+    }
+    if (q > p + 1 && q < n) {
+        let spec = trimmed[(p + 1)..q].trim()
+        if (!spec.is_empty() && !md_is_external(spec)) {
+            md_push_link(mut imports, spec, line, true)
+            return true
+        }
+    }
+    false
+}
+
+priv fn md_extract_inline_links_and_wikilinks(ln_str: str, mut imports: Vec<ImportEntry>, line: u64) {
+    let l = ln_str.len()
+    let p: u64 = 0
+    while (p < l) {
+        let b = ln_str.byte(p)
+        // Skip inline code spans `...`
+        if (b == 96) {
+            let tick_end = p + 1
+            while (tick_end < l && ln_str.byte(tick_end) == 96) {
+                tick_end += 1
+            }
+            let tick_len = tick_end - p
+            let k = tick_end
+            let closed = false
+            while (k + tick_len <= l) {
+                if (ln_str.byte(k) == 96) {
+                    let run_end = k + 1
+                    while (run_end < l && ln_str.byte(run_end) == 96) {
+                        run_end += 1
+                    }
+                    if (run_end - k == tick_len) {
+                        p = run_end
+                        closed = true
+                        break
+                    }
+                    k = run_end
+                } else {
+                    k += 1
+                }
+            }
+            if (!closed) {
+                p = tick_end
+            }
+            continue
+        }
+        // Wikilink: [[target]] or [[target|label]] or [[target#anchor]]
+        if (b == 91 && p + 1 < l && ln_str.byte(p + 1) == 91) {
+            let w_start = p + 2
+            let q = w_start
+            while (q + 1 < l && !(ln_str.byte(q) == 93 && ln_str.byte(q + 1) == 93)) {
+                q += 1
+            }
+            if (q > w_start && q + 1 < l && ln_str.byte(q) == 93 && ln_str.byte(q + 1) == 93) {
+                let raw = ln_str[w_start..q].trim()
+                let pipe_opt: Option<u64> = try { raw.find("|")? }
+                let target = match (pipe_opt) {
+                    .Some(pi) => raw[0..pi].trim(),
+                    .None => raw,
+                }
+                if (!target.is_empty() && !target.starts_with("#")) {
+                    md_push_link(mut imports, target, line, false)
+                }
+                p = q + 2
+                continue
+            }
+        }
+        // Inline markdown link: [text](url) or [text](url "title")
+        if (b == 93 && p + 1 < l && ln_str.byte(p + 1) == 40) {
+            let url_start = p + 2
+            let q = url_start
+            while (q < l && ln_str.byte(q) != 41 && ln_str.byte(q) != 32 && ln_str.byte(q) != 9) {
+                q += 1
+            }
+            let r = q
+            // Allow optional title after whitespace before closing ')'
+            if (r < l && (ln_str.byte(r) == 32 || ln_str.byte(r) == 9)) {
+                while (r < l && ln_str.byte(r) != 41) {
+                    r += 1
+                }
+            }
+            if (q > url_start && r < l && ln_str.byte(r) == 41) {
+                if (!md_is_image_link_at(ln_str, p)) {
+                    let url = ln_str[url_start..q].trim()
+                    md_push_link(mut imports, url, line, false)
+                }
+                p = r + 1
+                continue
+            }
+        }
+        p += 1
+    }
+}
+
 pub fn extract_markdown(src: str) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
     let defs: Vec<SymbolDef> = []
     let imports: Vec<ImportEntry> = []
@@ -8,6 +279,10 @@ pub fn extract_markdown(src: str) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefS
     let i: u64 = 0
     let line: u64 = 1
     let in_fence = false
+    let fence_char: u8 = 0
+    let fence_len: u64 = 0
+    let in_frontmatter = false
+    let checked_frontmatter = false
 
     while (i < n) {
         let line_start = i
@@ -18,8 +293,53 @@ pub fn extract_markdown(src: str) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefS
         let ln_str = src[line_start..line_end].clone()
         let trimmed = ln_str.trim()
 
-        if (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
-            in_fence = !in_fence
+        if (!checked_frontmatter) {
+            checked_frontmatter = true
+            if (trimmed == "---") {
+                in_frontmatter = true
+                if (i < n && src.byte(i) == 13) { i += 1 }
+                if (i < n && src.byte(i) == 10) { i += 1 }
+                line += 1
+                continue
+            }
+        }
+
+        if (in_frontmatter) {
+            if (trimmed == "---" || trimmed == "...") {
+                in_frontmatter = false
+            } else if (trimmed.starts_with("title:")) {
+                let raw_title = md_unquote(trimmed[6..trimmed.len()])
+                if (!raw_title.is_empty()) {
+                    defs.push(SymbolDef {
+                        name: raw_title,
+                        kind: .Heading,
+                        exported: true,
+                        start_line: line,
+                        end_line: line,
+                        signature: trimmed,
+                        enclosing: "",
+                        complexity: 1,
+                        param_count: 0,
+                    })
+                }
+            }
+            if (i < n && src.byte(i) == 13) { i += 1 }
+            if (i < n && src.byte(i) == 10) { i += 1 }
+            line += 1
+            continue
+        }
+
+        let (fch, flen) = md_parse_fence(trimmed)
+        if (flen >= 3) {
+            if (!in_fence) {
+                in_fence = true
+                fence_char = fch
+                fence_len = flen
+            } else if (fch == fence_char && flen >= fence_len && trimmed[flen..trimmed.len()].trim().is_empty()) {
+                in_fence = false
+                fence_char = 0
+                fence_len = 0
+            }
         } else if (!in_fence) {
             if (trimmed.starts_with("#")) {
                 let hashes: u64 = 0
@@ -42,35 +362,10 @@ pub fn extract_markdown(src: str) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefS
                         })
                     }
                 }
-            }
-            let p: u64 = 0
-            let l = ln_str.len()
-            while (p + 3 < l) {
-                if (ln_str.byte(p) == 93 && ln_str.byte(p + 1) == 40) {
-                    let url_start = p + 2
-                    let q = url_start
-                    while (q < l && ln_str.byte(q) != 41 && ln_str.byte(q) != 32) {
-                        q += 1
-                    }
-                    if (q > url_start && q < l && ln_str.byte(q) == 41) {
-                        let url = ln_str[url_start..q].trim()
-                        let is_external = url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") || url.starts_with("#")
-                        if (!url.is_empty() && !is_external) {
-                            imports.push(ImportEntry {
-                                specifier: url,
-                                names: [],
-                                is_reexport: false,
-                                is_star: false,
-                                is_type_only: false,
-                                is_mod_decl: false,
-                                line: line,
-                            })
-                        }
-                        p = q + 1
-                        continue
-                    }
+            } else if (!md_extract_mdx_import(trimmed, mut imports, line)) {
+                if (!md_extract_ref_def(trimmed, mut imports, line)) {
+                    md_extract_inline_links_and_wikilinks(ln_str, mut imports, line)
                 }
-                p += 1
             }
         }
 

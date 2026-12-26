@@ -1,0 +1,402 @@
+namespace dora
+
+pub struct KotlinModule {
+    pub name: str,
+    pub dir: str,
+}
+
+pub struct KotlinResolver {
+    pub root: str,
+    pub modules: Vec<KotlinModule>,
+    pub pkg_sym_to_files: Map<str, Vec<u64>>,
+    pub pkg_to_files: Map<str, Vec<u64>>,
+    pub file_mod: Vec<Option<u64>>,
+    pub file_is_test: Vec<bool>,
+}
+
+pub struct KotlinResolveMatch {
+    pub target_idx: u64,
+    pub matched_symbol: str,
+}
+
+priv fn kt_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(res)
+}
+
+priv fn kt_is_test_path(path: str) -> bool {
+    let p = norm_path(path)
+    p.contains("/src/test/") ||
+    p.starts_with("src/test/") ||
+    p.contains("/src/commonTest/") ||
+    p.starts_with("src/commonTest/") ||
+    p.contains("/src/jvmTest/") ||
+    p.starts_with("src/jvmTest/") ||
+    p.contains("/src/androidTest/") ||
+    p.starts_with("src/androidTest/") ||
+    p.contains("/test/") ||
+    p.starts_with("test/") ||
+    p.contains("/tests/") ||
+    p.starts_with("tests/")
+}
+
+priv fn parse_gradle_quoted_args(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = raw.len()
+    let i: u64 = 0
+    while (i < n) {
+        let b = raw.byte(i)
+        if (b == '"' || b == '\'') {
+            let quote = b
+            let start = i + 1
+            let j = start
+            while (j < n && raw.byte(j) != quote) {
+                j += 1
+            }
+            if (j > start) {
+                let item = raw[start..j].trim()
+                if (!item.is_empty()) {
+                    out.push(item)
+                }
+            }
+            i = j + 1
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn parse_gradle_includes(settings_path: str, root: str) -> Vec<KotlinModule> needs { std.sys.Fs } {
+    let out: Vec<KotlinModule> = []
+    let .Some(text) = kt_read_text_opt(settings_path) else { return out }
+    let in_include = false
+    for raw_line in text.lines() {
+        let line = raw_line.trim()
+        if (line.is_empty() || line.starts_with("//") || line.starts_with("/*") || line.starts_with("*")) {
+            continue
+        }
+        let is_inc_start = line.starts_with("include(") || line.starts_with("include (") ||
+            line.starts_with("include ") || line.starts_with("include\"") || line.starts_with("include'")
+        if (is_inc_start) {
+            in_include = true
+        }
+        if (!in_include) {
+            continue
+        }
+        let args = parse_gradle_quoted_args(line)
+        for mod_spec in args {
+            let clean = if (mod_spec.starts_with(":")) {
+                mod_spec[1..mod_spec.len()].clone()
+            } else {
+                mod_spec.clone()
+            }
+            if (clean.is_empty()) {
+                continue
+            }
+            let rel_dir = clean.replace(":", "/")
+            let mod_dir = join_norm(root, rel_dir)
+            let mod_name = if (mod_spec.starts_with(":")) { mod_spec.clone() } else { ":$mod_spec" }
+            out.push(KotlinModule {
+                name: mod_name,
+                dir: mod_dir,
+            })
+        }
+        if (line.contains(")") || (!line.contains("(") && !line.ends_with(","))) {
+            in_include = false
+        }
+    }
+    out
+}
+
+priv fn kt_has_build_manifest(dir: str) -> bool needs { std.sys.Fs } {
+    fs_exists(join_norm(dir, "build.gradle.kts")) ||
+    fs_exists(join_norm(dir, "build.gradle")) ||
+    fs_exists(join_norm(dir, "pom.xml"))
+}
+
+priv fn find_kt_module_for_path(mod_prefixes: [str], file_path: str) -> Option<u64> {
+    let best_idx: u64 = 0
+    let best_len: u64 = 0
+    let found = false
+    for i in 0..mod_prefixes.len() {
+        let prefix = mod_prefixes[i]
+        if (file_path.starts_with(prefix) && prefix.len() >= best_len) {
+            best_idx = i
+            best_len = prefix.len()
+            found = true
+        }
+    }
+    if (found) { .Some(best_idx) } else { .None }
+}
+
+priv fn kt_file_package(f: FileFacts) -> str {
+    for d in f.defs {
+        if (d.kind == .Module && d.enclosing.is_empty()) {
+            return d.name.clone()
+        }
+    }
+    ""
+}
+
+priv fn push_bucket_u64(mut buckets: Map<str, u64>, mut lists: Vec<Vec<u64>>, key: str, val: u64) {
+    match (buckets.lookup(key)) {
+        .Some(bidx) => {
+            lists[bidx].push(val)
+        },
+        .None => {
+            let bidx = lists.len()
+            lists.push([val])
+            buckets.insert(key.clone(), bidx)
+        },
+    }
+}
+
+priv fn finalize_u64_buckets(buckets: Map<str, u64>, mut lists: Vec<Vec<u64>>) -> Map<str, Vec<u64>> {
+    let out: Map<str, Vec<u64>> = Map.new()
+    buckets.for_each { k, bidx =>
+        let taken = std.mem.replace(mut lists[bidx], [])
+        out.insert(k.clone(), taken)
+    }
+    out
+}
+
+pub fn build_kotlin_resolver(root: str, files: [FileFacts], abs_paths: [str]) -> KotlinResolver needs { std.sys.Fs } {
+    let norm_root = norm_path(root)
+    let modules: Vec<KotlinModule> = []
+    let seen_dirs: Set<str> = Set.new()
+
+    let settings_kts = join_norm(norm_root, "settings.gradle.kts")
+    let settings_groovy = join_norm(norm_root, "settings.gradle")
+    let parsed_mods = if (fs_exists(settings_kts)) {
+        parse_gradle_includes(settings_kts, norm_root)
+    } else if (fs_exists(settings_groovy)) {
+        parse_gradle_includes(settings_groovy, norm_root)
+    } else {
+        []
+    }
+    for m in parsed_mods {
+        if (seen_dirs.insert(m.dir.clone())) {
+            modules.push(KotlinModule {
+                name: m.name.clone(),
+                dir: m.dir.clone(),
+            })
+        }
+    }
+
+    if (kt_has_build_manifest(norm_root) && seen_dirs.insert(norm_root.clone())) {
+        let root_name = basename_of(norm_root)
+        modules.push(KotlinModule {
+            name: if (root_name.is_empty()) { ":" } else { root_name },
+            dir: norm_root.clone(),
+        })
+    }
+
+    let mod_prefixes: Vec<str> = Vec.with_capacity(modules.len())
+    for m in modules {
+        if (m.dir.ends_with("/")) {
+            mod_prefixes.push(m.dir.clone())
+        } else {
+            mod_prefixes.push("${m.dir}/")
+        }
+    }
+
+    let n = files.len()
+    let pkg_sym_buckets: Map<str, u64> = Map.new()
+    let pkg_sym_lists: Vec<Vec<u64>> = []
+    let pkg_buckets: Map<str, u64> = Map.new()
+    let pkg_lists: Vec<Vec<u64>> = []
+    let file_mod: Vec<Option<u64>> = Vec.with_capacity(n)
+    let file_is_test: Vec<bool> = Vec.with_capacity(n)
+
+    for i in 0..n {
+        let f = files[i]
+        let is_test = kt_is_test_path(f.path)
+        file_is_test.push(is_test)
+        if (f.lang != .Kotlin) {
+            file_mod.push(.None)
+            continue
+        }
+        file_mod.push(find_kt_module_for_path(mod_prefixes, abs_paths[i]))
+
+        let pkg = kt_file_package(f)
+        if (!pkg.is_empty()) {
+            push_bucket_u64(mut pkg_buckets, mut pkg_lists, pkg, i)
+        }
+
+        let seen_syms: Set<str> = Set.new()
+        for d in f.defs {
+            if (d.kind == .Module || !d.enclosing.is_empty() || d.name.is_empty()) {
+                continue
+            }
+            if (seen_syms.insert(d.name.clone())) {
+                let key = "${pkg}:${d.name}"
+                push_bucket_u64(mut pkg_sym_buckets, mut pkg_sym_lists, key, i)
+            }
+        }
+    }
+
+    KotlinResolver {
+        root: norm_root,
+        modules: modules,
+        pkg_sym_to_files: finalize_u64_buckets(pkg_sym_buckets, mut pkg_sym_lists),
+        pkg_to_files: finalize_u64_buckets(pkg_buckets, mut pkg_lists),
+        file_mod: file_mod,
+        file_is_test: file_is_test,
+    }
+}
+
+priv fn pick_best_kt_candidate(
+    res: KotlinResolver,
+    from_idx: u64,
+    candidates: [u64],
+    skip_self: bool,
+) -> Option<u64> {
+    let from_mod = res.file_mod[from_idx]
+    let from_test = res.file_is_test[from_idx]
+    let best: Option<u64> = .None
+    let best_score: u64 = 0
+    for c in candidates {
+        if (skip_self && c == from_idx) {
+            continue
+        }
+        let score: u64 = 1
+        if (c != from_idx) {
+            score += 1
+        }
+        if (!from_test && !res.file_is_test[c]) {
+            score += 4
+        } else if (from_test && res.file_is_test[c]) {
+            score += 2
+        }
+        if (from_mod is .Some(fm)) {
+            if (res.file_mod[c] is .Some(cm)) {
+                if (fm == cm) {
+                    score += 8
+                }
+            }
+        }
+        if (score > best_score) {
+            best_score = score
+            best = .Some(c)
+        }
+    }
+    best
+}
+
+priv fn file_defines_any_ref(f: FileFacts, ref_names: Set<str>) -> bool {
+    for d in f.defs {
+        if (d.kind == .Module || !d.enclosing.is_empty()) {
+            continue
+        }
+        if (ref_names.contains(d.name)) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn resolve_kotlin_import_with_refs(
+    res: KotlinResolver,
+    files: [FileFacts],
+    from_idx: u64,
+    raw_spec: str,
+    is_star: bool,
+    ref_names: Set<str>,
+) -> Vec<KotlinResolveMatch> {
+    let spec = raw_spec.trim()
+    let out: Vec<KotlinResolveMatch> = []
+    if (spec.is_empty()) {
+        return out
+    }
+
+    if (is_star || spec.ends_with(".*")) {
+        let pkg = if (spec.ends_with(".*")) {
+            spec[0..spec.len() - 2].clone()
+        } else {
+            spec.clone()
+        }
+        let .Some(candidates) = res.pkg_to_files.lookup(pkg) else {
+            return out
+        }
+        let from_test = res.file_is_test[from_idx]
+        if (!ref_names.is_empty()) {
+            for c in candidates {
+                if (c == from_idx) {
+                    continue
+                }
+                if (!from_test && res.file_is_test[c]) {
+                    continue
+                }
+                if (file_defines_any_ref(files[c], ref_names)) {
+                    out.push(KotlinResolveMatch {
+                        target_idx: c,
+                        matched_symbol: "",
+                    })
+                }
+            }
+        }
+        if (!out.is_empty()) {
+            return out
+        }
+        if (pick_best_kt_candidate(res, from_idx, candidates, true) is .Some(best)) {
+            out.push(KotlinResolveMatch {
+                target_idx: best,
+                matched_symbol: "",
+            })
+        }
+        return out
+    }
+
+    let end = spec.len()
+    let cur_end = end
+    loop {
+        let dot_pos = cur_end
+        let found_dot = false
+        while (dot_pos > 0) {
+            dot_pos -= 1
+            if (spec.byte(dot_pos) == 46) {
+                found_dot = true
+                break
+            }
+        }
+        let pkg = if (found_dot) { spec[0..dot_pos] } else { "" }
+        let sym_start = if (found_dot) { dot_pos + 1 } else { 0 }
+        let sym = spec[sym_start..cur_end]
+        let key = "${pkg}:${sym}"
+        if (res.pkg_sym_to_files.lookup(key) is .Some(candidates)) {
+            if (pick_best_kt_candidate(res, from_idx, candidates, false) is .Some(best)) {
+                out.push(KotlinResolveMatch {
+                    target_idx: best,
+                    matched_symbol: sym.clone(),
+                })
+                return out
+            }
+        }
+        if (!found_dot) {
+            break
+        }
+        cur_end = dot_pos
+    }
+
+    out
+}
+
+pub fn resolve_kotlin_import(
+    res: KotlinResolver,
+    files: [FileFacts],
+    from_idx: u64,
+    raw_spec: str,
+    is_star: bool,
+) -> Vec<KotlinResolveMatch> {
+    let ref_names: Set<str> = Set.new()
+    if (is_star || raw_spec.trim().ends_with(".*")) {
+        for rf in files[from_idx].refs {
+            let _ = ref_names.insert(rf.name.clone())
+        }
+    }
+    resolve_kotlin_import_with_refs(res, files, from_idx, raw_spec, is_star, ref_names)
+}

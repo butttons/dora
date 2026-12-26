@@ -48,7 +48,42 @@ pub struct ResolveOutcome {
     pub target_idx: u64,
 }
 
+priv fn is_already_norm(raw: str) -> bool {
+    let n = raw.len()
+    if (n == 0) {
+        return false
+    }
+    if (n == 1) {
+        return raw.byte(0) == 47 || raw.byte(0) == 46 || true
+    }
+    if (raw.byte(n - 1) == 47) {
+        return false
+    }
+    let seg_start: u64 = if (raw.byte(0) == 47) { 1 } else { 0 }
+    let i = seg_start
+    while (i <= n) {
+        if (i == n || raw.byte(i) == 47) {
+            let seg_len = i - seg_start
+            if (seg_len == 0) {
+                return false
+            }
+            if (seg_len == 1 && raw.byte(seg_start) == 46) {
+                return false
+            }
+            if (seg_len == 2 && raw.byte(seg_start) == 46 && raw.byte(seg_start + 1) == 46) {
+                return false
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    true
+}
+
 pub fn norm_path(raw: str) -> str {
+    if (is_already_norm(raw)) {
+        return raw.clone()
+    }
     let is_abs = raw.starts_with("/")
     let parts = raw.split("/")
     let stack: Vec<str> = []
@@ -375,7 +410,31 @@ priv fn expand_workspace_dirs(root: str, globs: [str]) -> Vec<str> needs { std.s
         for part in parts {
             let next_dirs: Vec<str> = []
             for cd in cur_dirs {
-                if (part == "*") {
+                if (part == "**") {
+                    let queue: Vec<str> = [cd.clone()]
+                    let visited: Set<str> = Set.new()
+                    let _ = visited.insert(cd.clone())
+                    let q_idx: u64 = 0
+                    while (q_idx < queue.len()) {
+                        let cur = queue[q_idx].clone()
+                        q_idx += 1
+                        next_dirs.push(cur.clone())
+                        let entries = std.sys.Fs.list(cur) catch {
+                            std.sys.IoError { .. } => continue,
+                        }
+                        for ent in entries {
+                            if (ent.name.starts_with(".") || ent.name == "node_modules" || ent.name == "dist" || ent.name == "build" || ent.name == "target") {
+                                continue
+                            }
+                            if (ent.kind == .Dir) {
+                                let child = join_norm(cur, ent.name)
+                                if (visited.insert(child.clone())) {
+                                    queue.push(child)
+                                }
+                            }
+                        }
+                    }
+                } else if (part == "*") {
                     let entries = std.sys.Fs.list(cd) catch {
                         std.sys.IoError { .. } => continue,
                     }
@@ -681,7 +740,7 @@ priv fn try_ts_candidate(file_by_path: Map<str, u64>, base: str) -> Option<u64> 
             return .Some(idx)
         }
     }
-    let index_list = ["/index.ts", "/index.tsx", "/index.mts", "/index.js", "/index.jsx", "/index.mjs", "/index.d.ts"]
+    let index_list = ["/index.ts", "/index.tsx", "/index.mts", "/index.js", "/index.jsx", "/index.mjs", "/index.astro", "/index.d.ts"]
     for ix in index_list {
         if (try_exact_file(file_by_path, "$base$ix") is .Some(idx)) {
             return .Some(idx)
@@ -822,7 +881,7 @@ priv fn is_non_code_asset(spec: str) -> bool {
     spec.ends_with(".less") || spec.ends_with(".svg") || spec.ends_with(".png") ||
     spec.ends_with(".jpg") || spec.ends_with(".jpeg") || spec.ends_with(".webp") ||
     spec.ends_with(".gif") || spec.ends_with(".woff") || spec.ends_with(".woff2") ||
-    spec.ends_with(".ttf") || spec.ends_with(".json") || spec.ends_with(".wasm") ||
+    spec.ends_with(".ttf") || spec.ends_with(".json") || spec.ends_with(".jsonc") || spec.ends_with(".wasm") ||
     spec.ends_with(".txt") || spec.ends_with(".md") || spec.ends_with(".mdx") ||
     spec.ends_with(".sql") || spec.ends_with(".html") || spec.ends_with(".yaml") ||
     spec.ends_with(".yml")
@@ -833,7 +892,7 @@ pub fn resolve_ts_import(res: TsResolver, from_file: str, raw_spec: str) -> Reso
     if (spec.is_empty()) {
         return ResolveOutcome { status: .External, target_idx: 0 }
     }
-    if (spec.starts_with("node:") || spec.starts_with("cloudflare:") || spec.starts_with("bun:") || spec.starts_with("virtual:") || spec.starts_with("http://") || spec.starts_with("https://") || spec.starts_with("data:")) {
+    if (spec.starts_with("node:") || spec.starts_with("cloudflare:") || spec.starts_with("bun:") || spec.starts_with("astro:") || spec.starts_with("virtual:") || spec.starts_with("http://") || spec.starts_with("https://") || spec.starts_with("data:")) {
         return ResolveOutcome { status: .External, target_idx: 0 }
     }
     let from_dir = dir_of(norm_path(from_file))
@@ -906,15 +965,6 @@ pub fn resolve_ts_import(res: TsResolver, from_file: str, raw_spec: str) -> Reso
             }
         }
         return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
-    }
-    if (spec.starts_with("@")) {
-        let slash = spec.find("/") catch { NotFound { .. } => 0 }
-        if (slash > 1) {
-            let scope = spec[0..slash].clone()
-            if (res.pkg_scopes.contains(scope)) {
-                return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
-            }
-        }
     }
     ResolveOutcome { status: .External, target_idx: 0 }
 }

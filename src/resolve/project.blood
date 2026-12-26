@@ -47,26 +47,71 @@ pub fn resolve_project(root: str, files: [FileFacts]) -> ResolvedProject needs {
     let norm_root = norm_path(root)
     let file_by_path: Map<str, u64> = Map.new()
     let abs_paths: Vec<str> = Vec.with_capacity(files.len())
+    let has_js = false
+    let has_rust = false
+    let has_go = false
+    let has_py = false
+    let has_kt = false
+    let has_swift = false
+    let has_blood = false
+    let has_sql = false
+    let has_md = false
     for i in 0..files.len() {
         let p = file_abs_path(norm_root, files[i].path)
         file_by_path.insert(p.clone(), i)
         abs_paths.push(p)
+        let lang = files[i].lang
+        if (is_js_family(lang)) { has_js = true }
+        else if (lang == .Rust) { has_rust = true }
+        else if (lang == .Go) { has_go = true }
+        else if (lang == .Python) { has_py = true }
+        else if (lang == .Kotlin) { has_kt = true }
+        else if (lang == .Swift) { has_swift = true }
+        else if (lang == .Blood) { has_blood = true }
+        else if (lang == .Sql) { has_sql = true }
+        else if (lang == .Markdown) { has_md = true }
     }
 
-    let ts_res = build_ts_resolver(norm_root, files, file_by_path)
-    let rust_res = build_rust_resolver(norm_root, file_by_path)
-    let go_res = build_go_resolver(norm_root, files)
-    let py_res = build_py_resolver(norm_root, file_by_path)
+    let ts_res_opt: Option<TsResolver> = if (has_js || has_md) { .Some(build_ts_resolver(norm_root, files, file_by_path)) } else { .None }
+    let rust_res_opt: Option<RustResolver> = if (has_rust) { .Some(build_rust_resolver(norm_root, file_by_path, files)) } else { .None }
+    let go_res_opt: Option<GoResolver> = if (has_go) { .Some(build_go_resolver(norm_root, files)) } else { .None }
+    let py_res_opt: Option<PyResolver> = if (has_py) { .Some(build_py_resolver(norm_root, file_by_path, abs_paths)) } else { .None }
+    let kt_res_opt: Option<KotlinResolver> = if (has_kt) { .Some(build_kotlin_resolver(norm_root, files, abs_paths)) } else { .None }
+    let swift_res_opt: Option<SwiftResolver> = if (has_swift) { .Some(build_swift_resolver(norm_root, files, abs_paths)) } else { .None }
+    let blood_res_opt: Option<BloodResolver> = if (has_blood) { .Some(build_blood_resolver(norm_root, files, file_by_path, abs_paths)) } else { .None }
+    let sql_res_opt: Option<SqlResolver> = if (has_sql) { .Some(build_sql_resolver(norm_root, file_by_path)) } else { .None }
+    let md_res_opt: Option<MdResolver> = if (has_md) { .Some(build_md_resolver(norm_root, files)) } else { .None }
 
     let workspace_packages: Vec<str> = []
-    for p in ts_res.packages {
-        workspace_packages.push(p.name.clone())
+    if (ts_res_opt is .Some(ts_res)) {
+        for p in ts_res.packages {
+            workspace_packages.push(p.name.clone())
+        }
     }
-    for c in rust_res.crates {
-        workspace_packages.push(c.name.clone())
+    if (rust_res_opt is .Some(rust_res)) {
+        for c in rust_res.crates {
+            workspace_packages.push(c.name.clone())
+        }
     }
-    for m in go_res.modules {
-        workspace_packages.push(m.path.clone())
+    if (go_res_opt is .Some(go_res)) {
+        for m in go_res.modules {
+            workspace_packages.push(m.path.clone())
+        }
+    }
+    if (kt_res_opt is .Some(kt_res)) {
+        for km in kt_res.modules {
+            workspace_packages.push(km.name.clone())
+        }
+    }
+    if (swift_res_opt is .Some(swift_res)) {
+        for t in swift_res.targets {
+            workspace_packages.push(t.name.clone())
+        }
+    }
+    if (blood_res_opt is .Some(blood_res)) {
+        for bp in blood_res.packages {
+            workspace_packages.push(bp.name.clone())
+        }
     }
 
     let edges: Vec<ResolvedEdge> = []
@@ -79,15 +124,144 @@ pub fn resolve_project(root: str, files: [FileFacts]) -> ResolvedProject needs {
         let f = files[i]
         let abs_p = abs_paths[i]
         let lang = f.lang
+        let kt_ref_names: Set<str> = Set.new()
+        let kt_refs_built = false
         for im in f.imports {
+            if (lang == .Kotlin) {
+                if (kt_res_opt is .Some(kt_res)) {
+                    if ((im.is_star || im.specifier.ends_with(".*")) && !kt_refs_built) {
+                        for rf in f.refs {
+                            let _ = kt_ref_names.insert(rf.name.clone())
+                        }
+                        kt_refs_built = true
+                    }
+                    let matches = resolve_kotlin_import_with_refs(kt_res, files, i, im.specifier, im.is_star, kt_ref_names)
+                    if (matches.is_empty()) {
+                        external_count += 1
+                    } else {
+                        internal_total += 1
+                        internal_resolved += 1
+                        for m in matches {
+                            let edge_names = clone_strs(im.names)
+                            if (!m.matched_symbol.is_empty() && !edge_names.contains(m.matched_symbol)) {
+                                edge_names.push(m.matched_symbol.clone())
+                            }
+                            edges.push(ResolvedEdge {
+                                from_idx: i,
+                                to_idx: m.target_idx,
+                                specifier: im.specifier.clone(),
+                                names: edge_names,
+                                is_reexport: im.is_reexport,
+                                is_star: im.is_star,
+                                is_mod_decl: im.is_mod_decl,
+                                line: im.line,
+                            })
+                        }
+                    }
+                }
+                continue
+            }
+            if (lang == .Python) {
+                if (py_res_opt is .Some(py_res)) {
+                    let is_init_reexport = (f.path.ends_with("/__init__.py") || f.path == "__init__.py") && im.specifier.starts_with(".")
+                    let outcomes = resolve_py_imports(py_res, abs_p, im.specifier, im.names)
+                    for outcome in outcomes {
+                        match (outcome.status) {
+                            .Resolved => {
+                                internal_total += 1
+                                internal_resolved += 1
+                                edges.push(ResolvedEdge {
+                                    from_idx: i,
+                                    to_idx: outcome.target_idx,
+                                    specifier: im.specifier.clone(),
+                                    names: clone_strs(im.names),
+                                    is_reexport: im.is_reexport || is_init_reexport,
+                                    is_star: im.is_star,
+                                    is_mod_decl: im.is_mod_decl,
+                                    line: im.line,
+                                })
+                            },
+                            .UnresolvedInternal => {
+                                internal_total += 1
+                                unresolved_internal.push(UnresolvedImport {
+                                    file: f.path.clone(),
+                                    specifier: im.specifier.clone(),
+                                    line: im.line,
+                                })
+                            },
+                            .External => {
+                                external_count += 1
+                            },
+                        }
+                    }
+                }
+                continue
+            }
+            if (lang == .Swift) {
+                if (swift_res_opt is .Some(swift_res)) {
+                    let (status, targets) = resolve_swift_import_targets(swift_res, i, im.specifier, f.refs)
+                    match (status) {
+                        .Resolved => {
+                            internal_total += 1
+                            internal_resolved += 1
+                            for tidx in targets {
+                                edges.push(ResolvedEdge {
+                                    from_idx: i,
+                                    to_idx: tidx,
+                                    specifier: im.specifier.clone(),
+                                    names: clone_strs(im.names),
+                                    is_reexport: im.is_reexport,
+                                    is_star: im.is_star,
+                                    is_mod_decl: im.is_mod_decl,
+                                    line: im.line,
+                                })
+                            }
+                        },
+                        .UnresolvedInternal => {
+                            internal_total += 1
+                            unresolved_internal.push(UnresolvedImport {
+                                file: f.path.clone(),
+                                specifier: im.specifier.clone(),
+                                line: im.line,
+                            })
+                        },
+                        .External => {
+                            external_count += 1
+                        },
+                    }
+                }
+                continue
+            }
             let outcome = if (is_js_family(lang)) {
-                resolve_ts_import(ts_res, abs_p, im.specifier)
+                match (ts_res_opt) {
+                    .Some(ts_res) => resolve_ts_import(ts_res, abs_p, im.specifier),
+                    .None => ResolveOutcome { status: .External, target_idx: 0 },
+                }
             } else if (lang == .Rust) {
-                resolve_rust_import(rust_res, abs_p, im.specifier)
+                match (rust_res_opt) {
+                    .Some(rust_res) => resolve_rust_import(rust_res, abs_p, im.specifier),
+                    .None => ResolveOutcome { status: .External, target_idx: 0 },
+                }
             } else if (lang == .Go) {
-                resolve_go_import(go_res, im.specifier)
-            } else if (lang == .Python) {
-                resolve_py_import(py_res, abs_p, im.specifier)
+                match (go_res_opt) {
+                    .Some(go_res) => resolve_go_import(go_res, im.specifier),
+                    .None => ResolveOutcome { status: .External, target_idx: 0 },
+                }
+            } else if (lang == .Blood) {
+                match (blood_res_opt) {
+                    .Some(blood_res) => resolve_blood_import(blood_res, abs_p, im.specifier),
+                    .None => ResolveOutcome { status: .External, target_idx: 0 },
+                }
+            } else if (lang == .Sql) {
+                match (sql_res_opt) {
+                    .Some(sql_res) => resolve_sql_import(sql_res, abs_p, im.specifier),
+                    .None => ResolveOutcome { status: .External, target_idx: 0 },
+                }
+            } else if (lang == .Markdown) {
+                match ((md_res_opt, ts_res_opt)) {
+                    (.Some(md_res), .Some(ts_res)) => resolve_md_import(md_res, ts_res, abs_p, im),
+                    _ => ResolveOutcome { status: .External, target_idx: 0 },
+                }
             } else {
                 ResolveOutcome { status: .External, target_idx: 0 }
             }
@@ -119,6 +293,18 @@ pub fn resolve_project(root: str, files: [FileFacts]) -> ResolvedProject needs {
                 },
             }
         }
+    }
+
+    if (blood_res_opt is .Some(blood_res)) {
+        let (tot, res_cnt) = emit_blood_namespace_edges(blood_res, files, mut edges, internal_total, internal_resolved)
+        internal_total = tot
+        internal_resolved = res_cnt
+    }
+
+    if (has_sql) {
+        let (sql_ref_total, sql_ref_resolved) = add_sql_ref_edges(files, mut edges)
+        internal_total += sql_ref_total
+        internal_resolved += sql_ref_resolved
     }
 
     ResolvedProject {
