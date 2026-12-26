@@ -8,7 +8,7 @@ pub struct GuideResult {
 
 priv fn guide_overview() -> str {
     """
-dora 3.0.1 - offline agent cheat sheet (zero index/network required)
+dora 3.1.0 - offline agent cheat sheet (zero index/network required)
 
 Workflow (token-saving order):
   1. Orient:   dora map                     # langs, packages, entrypoints, hubs

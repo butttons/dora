@@ -5,7 +5,7 @@ description: Use dora v3 CLI for fast codebase maps, symbol/file inspection, ref
 
 # dora v3
 
-Zero-config codebase graph CLI (`~/.local/bin/dora`, ~5–25 ms warm). Prefer `dora` over broad `grep`/`find` when orienting in a repo or tracing changes.
+Zero-config codebase graph CLI (`~/.local/bin/dora`, ~5–35 ms warm) with built-in import resolution across all 10 languages (TS/JS, Rust, Go, Python, Kotlin, Swift, Blood, Astro, SQL, Markdown/MDX). Prefer `dora` over broad `grep`/`find` when orienting in a repo or tracing changes.
 
 ## Core workflow
 

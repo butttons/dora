@@ -23,7 +23,36 @@ priv fn bl_is_control_kw(src: str, tok: Token) -> bool {
     tok_is(src, tok, "match") || tok_is(src, tok, "return") || tok_is(src, tok, "fn") ||
     tok_is(src, tok, "loop") || tok_is(src, tok, "let") || tok_is(src, tok, "Some") ||
     tok_is(src, tok, "None") || tok_is(src, tok, "Ok") || tok_is(src, tok, "Err") ||
-    tok_is(src, tok, "continue") || tok_is(src, tok, "break")
+    tok_is(src, tok, "continue") || tok_is(src, tok, "break") || tok_is(src, tok, "needs") ||
+    tok_is(src, tok, "fails") || tok_is(src, tok, "catch") || tok_is(src, tok, "with") ||
+    tok_is(src, tok, "else") || tok_is(src, tok, "in") || tok_is(src, tok, "is") ||
+    tok_is(src, tok, "as") || tok_is(src, tok, "mut") || tok_is(src, tok, "move") ||
+    tok_is(src, tok, "pub") || tok_is(src, tok, "priv") || tok_is(src, tok, "true") ||
+    tok_is(src, tok, "false") || tok_is(src, tok, "try") || tok_is(src, tok, "defer") ||
+    tok_is(src, tok, "yield") || tok_is(src, tok, "perform") || tok_is(src, tok, "handle") ||
+    tok_is(src, tok, "resume") || tok_is(src, tok, "unsafe") || tok_is(src, tok, "extern") ||
+    tok_is(src, tok, "const") || tok_is(src, tok, "struct") || tok_is(src, tok, "enum") ||
+    tok_is(src, tok, "trait") || tok_is(src, tok, "impl") || tok_is(src, tok, "type") ||
+    tok_is(src, tok, "namespace") || tok_is(src, tok, "import") || tok_is(src, tok, "use") ||
+    tok_is(src, tok, "provide") || tok_is(src, tok, "where")
+}
+
+priv fn bl_is_builtin_type(src: str, tok: Token) -> bool {
+    tok_is(src, tok, "Some") || tok_is(src, tok, "None") || tok_is(src, tok, "Ok") ||
+    tok_is(src, tok, "Err") || tok_is(src, tok, "Option") || tok_is(src, tok, "Result") ||
+    tok_is(src, tok, "Vec") || tok_is(src, tok, "Map") || tok_is(src, tok, "Set") ||
+    tok_is(src, tok, "Ordering") || tok_is(src, tok, "Self") || tok_is(src, tok, "String") ||
+    tok_is(src, tok, "NotFound") || tok_is(src, tok, "Malformed") || tok_is(src, tok, "IoError") ||
+    tok_is(src, tok, "Copy") || tok_is(src, tok, "Clone") || tok_is(src, tok, "Eq") ||
+    tok_is(src, tok, "Show") || tok_is(src, tok, "Hash")
+}
+
+priv fn bl_is_upper_ident(src: str, tok: Token) -> bool {
+    if (tok.kind != .Ident || tok.end <= tok.start) {
+        return false
+    }
+    let b = src.byte(tok.start)
+    b >= 65 && b <= 90
 }
 
 pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
@@ -69,7 +98,7 @@ pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
                     exported: true,
                     start_line: t.line,
                     end_line: t.line,
-                    signature: line_slice(src, t.line),
+                    signature: line_slice_at(src, t.start),
                     enclosing: "",
                     complexity: 1,
                     param_count: 0,
@@ -79,10 +108,10 @@ pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
             continue
         }
 
-        if (t.kind == .Ident && tok_is(src, t, "import") && i + 1 < n) {
+        if (brace_depth == 0 && t.kind == .Ident && (tok_is(src, t, "import") || tok_is(src, t, "use")) && i + 1 < n) {
             let p = i + 1
             let path_s = ""
-            while (p < n && toks[p].line == t.line && (toks[p].kind == .Ident || toks[p].kind == .Dot)) {
+            while (p < n && toks[p].line == t.line && (toks[p].kind == .Ident || toks[p].kind == .Dot || toks[p].kind == .Slash || toks[p].kind == .ColonColon)) {
                 path_s.push(tok_text(src, toks[p]))
                 p += 1
             }
@@ -104,6 +133,7 @@ pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
         let is_pub = false
         let is_priv = false
         let start_line = t.line
+        let start_pos = t.start
         let p = i
         if (t.kind == .Ident && tok_is(src, t, "pub")) {
             is_pub = true
@@ -116,12 +146,21 @@ pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
         if (p < n && toks[p].kind == .Ident && tok_is(src, toks[p], "fn") && p + 1 < n && toks[p + 1].kind == .Ident) {
             let fname = tok_text(src, toks[p + 1])
             let pcount: u64 = 0
+            let got_params = false
             let k = p + 2
             while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi) {
                 if (toks[k].kind == .LParen) {
                     let close_p = match_delim(toks, k, .LParen, .RParen) ?? k
-                    pcount = count_params(toks, k, close_p)
+                    if (!got_params) {
+                        pcount = count_params(toks, k, close_p)
+                        got_params = true
+                    }
                     k = close_p + 1
+                } else if (toks[k].kind == .Ident &&
+                    (tok_is(src, toks[k], "needs") || tok_is(src, toks[k], "fails") || tok_is(src, toks[k], "where")) &&
+                    k + 1 < n && toks[k + 1].kind == .LBrace) {
+                    let close_eff = match_delim(toks, k + 1, .LBrace, .RBrace) ?? (k + 1)
+                    k = close_eff + 1
                 } else {
                     k += 1
                 }
@@ -139,7 +178,7 @@ pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
                 exported: is_pub && !is_priv,
                 start_line: start_line,
                 end_line: end_line,
-                signature: line_slice(src, start_line),
+                signature: line_slice_at(src, start_pos),
                 enclosing: cur_enclosing,
                 complexity: comp,
                 param_count: pcount,
@@ -153,6 +192,7 @@ pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
                 else if (tok_is(src, toks[p], "enum")) { .Some(.Enum) }
                 else if (tok_is(src, toks[p], "trait")) { .Some(.Trait) }
                 else if (tok_is(src, toks[p], "const")) { .Some(.Const) }
+                else if (tok_is(src, toks[p], "type")) { .Some(.TypeAlias) }
                 else { .None }
             if (sk_opt is .Some(sk)) {
                 let name = tok_text(src, toks[p + 1])
@@ -168,7 +208,7 @@ pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
                     exported: is_pub && !is_priv,
                     start_line: start_line,
                     end_line: end_line,
-                    signature: line_slice(src, start_line),
+                    signature: line_slice_at(src, start_pos),
                     enclosing: cur_enclosing,
                     complexity: 1,
                     param_count: 0,
@@ -202,7 +242,7 @@ pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
                 exported: false,
                 start_line: start_line,
                 end_line: end_line,
-                signature: line_slice(src, start_line),
+                signature: line_slice_at(src, start_pos),
                 enclosing: cur_enclosing,
                 complexity: 1,
                 param_count: 0,
@@ -219,6 +259,16 @@ pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
                 line: t.line,
                 enclosing: cur_enclosing,
             })
+        } else if (bl_is_upper_ident(src, t) && !bl_is_control_kw(src, t) && !bl_is_builtin_type(src, t)) {
+            let after_dot = i >= 1 && toks[i - 1].kind == .Dot
+            if (!after_dot) {
+                refs.push(RefSite {
+                    name: tok_text(src, t),
+                    qualifier: "",
+                    line: t.line,
+                    enclosing: cur_enclosing,
+                })
+            }
         }
 
         i += 1

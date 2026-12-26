@@ -1,0 +1,151 @@
+namespace dora
+
+pub struct MdResolver {
+    pub root: str,
+    pub unique_stem: Map<str, u64>,
+}
+
+priv fn md_stem_of(path: str) -> str {
+    let base = basename_of(path)
+    if (base.ends_with(".mdx")) {
+        return base[0..(base.len() - 4)].clone()
+    }
+    if (base.ends_with(".md")) {
+        return base[0..(base.len() - 3)].clone()
+    }
+    base
+}
+
+priv fn md_strip_trailing_slash(s: str) -> str {
+    let cur = s.clone()
+    while (cur.len() > 1 && cur.ends_with("/")) {
+        cur = cur[0..(cur.len() - 1)].clone()
+    }
+    cur
+}
+
+pub fn build_md_resolver(norm_root: str, files: [FileFacts]) -> MdResolver {
+    let stem_counts: Map<str, u64> = Map.new()
+    let stem_idx: Map<str, u64> = Map.new()
+    for i in 0..files.len() {
+        if (files[i].lang != .Markdown) {
+            continue
+        }
+        let stem = md_stem_of(files[i].path)
+        if (stem.is_empty() || stem == "index" || stem == "README") {
+            continue
+        }
+        match (stem_counts.lookup(stem)) {
+            .Some(c) => { stem_counts.insert(stem, c + 1) },
+            .None => {
+                stem_counts.insert(stem.clone(), 1)
+                stem_idx.insert(stem, i)
+            },
+        }
+    }
+    let unique_stem: Map<str, u64> = Map.new()
+    stem_counts.for_each { k, c =>
+        if (c == 1) {
+            if (stem_idx.lookup(k) is .Some(idx)) {
+                unique_stem.insert(k.clone(), idx)
+            }
+        }
+    }
+    MdResolver {
+        root: norm_root.clone(),
+        unique_stem: unique_stem,
+    }
+}
+
+priv fn try_md_candidate(file_by_path: Map<str, u64>, base: str) -> Option<u64> {
+    if (file_by_path.lookup(base) is .Some(idx)) {
+        return .Some(idx)
+    }
+    let with_md = "$base.md"
+    if (file_by_path.lookup(with_md) is .Some(idx)) {
+        return .Some(idx)
+    }
+    let with_mdx = "$base.mdx"
+    if (file_by_path.lookup(with_mdx) is .Some(idx)) {
+        return .Some(idx)
+    }
+    let idx_md = "$base/index.md"
+    if (file_by_path.lookup(idx_md) is .Some(idx)) {
+        return .Some(idx)
+    }
+    let idx_mdx = "$base/index.mdx"
+    if (file_by_path.lookup(idx_mdx) is .Some(idx)) {
+        return .Some(idx)
+    }
+    .None
+}
+
+pub fn resolve_md_import(res: MdResolver, ts_res: TsResolver, from_file: str, im: ImportEntry) -> ResolveOutcome {
+    let raw = im.specifier.trim()
+    let spec = md_strip_trailing_slash(strip_query_hash(raw))
+    if (spec.is_empty()) {
+        return ResolveOutcome { status: .External, target_idx: 0 }
+    }
+    if (spec.starts_with("http://") || spec.starts_with("https://") || spec.starts_with("mailto:") || spec.starts_with("tel:") || spec.starts_with("data:") || spec.starts_with("javascript:") || spec.starts_with("#")) {
+        return ResolveOutcome { status: .External, target_idx: 0 }
+    }
+
+    // MDX import/export statements: resolve via TypeScript/JS resolver first (supports tsconfig aliases & .astro/.tsx/.ts)
+    if (im.is_mod_decl) {
+        let ts_out = resolve_ts_import(ts_res, from_file, raw)
+        if (ts_out.status == .Resolved) {
+            return ts_out
+        }
+        // Fallback for importing .md/.mdx files directly in MDX
+        if (spec.starts_with("./") || spec.starts_with("../")) {
+            let from_dir = dir_of(norm_path(from_file))
+            let target = join_norm(from_dir, spec)
+            if (try_md_candidate(ts_res.file_by_path, target) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+        }
+        return ts_out
+    }
+
+    // Root-relative doc link: /docs/api/request, /en/basics/layouts/
+    if (spec.starts_with("/")) {
+        let rel = spec[1..spec.len()].clone()
+        if (rel.is_empty()) {
+            return ResolveOutcome { status: .External, target_idx: 0 }
+        }
+        if (try_md_candidate(ts_res.file_by_path, join_norm(res.root, rel)) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        let content_roots = ["src/content/docs", "docs", "content", "pages"]
+        for cr in content_roots {
+            if (try_md_candidate(ts_res.file_by_path, join_norm(res.root, "$cr/$rel")) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+        }
+        return ResolveOutcome { status: .External, target_idx: 0 }
+    }
+
+    // Relative markdown link: ./other.md, ../guide/intro.mdx#section, ../api/request
+    if (spec.starts_with("./") || spec.starts_with("../")) {
+        let from_dir = dir_of(norm_path(from_file))
+        let target = join_norm(from_dir, spec)
+        if (try_md_candidate(ts_res.file_by_path, target) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+    }
+
+    // Bare relative link or wikilink: note, guide/intro, [[note]]
+    let from_dir = dir_of(norm_path(from_file))
+    if (try_md_candidate(ts_res.file_by_path, join_norm(from_dir, spec)) is .Some(idx)) {
+        return ResolveOutcome { status: .Resolved, target_idx: idx }
+    }
+    if (try_md_candidate(ts_res.file_by_path, join_norm(res.root, spec)) is .Some(idx)) {
+        return ResolveOutcome { status: .Resolved, target_idx: idx }
+    }
+    let stem = md_stem_of(spec)
+    if (res.unique_stem.lookup(stem) is .Some(idx)) {
+        return ResolveOutcome { status: .Resolved, target_idx: idx }
+    }
+    ResolveOutcome { status: .External, target_idx: 0 }
+}

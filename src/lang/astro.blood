@@ -1,10 +1,18 @@
 namespace dora
 
+priv fn astro_is_fence_line_end(src: str, pos: u64, n: u64) -> bool {
+    let i = pos
+    while (i < n && (src.byte(i) == 32 || src.byte(i) == 9 || src.byte(i) == 13)) {
+        i += 1
+    }
+    i >= n || src.byte(i) == 10
+}
+
 priv fn astro_find_fence(src: str, start: u64, n: u64) -> Option<u64> {
     let i = start
     while (i + 2 < n) {
         if (src.byte(i) == 45 && src.byte(i + 1) == 45 && src.byte(i + 2) == 45) {
-            if (i == start || src.byte(i - 1) == 10) {
+            if ((i == start || src.byte(i - 1) == 10) && astro_is_fence_line_end(src, i + 3, n)) {
                 return .Some(i)
             }
         }
@@ -21,29 +29,218 @@ priv fn astro_skip_to_next_line(src: str, pos: u64, n: u64) -> u64 {
     if (i < n) { i + 1 } else { i }
 }
 
+priv fn astro_ascii_lower(b: u8) -> u8 {
+    if (b >= 65 && b <= 90) { b + 32 } else { b }
+}
+
+priv fn astro_match_ci(src: str, pos: u64, n: u64, kw: str) -> bool {
+    let klen = kw.len()
+    if (pos + klen > n) {
+        return false
+    }
+    for i in 0..klen {
+        if (astro_ascii_lower(src.byte(pos + i)) != kw.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn astro_is_tag_boundary(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 62 || b == 47
+}
+
+priv fn astro_match_tag_open(src: str, pos: u64, n: u64, tag: str) -> bool {
+    if (!astro_match_ci(src, pos, n, tag)) {
+        return false
+    }
+    let after = pos + tag.len()
+    if (after >= n) {
+        return true
+    }
+    astro_is_tag_boundary(src.byte(after))
+}
+
+priv fn astro_find_open_tag_end(src: str, start: u64, n: u64) -> (u64, bool, u64) {
+    let i = start
+    let quote: u8 = 0
+    let newlines: u64 = 0
+    while (i < n) {
+        let b = src.byte(i)
+        if (b == 10) {
+            newlines += 1
+        }
+        if (quote != 0) {
+            if (b == quote) {
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if (b == 34 || b == 39) {
+            quote = b
+            i += 1
+            continue
+        }
+        if (b == 62) {
+            let self_close = i > start && src.byte(i - 1) == 47
+            return (i, self_close, newlines)
+        }
+        i += 1
+    }
+    (n, false, newlines)
+}
+
+priv fn astro_find_close_tag(src: str, start: u64, n: u64, tag: str) -> Option<(u64, u64, u64)> {
+    let i = start
+    let newlines: u64 = 0
+    while (i < n) {
+        let b = src.byte(i)
+        if (b == 10) {
+            newlines += 1
+            i += 1
+            continue
+        }
+        if (b == 60 && i + 1 < n && src.byte(i + 1) == 47) {
+            let name_start = i + 2
+            if (astro_match_ci(src, name_start, n, tag)) {
+                let p = name_start + tag.len()
+                while (p < n && (src.byte(p) == 32 || src.byte(p) == 9 || src.byte(p) == 10 || src.byte(p) == 13)) {
+                    if (src.byte(p) == 10) {
+                        newlines += 1
+                    }
+                    p += 1
+                }
+                if (p < n && src.byte(p) == 62) {
+                    return .Some((i, p + 1, newlines))
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn astro_is_ident_char(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 58
+}
+
+priv fn astro_extract_attr(src: str, start: u64, end_pos: u64, attr_name: str) -> Option<str> {
+    let i = start
+    let alen = attr_name.len()
+    let quote: u8 = 0
+    while (i < end_pos) {
+        let b = src.byte(i)
+        if (quote != 0) {
+            if (b == quote) {
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if (b == 34 || b == 39) {
+            quote = b
+            i += 1
+            continue
+        }
+        if (astro_match_ci(src, i, end_pos, attr_name)) {
+            let prev_ok = i == start || !astro_is_ident_char(src.byte(i - 1))
+            let p = i + alen
+            if (prev_ok && p < end_pos) {
+                while (p < end_pos && (src.byte(p) == 32 || src.byte(p) == 9 || src.byte(p) == 10 || src.byte(p) == 13)) {
+                    p += 1
+                }
+                if (p < end_pos && src.byte(p) == 61) {
+                    p += 1
+                    while (p < end_pos && (src.byte(p) == 32 || src.byte(p) == 9 || src.byte(p) == 10 || src.byte(p) == 13)) {
+                        p += 1
+                    }
+                    if (p < end_pos && (src.byte(p) == 34 || src.byte(p) == 39)) {
+                        let q = src.byte(p)
+                        let vstart = p + 1
+                        let vend = vstart
+                        while (vend < end_pos && src.byte(vend) != q) {
+                            vend += 1
+                        }
+                        return .Some(src[vstart..vend].clone())
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn astro_is_external_script_src(s: str) -> bool {
+    s.is_empty() || s.starts_with("http://") || s.starts_with("https://") || s.starts_with("//") || s.starts_with("data:")
+}
+
+priv fn astro_count_newlines(src: str, start: u64, end_pos: u64) -> u64 {
+    let ln: u64 = 0
+    for k in start..end_pos {
+        if (src.byte(k) == 10) {
+            ln += 1
+        }
+    }
+    ln
+}
+
+priv fn astro_shift_defs(mut defs: Vec<SymbolDef>, offset: u64) {
+    if (offset == 0) {
+        return
+    }
+    for d in mut defs {
+        d.start_line += offset
+        d.end_line += offset
+    }
+}
+
+priv fn astro_shift_imports(mut imports: Vec<ImportEntry>, offset: u64) {
+    if (offset == 0) {
+        return
+    }
+    for im in mut imports {
+        im.line += offset
+    }
+}
+
+priv fn astro_shift_refs(mut refs: Vec<RefSite>, offset: u64) {
+    if (offset == 0) {
+        return
+    }
+    for rf in mut refs {
+        rf.line += offset
+    }
+}
+
 pub fn extract_astro(src: str) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
     let n = src.len()
     let defs: Vec<SymbolDef> = []
     let imports: Vec<ImportEntry> = []
     let refs: Vec<RefSite> = []
-    let body_start: u64 = 0
+    let start_pos: u64 = 0
+    if (n >= 3 && src.byte(0) == 239 && src.byte(1) == 187 && src.byte(2) == 191) {
+        start_pos = 3
+    }
+    let body_start: u64 = start_pos
     let body_line: u64 = 1
 
-    if (n >= 3 && src.byte(0) == 45 && src.byte(1) == 45 && src.byte(2) == 45) {
-        let fm_start = astro_skip_to_next_line(src, 3, n)
+    if (start_pos + 2 < n && src.byte(start_pos) == 45 && src.byte(start_pos + 1) == 45 && src.byte(start_pos + 2) == 45 && astro_is_fence_line_end(src, start_pos + 3, n)) {
+        let fm_start = astro_skip_to_next_line(src, start_pos + 3, n)
         if (astro_find_fence(src, fm_start, n) is .Some(fm_end)) {
+            let fm_offset = astro_count_newlines(src, 0, fm_start)
             let fm_src = src[fm_start..fm_end].clone()
             let fm_toks = lex(fm_src, .Ts)
             let (fm_defs, fm_imps, fm_refs) = extract_ts(fm_src, fm_toks, .Ts)
+            astro_shift_defs(mut fm_defs, fm_offset)
+            astro_shift_imports(mut fm_imps, fm_offset)
+            astro_shift_refs(mut fm_refs, fm_offset)
             defs = fm_defs
             imports = fm_imps
             refs = fm_refs
             body_start = astro_skip_to_next_line(src, fm_end + 3, n)
-            let ln: u64 = 1
-            for k in 0..body_start {
-                if (src.byte(k) == 10) { ln += 1 }
-            }
-            body_line = ln
+            body_line = 1 + astro_count_newlines(src, 0, body_start)
         }
     }
 
@@ -57,17 +254,109 @@ pub fn extract_astro(src: str) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite
             continue
         }
         if (b == 60 && i + 1 < n) {
+            if (i + 3 < n && src.byte(i + 1) == 33 && src.byte(i + 2) == 45 && src.byte(i + 3) == 45) {
+                let p = i + 4
+                while (p + 2 < n) {
+                    if (src.byte(p) == 10) {
+                        line += 1
+                    }
+                    if (src.byte(p) == 45 && src.byte(p + 1) == 45 && src.byte(p + 2) == 62) {
+                        p += 3
+                        break
+                    }
+                    p += 1
+                }
+                i = if (p + 2 >= n) { n } else { p }
+                continue
+            }
+            if (astro_match_tag_open(src, i + 1, n, "style")) {
+                let open_line = line
+                let (tag_end, self_close, open_nl) = astro_find_open_tag_end(src, i + 6, n)
+                line = open_line + open_nl
+                if (self_close || tag_end >= n) {
+                    i = if (tag_end < n) { tag_end + 1 } else { n }
+                    continue
+                }
+                let content_start = tag_end + 1
+                if (astro_find_close_tag(src, content_start, n, "style") is .Some((_, after_close, body_nl))) {
+                    line += body_nl
+                    i = after_close
+                } else {
+                    i = n
+                }
+                continue
+            }
+            if (astro_match_tag_open(src, i + 1, n, "script")) {
+                let open_line = line
+                let attr_start = i + 7
+                let (tag_end, self_close, open_nl) = astro_find_open_tag_end(src, attr_start, n)
+                line = open_line + open_nl
+                if (astro_extract_attr(src, attr_start, tag_end, "src") is .Some(src_val)) {
+                    let trimmed_src = src_val.trim()
+                    if (!astro_is_external_script_src(trimmed_src)) {
+                        imports.push(ImportEntry {
+                            specifier: trimmed_src,
+                            names: [],
+                            is_reexport: false,
+                            is_star: false,
+                            is_type_only: false,
+                            is_mod_decl: false,
+                            line: open_line,
+                        })
+                    }
+                }
+                let is_json_script = false
+                if (astro_extract_attr(src, attr_start, tag_end, "type") is .Some(type_val)) {
+                    if (type_val.contains("json")) {
+                        is_json_script = true
+                    }
+                }
+                if (self_close || tag_end >= n) {
+                    i = if (tag_end < n) { tag_end + 1 } else { n }
+                    continue
+                }
+                let content_start = tag_end + 1
+                let content_line = line
+                if (astro_find_close_tag(src, content_start, n, "script") is .Some((close_start, after_close, body_nl))) {
+                    if (!is_json_script && close_start > content_start) {
+                        let script_src = src[content_start..close_start].clone()
+                        let s_toks = lex(script_src, .Ts)
+                        let (_, s_imps, s_refs) = extract_ts(script_src, s_toks, .Ts)
+                        let s_offset = if (content_line > 0) { content_line - 1 } else { 0 }
+                        astro_shift_imports(mut s_imps, s_offset)
+                        astro_shift_refs(mut s_refs, s_offset)
+                        for im in s_imps {
+                            imports.push(im.clone())
+                        }
+                        for rf in s_refs {
+                            refs.push(rf.clone())
+                        }
+                    }
+                    line += body_nl
+                    i = after_close
+                } else {
+                    i = n
+                }
+                continue
+            }
             let nb = src.byte(i + 1)
             if (nb >= 65 && nb <= 90) {
                 let start = i + 1
                 let p = start + 1
+                let first_dot: Option<u64> = .None
                 while (p < n) {
                     let cb = src.byte(p)
                     let is_ok = (cb >= 65 && cb <= 90) || (cb >= 97 && cb <= 122) || (cb >= 48 && cb <= 57) || cb == 95 || cb == 46
                     if (!is_ok) { break }
+                    if (cb == 46 && first_dot.is_none()) {
+                        first_dot = .Some(p)
+                    }
                     p += 1
                 }
-                let tag_name = src[start..p].clone()
+                let tag_name = match (first_dot) {
+                    .Some(dot_pos) => src[start..dot_pos].clone(),
+                    .None => src[start..p].clone(),
+                }
                 refs.push(RefSite {
                     name: tag_name,
                     qualifier: "",

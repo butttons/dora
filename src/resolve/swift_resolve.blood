@@ -1,0 +1,324 @@
+namespace dora
+
+pub struct SwiftTarget {
+    pub name: str,
+    pub dir: str,
+    pub is_test: bool,
+    pub entry_idx: u64,
+    pub has_entry: bool,
+}
+
+pub struct SwiftResolver {
+    pub root: str,
+    pub targets: Vec<SwiftTarget>,
+    pub target_by_name: Map<str, u64>,
+    pub target_def_file: Map<str, u64>,
+}
+
+priv fn swift_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    let res = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(res)
+}
+
+priv fn is_swift_target_factory(name: str) -> bool {
+    name == "target" ||
+    name == "executableTarget" ||
+    name == "macro" ||
+    name == "plugin"
+}
+
+priv fn parse_package_swift_targets(norm_root: str) -> Vec<(str, str, bool)> needs { std.sys.Fs } {
+    let out: Vec<(str, str, bool)> = []
+    let manifest_path = join_norm(norm_root, "Package.swift")
+    let .Some(src) = swift_read_text_opt(manifest_path) else { return out }
+    let toks = lex(src, .Swift)
+    let n = toks.len()
+    let i: u64 = 0
+    while (i + 2 < n) {
+        if (toks[i].kind == .Dot && toks[i + 1].kind == .Ident && toks[i + 2].kind == .LParen) {
+            let fn_name = tok_text(src, toks[i + 1])
+            let is_test = fn_name == "testTarget"
+            if (is_test || is_swift_target_factory(fn_name)) {
+                let close_p = match_delim(toks, i + 2, .LParen, .RParen) ?? i + 2
+                let name = ""
+                let custom_path = ""
+                let paren_d: u64 = 0
+                let bracket_d: u64 = 0
+                let brace_d: u64 = 0
+                let k = i + 3
+                while (k < close_p) {
+                    let tk = toks[k].kind
+                    if (tk == .LParen) { paren_d += 1 }
+                    else if (tk == .RParen) { if (paren_d > 0) { paren_d -= 1 } }
+                    else if (tk == .LBracket) { bracket_d += 1 }
+                    else if (tk == .RBracket) { if (bracket_d > 0) { bracket_d -= 1 } }
+                    else if (tk == .LBrace) { brace_d += 1 }
+                    else if (tk == .RBrace) { if (brace_d > 0) { brace_d -= 1 } }
+                    else if (paren_d == 0 && bracket_d == 0 && brace_d == 0 && tk == .Ident && k + 2 < close_p) {
+                        if (toks[k + 1].kind == .Colon && toks[k + 2].kind == .Str) {
+                            if (tok_is(src, toks[k], "name")) {
+                                name = unquote_str(src, toks[k + 2])
+                            } else if (tok_is(src, toks[k], "path")) {
+                                custom_path = unquote_str(src, toks[k + 2])
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                if (!name.is_empty()) {
+                    let rel_dir = if (!custom_path.is_empty()) {
+                        custom_path
+                    } else if (is_test) {
+                        "Tests/$name"
+                    } else {
+                        "Sources/$name"
+                    }
+                    out.push((name, join_norm(norm_root, rel_dir), is_test))
+                }
+                i = close_p + 1
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn swift_extract_std_target(norm_root: str, abs_path: str) -> Option<(str, str, bool)> {
+    let prefix = if (norm_root.is_empty() || norm_root == ".") {
+        ""
+    } else if (norm_root.ends_with("/")) {
+        norm_root.clone()
+    } else {
+        "$norm_root/"
+    }
+    let rel = if (!prefix.is_empty() && abs_path.starts_with(prefix)) {
+        abs_path[prefix.len()..abs_path.len()].clone()
+    } else {
+        norm_path(abs_path)
+    }
+    let is_sources = rel.starts_with("Sources/")
+    let is_tests = rel.starts_with("Tests/")
+    if (!is_sources && !is_tests) {
+        return .None
+    }
+    let start: u64 = if (is_sources) { 8 } else { 6 }
+    let rest = rel[start..rel.len()].clone()
+    let slash_idx = rest.find("/") catch { NotFound { .. } => return .None }
+    let tname = rest[0..slash_idx].clone()
+    if (tname.is_empty()) {
+        return .None
+    }
+    let rel_dir = if (is_sources) { "Sources/$tname" } else { "Tests/$tname" }
+    .Some((tname, join_norm(norm_root, rel_dir), is_tests))
+}
+
+priv fn swift_entry_score(target_name: str, file_path: str) -> u64 {
+    let base = basename_of(file_path)
+    if (base == "$target_name.swift") {
+        return 100
+    }
+    if (base == "main.swift" || base == "Exports.swift" || base == "App.swift" || base == "Application.swift") {
+        return 80
+    }
+    if (!base.contains("+")) {
+        return 40
+    }
+    10
+}
+
+priv fn swift_dir_prefix(dir: str) -> str {
+    if (dir.ends_with("/")) { dir.clone() } else { "$dir/" }
+}
+
+pub fn build_swift_resolver(root: str, files: [FileFacts], abs_paths: [str]) -> SwiftResolver needs { std.sys.Fs } {
+    let norm_root = norm_path(root)
+    let targets: Vec<SwiftTarget> = []
+    let target_by_name: Map<str, u64> = Map.new()
+
+    // 1. Targets declared in Package.swift (handles custom `path:` like Alamofire's `Source` / `Tests`).
+    let manifest_targets = parse_package_swift_targets(norm_root)
+    for (name, dir, is_test) in manifest_targets {
+        if (!target_by_name.contains(name)) {
+            let idx = targets.len()
+            target_by_name.insert(name.clone(), idx)
+            targets.push(SwiftTarget {
+                name: name.clone(),
+                dir: dir.clone(),
+                is_test: is_test,
+                entry_idx: 0,
+                has_entry: false,
+            })
+        }
+    }
+
+    // 2. Auto-discover standard Sources/<Target>/... and Tests/<Target>/... targets not already declared.
+    for i in 0..files.len() {
+        if (files[i].lang != .Swift) {
+            continue
+        }
+        if (swift_extract_std_target(norm_root, abs_paths[i]) is .Some((name, dir, is_test))) {
+            if (!target_by_name.contains(name)) {
+                let idx = targets.len()
+                target_by_name.insert(name.clone(), idx)
+                targets.push(SwiftTarget {
+                    name: name,
+                    dir: dir,
+                    is_test: is_test,
+                    entry_idx: 0,
+                    has_entry: false,
+                })
+            }
+        }
+    }
+
+    // 3. Pick a representative entry file and index definitions per target for reference-backed matching.
+    let target_def_file: Map<str, u64> = Map.new()
+    let target_def_prio: Map<str, u64> = Map.new()
+    let entry_scores: Vec<u64> = Vec.with_capacity(targets.len())
+    let dir_prefixes: Vec<str> = Vec.with_capacity(targets.len())
+    for t in targets {
+        entry_scores.push(0)
+        dir_prefixes.push(swift_dir_prefix(t.dir))
+    }
+
+    for i in 0..files.len() {
+        if (files[i].lang != .Swift) {
+            continue
+        }
+        let abs_p = abs_paths[i]
+        // Find the most specific target directory containing this file.
+        let best_t: u64 = 0
+        let best_len: u64 = 0
+        let matched = false
+        for ti in 0..targets.len() {
+            let pfx = dir_prefixes[ti]
+            if (abs_p.starts_with(pfx) && pfx.len() >= best_len) {
+                best_t = ti
+                best_len = pfx.len()
+                matched = true
+            }
+        }
+        if (!matched) {
+            continue
+        }
+        let tname = targets[best_t].name.clone()
+        let score = swift_entry_score(tname, abs_p)
+        if (!targets[best_t].has_entry || score > entry_scores[best_t]) {
+            targets[best_t].entry_idx = i
+            targets[best_t].has_entry = true
+            entry_scores[best_t] = score
+        }
+
+        for d in files[i].defs {
+            if (d.name.is_empty()) {
+                continue
+            }
+            // Prefer primary declarations (non-extension) and exported symbols over extensions/private helpers.
+            let prio: u64 = if (d.kind == .Extension) {
+                1
+            } else if (d.exported) {
+                4
+            } else {
+                2
+            }
+            let key = "$tname::${d.name}"
+            let should_set = match (target_def_prio.lookup(key)) {
+                .Some(prev) => prio > prev,
+                .None => true,
+            }
+            if (should_set) {
+                target_def_file.insert(key.clone(), i)
+                target_def_prio.insert(key, prio)
+            }
+        }
+    }
+
+    SwiftResolver {
+        root: norm_root,
+        targets: targets,
+        target_by_name: target_by_name,
+        target_def_file: target_def_file,
+    }
+}
+
+priv fn push_unique_idx(mut out: Vec<u64>, mut seen: Set<u64>, val: u64) {
+    if (seen.insert(val)) {
+        out.push(val)
+    }
+}
+
+// Resolves a single Swift import into one or more target file indices.
+// Uses reference-backed matching so large targets don't create noisy O(N^2) cliques.
+pub fn resolve_swift_import_targets(
+    res: SwiftResolver,
+    from_idx: u64,
+    raw_spec: str,
+    refs: [RefSite],
+) -> (ResolveStatus, Vec<u64>) {
+    let spec = raw_spec.trim()
+    let empty: Vec<u64> = []
+    if (spec.is_empty()) {
+        return (.External, empty)
+    }
+    let mod_name = spec.clone()
+    let sym_name = ""
+    let dot_opt: Option<u64> = try { spec.find(".")? }
+    if (dot_opt is .Some(dot_idx)) {
+        mod_name = spec[0..dot_idx].clone()
+        let rest = spec[dot_idx + 1..spec.len()].clone()
+        let dot2_opt: Option<u64> = try { rest.find(".")? }
+        if (dot2_opt is .Some(dot2)) {
+            sym_name = rest[0..dot2].clone()
+        } else {
+            sym_name = rest
+        }
+    }
+    let .Some(t_idx) = res.target_by_name.lookup(mod_name) else {
+        return (.External, empty)
+    }
+    let target = res.targets[t_idx]
+    if (!target.has_entry) {
+        return (.UnresolvedInternal, empty)
+    }
+
+    let matched: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+
+    // Case 1: scoped import (`import struct MyTarget.MyType`)
+    if (!sym_name.is_empty()) {
+        let key = "$mod_name::$sym_name"
+        if (res.target_def_file.lookup(key) is .Some(fidx)) {
+            if (fidx != from_idx) {
+                push_unique_idx(mut matched, mut seen, fidx)
+            }
+        }
+        if (matched.is_empty() && target.entry_idx != from_idx) {
+            matched.push(target.entry_idx)
+        }
+        return (.Resolved, matched)
+    }
+
+    // Case 2: module import (`import MyTarget` or `@testable import MyTarget`)
+    // Match against symbols referenced in the importing file.
+    for rf in refs {
+        if (rf.name.is_empty()) {
+            continue
+        }
+        let key = "$mod_name::${rf.name}"
+        if (res.target_def_file.lookup(key) is .Some(fidx)) {
+            if (fidx != from_idx) {
+                push_unique_idx(mut matched, mut seen, fidx)
+            }
+        }
+    }
+    if (matched.is_empty()) {
+        if (target.entry_idx != from_idx) {
+            matched.push(target.entry_idx)
+        }
+    }
+    (.Resolved, matched)
+}

@@ -675,3 +675,241 @@ test "e2e self-teaching empty hints and bounded output" {
     }
     assert(format_map_text(empty_map, 25).contains("Run: dora index"))
 }
+
+priv fn make_kotlin_facts(rel_path: str, src: str) -> FileFacts {
+    let toks = lex(src, .Kotlin)
+    let (defs, imports, refs) = extract_kotlin(src, toks)
+    FileFacts {
+        path: rel_path.clone(),
+        lang: .Kotlin,
+        mtime_ns: 1,
+        size: src.len(),
+        loc: count_lines(src),
+        sloc: count_sloc(src, .Kotlin),
+        defs: defs,
+        imports: imports,
+        refs: refs,
+    }
+}
+
+test "e2e multi-module kotlin gradle status deps impact path and refs" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dora-kt-e2e")?
+        defer { dir.close_quiet() }
+        let root = dir.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "core/src/main/kotlin/com/acme/core"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "service/src/main/kotlin/com/acme/service"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "api/src/main/kotlin/com/acme/api"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "api/src/test/kotlin/com/acme/api"))?
+
+        let settings = "rootProject.name = \"acme\"\ninclude(\":core\", \":service\", \":api\")\n"
+        let core_src = """
+package com.acme.core
+
+data class Account(val id: String)
+fun normalizeId(raw: String): String = raw.trim()
+"""
+        let svc_src = """
+package com.acme.service
+
+import com.acme.core.Account
+import com.acme.core.normalizeId
+import java.util.UUID
+
+class AccountService {
+    fun load(raw: String): Account {
+        return Account(normalizeId(raw))
+    }
+}
+"""
+        let api_src = """
+package com.acme.api
+
+import com.acme.service.AccountService
+import org.springframework.web.bind.annotation.RestController
+
+fun handleRequest(svc: AccountService, id: String) = svc.load(id)
+"""
+        let test_src = """
+package com.acme.api
+
+import com.acme.core.normalizeId
+
+fun testNormalize() {
+    normalizeId("  abc  ")
+}
+"""
+        std.sys.write_text(std.path.join(root, "settings.gradle.kts"), settings)?
+        std.sys.write_text(std.path.join(root, "core/src/main/kotlin/com/acme/core/Account.kt"), core_src)?
+        std.sys.write_text(std.path.join(root, "service/src/main/kotlin/com/acme/service/AccountService.kt"), svc_src)?
+        std.sys.write_text(std.path.join(root, "api/src/main/kotlin/com/acme/api/AccountController.kt"), api_src)?
+        std.sys.write_text(std.path.join(root, "api/src/test/kotlin/com/acme/api/AccountTest.kt"), test_src)?
+
+        let files: Vec<FileFacts> = [
+            make_kotlin_facts("core/src/main/kotlin/com/acme/core/Account.kt", core_src),
+            make_kotlin_facts("service/src/main/kotlin/com/acme/service/AccountService.kt", svc_src),
+            make_kotlin_facts("api/src/main/kotlin/com/acme/api/AccountController.kt", api_src),
+            make_kotlin_facts("api/src/test/kotlin/com/acme/api/AccountTest.kt", test_src),
+        ]
+        let resolved = resolve_project(root, files)
+        let scan = ScanSummary {
+            files: files,
+            total_files: 4,
+            reparsed: 4,
+            cached: 0,
+            cache_path: "",
+            cache_hit: false,
+            manifest_sig: "",
+            is_dirty: false,
+        }
+        let g = build_code_graph(root, move scan, move resolved)
+
+        let st = query_status(g)
+        assert(st.files == 4)
+        assert(st.edges == 3)
+        assert(st.unresolved == 0)
+
+        let deps = query_deps(g, "api/src/main/kotlin/com/acme/api/AccountController.kt", 2)
+        assert(deps.found)
+        assert(deps.deps.len() == 2)
+        assert(format_deps_text(deps, 25).contains("Account.kt"))
+
+        let imp = query_impact(g, "core/src/main/kotlin/com/acme/core/Account.kt", 5)
+        assert(imp.affected.len() == 3)
+        assert(imp.tests.len() == 1)
+        assert(imp.tests[0].contains("AccountTest.kt"))
+
+        let p = query_path(
+            g,
+            "api/src/main/kotlin/com/acme/api/AccountController.kt",
+            "core/src/main/kotlin/com/acme/core/Account.kt",
+        )
+        assert(p.found)
+        assert(p.hops == 2)
+        assert(p.nodes.len() == 3)
+
+        let refs = query_refs(g, "normalizeId")
+        assert(refs.defs.len() == 1)
+        assert(refs.prod_refs.len() == 1)
+        assert(refs.prod_refs[0].exact)
+        assert(refs.test_refs.len() == 1)
+        assert(refs.test_refs[0].exact)
+    }
+}
+
+test "e2e all 10 languages polyglot fixture" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("dora-10lang-e2e")?
+        defer { dir.close_quiet() }
+        let root = dir.path()
+        std.sys.Fs.make_dir_all(std.path.join(root, "ts/src"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "rs/src"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "go/pkg/util"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "py/app"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "kt/src/main/kotlin/acme"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "sw/Sources/Core"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "sw/Sources/App"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "bl/src"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "web/src/components"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "sql"))?
+        std.sys.Fs.make_dir_all(std.path.join(root, "docs"))?
+
+        // Manifests
+        std.sys.write_text(std.path.join(root, "rs/Cargo.toml"), "[package]\nname = \"demo_rs\"\nversion = \"0.1.0\"\n")?
+        std.sys.write_text(std.path.join(root, "go/go.mod"), "module example.com/demo\n\ngo 1.22\n")?
+        std.sys.write_text(std.path.join(root, "Package.swift"), "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Demo\", targets: [.target(name: \"Core\", path: \"sw/Sources/Core\"), .executableTarget(name: \"App\", dependencies: [\"Core\"], path: \"sw/Sources/App\")])\n")?
+        std.sys.write_text(std.path.join(root, "package.blood"), "Package {\n    name: \"demo_bl\"\n    version: \"0.1.0\"\n    src: \"bl/src\"\n}\n")?
+
+        let ts_util = "export function greetTs(x: string): string { return x; }\n"
+        let ts_main = "import { greetTs } from './util';\nexport const out = greetTs('hi');\n"
+        let rs_util = "pub fn greet_rs() -> usize { 1 }\n"
+        let rs_lib = "pub mod util;\npub fn run_rs() -> usize { crate::util::greet_rs() }\n"
+        let go_util = "package util\nfunc GreetGo() string { return \"hi\" }\n"
+        let go_main = "package main\nimport \"example.com/demo/pkg/util\"\nfunc main() { _ = util.GreetGo() }\n"
+        let py_init = ""
+        let py_util = "def greet_py() -> str:\n    return 'hi'\n"
+        let py_main = "from .util import greet_py\ndef run_py():\n    return greet_py()\n"
+        let kt_util = "package acme\nfun greetKt(): String = \"hi\"\n"
+        let kt_main = "package acme.app\nimport acme.greetKt\nfun runKt() = greetKt()\n"
+        let sw_core = "public struct CoreThing { public init() {} }\n"
+        let sw_app = "import Core\npublic func makeThing() -> CoreThing { CoreThing() }\n"
+        let bl_util = "namespace demo_bl\npub fn greet_bl() -> u64 { 1 }\n"
+        let bl_main = "namespace demo_bl\npub fn run_bl() -> u64 { greet_bl() }\n"
+        let astro_btn = "---\nexport interface Props { label: string }\n---\n<button>{Astro.props.label}</button>\n"
+        let astro_page = "---\nimport Btn from './components/Btn.astro';\n---\n<Btn label=\"Go\" />\n"
+        let sql_tbl = "CREATE TABLE accounts (id INT PRIMARY KEY);\n"
+        let sql_view = "CREATE VIEW active_accounts AS SELECT id FROM accounts;\n"
+        let md_guide = "# Guide\nWelcome.\n"
+        let md_index = "# Index\nSee [Guide](./guide.md).\n"
+
+        let pairs: Vec<(str, str)> = [
+            ("ts/src/util.ts", ts_util),
+            ("ts/src/main.ts", ts_main),
+            ("rs/src/util.rs", rs_util),
+            ("rs/src/lib.rs", rs_lib),
+            ("go/pkg/util/util.go", go_util),
+            ("go/main.go", go_main),
+            ("py/app/__init__.py", py_init),
+            ("py/app/util.py", py_util),
+            ("py/app/main.py", py_main),
+            ("kt/src/main/kotlin/acme/Util.kt", kt_util),
+            ("kt/src/main/kotlin/acme/App.kt", kt_main),
+            ("sw/Sources/Core/Core.swift", sw_core),
+            ("sw/Sources/App/App.swift", sw_app),
+            ("bl/src/util.blood", bl_util),
+            ("bl/src/main.blood", bl_main),
+            ("web/src/components/Btn.astro", astro_btn),
+            ("web/src/index.astro", astro_page),
+            ("sql/01_accounts.sql", sql_tbl),
+            ("sql/02_views.sql", sql_view),
+            ("docs/guide.md", md_guide),
+            ("docs/index.md", md_index),
+        ]
+
+        let files: Vec<FileFacts> = []
+        for (rel, content) in pairs {
+            std.sys.write_text(std.path.join(root, rel), content)?
+            files.push(extract_file(rel, content, 100))
+        }
+        let resolved = resolve_project(root, files)
+        let scan = ScanSummary {
+            files: files,
+            total_files: 21,
+            reparsed: 21,
+            cached: 0,
+            cache_path: "",
+            cache_hit: false,
+            manifest_sig: "",
+            is_dirty: false,
+        }
+        let g = build_code_graph(root, move scan, move resolved)
+
+        let st = query_status(g)
+        assert(st.files == 21)
+        assert(st.unresolved == 0)
+        assert(st.edges >= 10)
+
+        // Verify resolved edge in every single one of the 10 languages
+        assert(query_path(g, "ts/src/main.ts", "ts/src/util.ts").found)
+        assert(query_path(g, "rs/src/lib.rs", "rs/src/util.rs").found)
+        assert(query_path(g, "go/main.go", "go/pkg/util/util.go").found)
+        assert(query_path(g, "py/app/main.py", "py/app/util.py").found)
+        assert(query_path(g, "kt/src/main/kotlin/acme/App.kt", "kt/src/main/kotlin/acme/Util.kt").found)
+        assert(query_path(g, "sw/Sources/App/App.swift", "sw/Sources/Core/Core.swift").found)
+        assert(query_path(g, "bl/src/main.blood", "bl/src/util.blood").found)
+        assert(query_path(g, "web/src/index.astro", "web/src/components/Btn.astro").found)
+        assert(query_path(g, "sql/02_views.sql", "sql/01_accounts.sql").found)
+        assert(query_path(g, "docs/index.md", "docs/guide.md").found)
+
+        // Verify impact, inspect, refs, health
+        let imp = query_impact(g, "py/app/util.py", 3)
+        assert(imp.affected.len() == 1)
+        let insp = query_inspect(g, "greetTs")
+        assert(insp.found)
+        let refs = query_refs(g, "greetKt")
+        assert(refs.defs.len() == 1)
+        assert(refs.prod_refs.len() == 1)
+        let hu = query_health(g, .Unresolved)
+        assert(hu.unresolved.is_empty())
+    }
+}

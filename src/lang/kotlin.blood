@@ -18,12 +18,47 @@ priv fn kt_complexity(src: str, toks: [Token], start_idx: u64, end_idx: u64) -> 
     c
 }
 
+priv fn kt_is_modifier(src: str, tok: Token) -> bool {
+    tok.kind == .Ident && (
+        tok_is(src, tok, "data") || tok_is(src, tok, "sealed") || tok_is(src, tok, "enum") ||
+        tok_is(src, tok, "value") || tok_is(src, tok, "inner") || tok_is(src, tok, "open") ||
+        tok_is(src, tok, "abstract") || tok_is(src, tok, "final") || tok_is(src, tok, "annotation") ||
+        tok_is(src, tok, "const") || tok_is(src, tok, "override") || tok_is(src, tok, "suspend") ||
+        tok_is(src, tok, "inline") || tok_is(src, tok, "infix") || tok_is(src, tok, "operator") ||
+        tok_is(src, tok, "tailrec") || tok_is(src, tok, "external") || tok_is(src, tok, "expect") ||
+        tok_is(src, tok, "actual") || tok_is(src, tok, "lateinit") || tok_is(src, tok, "fun")
+    )
+}
+
+priv fn kt_is_private(src: str, toks: [Token], idx: u64) -> bool {
+    if (idx == 0) {
+        return false
+    }
+    let line = toks[idx].line
+    let j = idx
+    while (j > 0) {
+        j -= 1
+        let prev = toks[j]
+        if (prev.line != line) {
+            break
+        }
+        if (prev.kind == .Ident && (tok_is(src, prev, "private") || tok_is(src, prev, "internal"))) {
+            return true
+        }
+        if (!kt_is_modifier(src, prev)) {
+            break
+        }
+    }
+    false
+}
+
 pub fn extract_kotlin(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
     let n = toks.len()
     let defs: Vec<SymbolDef> = []
     let imports: Vec<ImportEntry> = []
     let refs: Vec<RefSite> = []
     let brace_depth: u64 = 0
+    let paren_depth: u64 = 0
     let scope_names: Vec<str> = []
     let scope_depths: Vec<u64> = []
     let i: u64 = 0
@@ -32,6 +67,16 @@ pub fn extract_kotlin(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
         let t = toks[i]
         let cur_enclosing = if (scope_names.is_empty()) { "" } else { scope_names[scope_names.len() - 1].clone() }
 
+        if (t.kind == .LParen) {
+            paren_depth += 1
+            i += 1
+            continue
+        }
+        if (t.kind == .RParen) {
+            if (paren_depth > 0) { paren_depth -= 1 }
+            i += 1
+            continue
+        }
         if (t.kind == .LBrace) {
             brace_depth += 1
             i += 1
@@ -61,7 +106,7 @@ pub fn extract_kotlin(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
                     exported: true,
                     start_line: t.line,
                     end_line: t.line,
-                    signature: line_slice(src, t.line),
+                    signature: line_slice_at(src, t.start),
                     enclosing: "",
                     complexity: 1,
                     param_count: 0,
@@ -74,16 +119,40 @@ pub fn extract_kotlin(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
         if (t.kind == .Ident && tok_is(src, t, "import") && i + 1 < n) {
             let p = i + 1
             let path_s = ""
+            let last_seg = ""
             let is_star = false
             while (p < n && toks[p].line == t.line && (toks[p].kind == .Ident || toks[p].kind == .Dot || toks[p].kind == .Star)) {
-                if (toks[p].kind == .Star) { is_star = true }
+                if (toks[p].kind == .Ident && tok_is(src, toks[p], "as")) {
+                    break
+                }
+                if (toks[p].kind == .Star) {
+                    is_star = true
+                    last_seg = ""
+                } else if (toks[p].kind == .Ident) {
+                    last_seg = tok_text(src, toks[p])
+                }
                 path_s.push(tok_text(src, toks[p]))
                 p += 1
             }
+            let alias = ""
+            if (p < n && toks[p].line == t.line && toks[p].kind == .Ident && tok_is(src, toks[p], "as")) {
+                p += 1
+                if (p < n && toks[p].line == t.line && toks[p].kind == .Ident) {
+                    alias = tok_text(src, toks[p])
+                    p += 1
+                }
+            }
             if (!path_s.is_empty()) {
+                let imp_names: Vec<str> = []
+                if (!is_star && !last_seg.is_empty()) {
+                    imp_names.push(last_seg.clone())
+                    if (!alias.is_empty() && alias != last_seg) {
+                        imp_names.push(alias)
+                    }
+                }
                 imports.push(ImportEntry {
                     specifier: path_s,
-                    names: [],
+                    names: imp_names,
                     is_reexport: false,
                     is_star: is_star,
                     is_type_only: false,
@@ -95,9 +164,10 @@ pub fn extract_kotlin(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
             continue
         }
 
-        let is_private = i > 0 && toks[i - 1].kind == .Ident && (tok_is(src, toks[i - 1], "private") || tok_is(src, toks[i - 1], "internal"))
+        let is_private = kt_is_private(src, toks, i)
 
-        if (t.kind == .Ident && tok_is(src, t, "fun") && i + 1 < n) {
+        if (t.kind == .Ident && tok_is(src, t, "fun") && i + 1 < n &&
+            !(toks[i + 1].kind == .Ident && tok_is(src, toks[i + 1], "interface"))) {
             let p = i + 1
             if (p < n && toks[p].kind == .LAngle) {
                 p = (match_delim(toks, p, .LAngle, .RAngle) ?? p) + 1
@@ -133,7 +203,7 @@ pub fn extract_kotlin(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
                     exported: !is_private,
                     start_line: t.line,
                     end_line: end_line,
-                    signature: line_slice(src, t.line),
+                    signature: line_slice_at(src, t.start),
                     enclosing: cur_enclosing,
                     complexity: comp,
                     param_count: pcount,
@@ -143,7 +213,68 @@ pub fn extract_kotlin(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
             }
         }
 
-        if (t.kind == .Ident && i + 1 < n && toks[i + 1].kind == .Ident) {
+        if (t.kind == .Ident && tok_is(src, t, "typealias") && i + 1 < n && toks[i + 1].kind == .Ident) {
+            let name = tok_text(src, toks[i + 1])
+            defs.push(SymbolDef {
+                name: name,
+                kind: .TypeAlias,
+                exported: !is_private,
+                start_line: t.line,
+                end_line: t.line,
+                signature: line_slice_at(src, t.start),
+                enclosing: cur_enclosing,
+                complexity: 1,
+                param_count: 0,
+            })
+            i += 2
+            continue
+        }
+
+        if (t.kind == .Ident && brace_depth == 0 && paren_depth == 0 && cur_enclosing.is_empty() &&
+            (tok_is(src, t, "val") || tok_is(src, t, "var")) && i + 1 < n && toks[i + 1].kind == .Ident) {
+            let p = i + 1
+            let name = tok_text(src, toks[p])
+            while (p + 2 < n && toks[p + 1].kind == .Dot && toks[p + 2].kind == .Ident && toks[p + 2].line == t.line) {
+                p += 2
+                name = tok_text(src, toks[p])
+            }
+            defs.push(SymbolDef {
+                name: name,
+                kind: .Const,
+                exported: !is_private,
+                start_line: t.line,
+                end_line: t.line,
+                signature: line_slice_at(src, t.start),
+                enclosing: cur_enclosing,
+                complexity: 1,
+                param_count: 0,
+            })
+            i = p + 1
+            continue
+        }
+
+        let after_member = i > 0 && (toks[i - 1].kind == .ColonColon || toks[i - 1].kind == .Dot)
+        if (!after_member && t.kind == .Ident && tok_is(src, t, "object") && i + 1 < n && toks[i + 1].kind == .Colon) {
+            let k = i + 2
+            while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi && toks[k].line <= t.line + 3) {
+                if (toks[k].kind == .LParen) {
+                    k = (match_delim(toks, k, .LParen, .RParen) ?? k) + 1
+                    continue
+                }
+                if (toks[k].kind == .LAngle) {
+                    k = (match_delim(toks, k, .LAngle, .RAngle) ?? k) + 1
+                    continue
+                }
+                k += 1
+            }
+            if (k < n && toks[k].kind == .LBrace) {
+                scope_names.push("<object>")
+                scope_depths.push(brace_depth + 1)
+            }
+            i += 2
+            continue
+        }
+        if (!after_member && t.kind == .Ident && i + 1 < n && toks[i + 1].kind == .Ident) {
             let kind_opt: Option<SymbolKind> = if (tok_is(src, t, "class")) { .Some(.Class) }
                 else if (tok_is(src, t, "interface")) { .Some(.Interface) }
                 else if (tok_is(src, t, "object")) { .Some(.Object) }
@@ -155,7 +286,27 @@ pub fn extract_kotlin(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
                     final_kind = .Enum
                 }
                 let k = i + 2
-                while (k < n && toks[k].kind != .LBrace && toks[k].line <= t.line + 3) { k += 1 }
+                while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi && toks[k].line <= t.line + 3) {
+                    if (toks[k].kind == .LParen) {
+                        k = (match_delim(toks, k, .LParen, .RParen) ?? k) + 1
+                        continue
+                    }
+                    if (toks[k].kind == .LAngle) {
+                        k = (match_delim(toks, k, .LAngle, .RAngle) ?? k) + 1
+                        continue
+                    }
+                    if (toks[k].line > t.line && toks[k].kind == .Ident &&
+                        (tok_is(src, toks[k], "class") || tok_is(src, toks[k], "interface") ||
+                         tok_is(src, toks[k], "object") || tok_is(src, toks[k], "fun") ||
+                         tok_is(src, toks[k], "val") || tok_is(src, toks[k], "var") ||
+                         tok_is(src, toks[k], "typealias") || tok_is(src, toks[k], "enum") ||
+                         tok_is(src, toks[k], "data") || tok_is(src, toks[k], "sealed") ||
+                         tok_is(src, toks[k], "const") || tok_is(src, toks[k], "private") ||
+                         tok_is(src, toks[k], "internal") || tok_is(src, toks[k], "public"))) {
+                        break
+                    }
+                    k += 1
+                }
                 let end_line = t.line
                 if (k < n && toks[k].kind == .LBrace) {
                     end_line = toks[match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)].line
@@ -168,7 +319,7 @@ pub fn extract_kotlin(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
                     exported: !is_private,
                     start_line: t.line,
                     end_line: end_line,
-                    signature: line_slice(src, t.line),
+                    signature: line_slice_at(src, t.start),
                     enclosing: cur_enclosing,
                     complexity: 1,
                     param_count: 0,

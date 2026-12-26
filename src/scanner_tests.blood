@@ -148,6 +148,40 @@ impl Runner for Config {
     assert(has_ref(facts.refs, "do_work"))
 }
 
+test "rust attributes macros statics unsafe and impl targets" {
+    let src = """
+#[path = "alt/inner.rs"]
+mod inner;
+#[macro_export]
+macro_rules! my_macro {
+    () => {};
+}
+pub static GLOBAL: u64 = 1;
+pub const unsafe fn dangerous() {}
+pub async fn fetch_data() {}
+pub unsafe trait SafeMarker {}
+unsafe impl SafeMarker for &'static mut crate::pkg::Target {
+    fn ping(&self) {}
+}
+pub use crate::foo::{Bar, Baz as Qux};
+"""
+    let facts = extract_file("lib.rs", src, 0)
+    assert(facts.lang == .Rust)
+    assert(has_import(facts.imports, "mod alt/inner.rs"))
+    assert(has_import(facts.imports, "crate::foo::Bar"))
+    assert(has_import(facts.imports, "crate::foo::Baz"))
+    assert(has_def(facts.defs, "my_macro", .Function))
+    let .Some(mac) = find_def(facts.defs, "my_macro") else { assert(false); return }
+    assert(mac.exported)
+    assert(has_def(facts.defs, "GLOBAL", .Const))
+    assert(has_def(facts.defs, "dangerous", .Function))
+    assert(has_def(facts.defs, "fetch_data", .Function))
+    assert(has_def(facts.defs, "SafeMarker", .Trait))
+    assert(has_def(facts.defs, "Target", .Impl))
+    let .Some(ping) = find_def(facts.defs, "ping") else { assert(false); return }
+    assert(ping.enclosing == "Target")
+}
+
 test "go imports methods and types" {
     let src = """
 package main
@@ -178,6 +212,72 @@ func helper() {}
     assert(has_ref(facts.refs, "Println"))
 }
 
+test "go generics closures aliases const var and special imports" {
+    let src = """
+package app
+import _ "embed"
+import . "math"
+import (
+    alias "fmt"
+    _ "net/http/pprof"
+    . "strings"
+)
+type (
+    ID = string
+    Cmd func() Msg
+    Box[T any] struct {
+        OnEvent func(msg Msg) Cmd
+        Value T
+    }
+    Constraint[T comparable] interface {
+        Key() T
+    }
+)
+const (
+    DefaultPort = 8080
+    _ = iota
+    MaxRetries
+)
+var ErrNotFound = "missing"
+func Map[T any, U any](items []T, fn func(T) U) []U {
+    cb := func(x int) int { return x + 1 }
+    return helper(cb, items, fn)
+}
+func (s *Box[T]) Get() T {
+    return s.Value
+}
+"""
+    let facts = extract_file("app.go", src, 0)
+    assert(facts.lang == .Go)
+    assert(has_import(facts.imports, "embed"))
+    assert(has_import(facts.imports, "math"))
+    assert(facts.imports[1].is_star)
+    assert(has_import(facts.imports, "fmt"))
+    assert(has_import(facts.imports, "net/http/pprof"))
+    assert(has_import(facts.imports, "strings"))
+    assert(facts.imports[4].is_star)
+    assert(has_def(facts.defs, "ID", .TypeAlias))
+    assert(has_def(facts.defs, "Cmd", .TypeAlias))
+    assert(has_def(facts.defs, "Box", .Struct))
+    assert(has_def(facts.defs, "Constraint", .Interface))
+    assert(has_def(facts.defs, "DefaultPort", .Const))
+    assert(has_def(facts.defs, "MaxRetries", .Const))
+    assert(has_def(facts.defs, "ErrNotFound", .Const))
+    assert(!has_def(facts.defs, "_", .Const))
+    assert(has_def(facts.defs, "Map", .Function))
+    assert(has_def(facts.defs, "Get", .Method))
+    // Must not misclassify closures, struct field func types, or type aliases as methods.
+    assert(!has_def(facts.defs, "Cmd", .Method))
+    assert(!has_def(facts.defs, "Msg", .Method))
+    assert(!has_def(facts.defs, "int", .Method))
+    assert(!has_def(facts.defs, "U", .Method))
+    let .Some(map_fn) = find_def(facts.defs, "Map") else { assert(false); return }
+    assert(map_fn.param_count == 2)
+    let .Some(get_fn) = find_def(facts.defs, "Get") else { assert(false); return }
+    assert(get_fn.enclosing == "Box")
+    assert(has_ref(facts.refs, "helper"))
+}
+
 test "python decorators imports and indent" {
     let src = """
 import os
@@ -200,6 +300,7 @@ async def fetch_all(ids):
     assert(facts.lang == .Python)
     assert(has_import(facts.imports, "os"))
     assert(has_import(facts.imports, "typing"))
+    assert(facts.imports[1].names[1] == "Optional")
     assert(has_def(facts.defs, "User", .Class))
     assert(has_def(facts.defs, "greet", .Method))
     assert(has_def(facts.defs, "fetch_all", .Function))
@@ -209,6 +310,90 @@ async def fetch_all(ids):
     assert(g.enclosing == "User")
     assert(g.end_line == 11)
     assert(has_ref(facts.refs, "helper"))
+}
+
+test "python nested fn constants type aliases reexports and type checking" {
+    let src = """
+from __future__ import annotations
+from typing import TYPE_CHECKING, TypeAlias, TypeVar, Final
+
+if TYPE_CHECKING:
+    from .models import User as UserModel
+
+from .app import FastAPI as FastAPI
+from .utils import (
+    alpha,
+    beta as b_alias,
+)
+from .cont import one, \\
+    two
+
+__version__ = "1.0.0"
+__all__ = ["FastAPI", "MAX_ITEMS"]
+MAX_ITEMS = 42
+LIMIT: Final[int] = 10
+T = TypeVar("T")
+DecoratedCallable = TypeVar("DecoratedCallable")
+MyList: TypeAlias = list[str]
+type UserId = int
+
+def outer(x):
+    def inner(y):
+        assert(y)
+        return y
+    return inner(x)
+
+class Box:
+    def method(self):
+        def nested():
+            return 1
+        return nested()
+"""
+    let facts = extract_file("pkg.py", src, 0)
+    assert(facts.lang == .Python)
+    // TYPE_CHECKING import is marked type-only and keeps original name
+    let tc_found = false
+    let reexport_found = false
+    let cont_found = false
+    for im in facts.imports {
+        if (im.specifier == ".models") {
+            assert(im.is_type_only)
+            assert(im.names.len() == 1 && im.names[0] == "User")
+            tc_found = true
+        }
+        if (im.specifier == ".app") {
+            assert(!im.is_type_only)
+            assert(im.is_reexport)
+            assert(im.names.len() == 1 && im.names[0] == "FastAPI")
+            reexport_found = true
+        }
+        if (im.specifier == ".utils") {
+            assert(!im.is_type_only)
+            assert(im.names.len() == 2 && im.names[0] == "alpha" && im.names[1] == "beta")
+        }
+        if (im.specifier == ".cont") {
+            assert(im.names.len() == 2 && im.names[0] == "one" && im.names[1] == "two")
+            cont_found = true
+        }
+    }
+    assert(tc_found)
+    assert(reexport_found)
+    assert(cont_found)
+    // Module-level constants and type aliases
+    assert(has_def(facts.defs, "__version__", .Const))
+    assert(has_def(facts.defs, "__all__", .Const))
+    assert(has_def(facts.defs, "MAX_ITEMS", .Const))
+    assert(has_def(facts.defs, "LIMIT", .Const))
+    assert(has_def(facts.defs, "DecoratedCallable", .TypeAlias))
+    assert(has_def(facts.defs, "MyList", .TypeAlias))
+    assert(has_def(facts.defs, "UserId", .TypeAlias))
+    // Nested functions are Functions, class methods are Methods
+    assert(has_def(facts.defs, "outer", .Function))
+    assert(has_def(facts.defs, "inner", .Function))
+    assert(has_def(facts.defs, "method", .Method))
+    assert(has_def(facts.defs, "nested", .Function))
+    // Control keyword assert() is not a ref site
+    assert(!has_ref(facts.refs, "assert"))
 }
 
 test "swift types and funcs" {
@@ -235,6 +420,58 @@ extension Item {
     assert(has_def(facts.defs, "Status", .Enum))
     assert(has_def(facts.defs, "describe", .Method))
     assert(has_ref(facts.refs, "print"))
+}
+
+test "swift imports modifiers and multiline funcs" {
+    let src = """
+import Foundation
+@testable import CoreKit
+public import struct FoundationEssentials.Data
+@_exported import class MyModule.Client
+private final class HiddenBox {
+    fileprivate static func compute(
+        a: Int,
+        b: Int,
+        c: Int,
+        d: Int,
+        e: Int,
+        f: Int,
+        g: Int
+    ) -> Int {
+        return a + b
+    }
+}
+extension HiddenBox.Inner {
+    func ping() {}
+}
+"""
+    let facts = extract_file("Imports.swift", src, 0)
+    assert(facts.lang == .Swift)
+    assert(has_import(facts.imports, "Foundation"))
+    assert(has_import(facts.imports, "CoreKit"))
+    assert(has_import(facts.imports, "FoundationEssentials.Data"))
+    assert(has_import(facts.imports, "MyModule.Client"))
+    let found_data = false
+    let found_reexport = false
+    for im in facts.imports {
+        if (im.specifier == "FoundationEssentials.Data") {
+            assert(im.names.len() == 1 && im.names[0] == "Data")
+            found_data = true
+        }
+        if (im.specifier == "MyModule.Client") {
+            assert(im.is_reexport)
+            assert(im.names.len() == 1 && im.names[0] == "Client")
+            found_reexport = true
+        }
+    }
+    assert(found_data)
+    assert(found_reexport)
+    let .Some(box_def) = find_def(facts.defs, "HiddenBox") else { assert(false); return }
+    assert(box_def.kind == .Class && !box_def.exported)
+    let .Some(comp_def) = find_def(facts.defs, "compute") else { assert(false); return }
+    assert(comp_def.kind == .Method && !comp_def.exported)
+    assert(comp_def.end_line > comp_def.start_line + 8)
+    assert(has_def(facts.defs, "HiddenBox.Inner", .Extension))
 }
 
 test "kotlin package and classes" {
@@ -280,6 +517,39 @@ test "blood namespace and raw strings" {
     assert(has_ref(facts.refs, "show"))
 }
 
+test "blood needs clause type alias use import and type refs" {
+    let src = """
+namespace demo.app
+use demo.model
+pub type ItemId = u64
+pub fn load(x: Config) -> (Vec<ItemId>, Option<Config>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (x.ok) {
+        let m = Mode.Fast
+        let v = Result.Ok(m)
+        let _ = v
+        let _ = helper(x)
+    }
+    (vec_new(), .None)
+}
+"""
+    let facts = extract_file("loader.blood", src, 0)
+    assert(facts.lang == .Blood)
+    assert(has_import(facts.imports, "demo.model"))
+    assert(has_def(facts.defs, "ItemId", .TypeAlias))
+    let .Some(l) = find_def(facts.defs, "load") else { assert(false); return }
+    assert(l.exported)
+    assert(l.param_count == 1)
+    assert(l.end_line == 12)
+    assert(l.complexity == 2)
+    assert(has_ref(facts.refs, "Config"))
+    assert(has_ref(facts.refs, "Mode"))
+    assert(has_ref(facts.refs, "helper"))
+    assert(!has_ref(facts.refs, "Vec"))
+    assert(!has_ref(facts.refs, "Option"))
+    assert(!has_ref(facts.refs, "Result"))
+    assert(!has_ref(facts.refs, "None"))
+}
+
 test "astro frontmatter and components" {
     let src = """
 ---
@@ -301,24 +571,104 @@ const title = "Home";
     assert(!has_ref(facts.refs, "div"))
 }
 
+test "astro line offsets scripts styles comments and dotted tags" {
+    let src = """
+---
+import { getData } from './data';
+export interface Props {
+  title: string;
+}
+export const prerender = true;
+const dashed = "---not-a-fence";
+---
+<!-- <CommentedOut /> -->
+<Layout>
+  <Tabs.Panel>
+    <Slot />
+  </Tabs.Panel>
+</Layout>
+<style>
+  /* <StyleFake /> */
+  .box { color: red; }
+</style>
+<script src="../scripts/entry"></script>
+<script src="https://example.com/ext.js"></script>
+<script type="application/ld+json">
+  { "name": "<JsonFake />" }
+</script>
+<script>
+  import { init } from '@/scripts/init';
+  init();
+</script>
+"""
+    let facts = extract_file("page.astro", src, 0)
+    assert(facts.lang == .Astro)
+    let .Some(props) = find_def(facts.defs, "Props") else { assert(false); return }
+    assert(props.start_line == 3)
+    assert(props.end_line == 5)
+    assert(props.exported)
+    assert(has_def(facts.defs, "prerender", .Const))
+    assert(has_import(facts.imports, "./data"))
+    assert(has_import(facts.imports, "../scripts/entry"))
+    assert(has_import(facts.imports, "@/scripts/init"))
+    assert(!has_import(facts.imports, "https://example.com/ext.js"))
+    assert(has_ref(facts.refs, "Layout"))
+    assert(has_ref(facts.refs, "Tabs"))
+    assert(has_ref(facts.refs, "init"))
+    assert(!has_ref(facts.refs, "CommentedOut"))
+    assert(!has_ref(facts.refs, "StyleFake"))
+    assert(!has_ref(facts.refs, "JsonFake"))
+}
+
 test "sql create definitions" {
     let src = """
 -- schema comment
-CREATE TABLE IF NOT EXISTS users (id INT PRIMARY KEY);
-CREATE OR REPLACE VIEW active_users AS SELECT * FROM users;
+\\ir ./types.sql
+\\i 'migrations/base.sql'
+CREATE SCHEMA IF NOT EXISTS app;
+CREATE TYPE public.user_role AS ENUM ('admin', 'member');
+CREATE TABLE IF NOT EXISTS public.users (id INT PRIMARY KEY);
+CREATE TABLE "billing"."invoices" (
+    id INT PRIMARY KEY,
+    user_id INT REFERENCES public.users(id) ON UPDATE CASCADE
+);
+CREATE TABLE `analytics`.`events` (id INT PRIMARY KEY);
+CREATE OR REPLACE VIEW active_users AS SELECT * FROM public.users JOIN "billing"."invoices" ON invoices.user_id = users.id;
+CREATE MATERIALIZED VIEW mv_user_stats AS SELECT * FROM active_users;
 CREATE TEMP TABLE scratch (x INT);
-CREATE UNIQUE INDEX idx_users_id ON users(id);
-CREATE TRIGGER trg_users AFTER INSERT ON users BEGIN SELECT 1; END;
-CREATE FUNCTION my_fn() RETURNS INT;
+CREATE UNIQUE INDEX CONCURRENTLY idx_users_id ON public.users(id);
+CREATE TRIGGER trg_users AFTER INSERT ON public.users BEGIN SELECT 1; END;
+CREATE FUNCTION my_fn(a INT, b INT) RETURNS INT;
+CREATE PROCEDURE sync_users(batch INT) LANGUAGE SQL AS $$ UPDATE public.users SET id = id; $$;
+ALTER TABLE ONLY public.users ADD COLUMN email TEXT;
+INSERT INTO "billing"."invoices" VALUES (1, 1);
+TRUNCATE TABLE `analytics`.`events`;
+SELECT * FROM pg_catalog.pg_tables;
 """
     let facts = extract_file("schema.sql", src, 0)
     assert(facts.lang == .Sql)
-    assert(has_def(facts.defs, "users", .Table))
+    assert(has_import(facts.imports, "./types.sql"))
+    assert(has_import(facts.imports, "migrations/base.sql"))
+    assert(has_def(facts.defs, "app", .Module))
+    assert(has_def(facts.defs, "public.user_role", .TypeAlias))
+    assert(has_def(facts.defs, "public.users", .Table))
+    assert(has_def(facts.defs, "billing.invoices", .Table))
+    assert(has_def(facts.defs, "analytics.events", .Table))
     assert(has_def(facts.defs, "active_users", .View))
+    assert(has_def(facts.defs, "mv_user_stats", .View))
     assert(has_def(facts.defs, "scratch", .Table))
     assert(has_def(facts.defs, "idx_users_id", .Index))
     assert(has_def(facts.defs, "trg_users", .Trigger))
     assert(has_def(facts.defs, "my_fn", .Function))
+    assert(has_def(facts.defs, "sync_users", .Function))
+    let .Some(fn_def) = find_def(facts.defs, "my_fn") else { assert(false); return }
+    assert(fn_def.param_count == 2)
+    assert(has_ref(facts.refs, "public.users"))
+    assert(has_ref(facts.refs, "billing.invoices"))
+    assert(has_ref(facts.refs, "analytics.events"))
+    assert(has_ref(facts.refs, "active_users"))
+    assert(!has_ref(facts.refs, "CASCADE"))
+    assert(!has_ref(facts.refs, "pg_catalog.pg_tables"))
 }
 
 test "markdown headings and links" {
@@ -339,6 +689,69 @@ See [Guide](./guide.md) and [External](https://example.com).
     assert(has_import(facts.imports, "./guide.md"))
     assert(!has_import(facts.imports, "https://example.com"))
     assert(!has_import(facts.imports, "./skip.md"))
+}
+
+test "markdown frontmatter, nested fences, images, ref links, wikilinks, and mdx imports" {
+    let src = """
+---
+title: "Getting Started"
+# not a yaml heading
+slug: getting-started
+---
+import Demo from './Demo.tsx'
+import Other from './other.mdx'
+import Pkg from '@astrojs/starlight/components'
+
+````md
+```bash
+# comment inside nested fence
+echo hi
+```
+[nope](./inside-fence.md)
+````
+
+Read [Intro](../guide/intro.mdx#section "Title"), [Ref][ref1], [[my-note|My Note]], and `inline [fake](./fake.md)`.
+Ignore ![diagram](./arch.png), [Mail](mailto:hi@example.com), and [Anchor](#top).
+
+[ref1]: ./ref.md "Reference"
+[ref_ang]: <./angle.md>
+[ref_ext]: https://example.com/page
+
+### Section Three
+"""
+    let facts = extract_file("docs/start.mdx", src, 0)
+    assert(facts.lang == .Markdown)
+    assert(has_def(facts.defs, "Getting Started", .Heading))
+    assert(has_def(facts.defs, "Section Three", .Heading))
+    assert(!has_def(facts.defs, "not a yaml heading", .Heading))
+    assert(!has_def(facts.defs, "comment inside nested fence", .Heading))
+    assert(has_import(facts.imports, "./Demo.tsx"))
+    assert(has_import(facts.imports, "./other.mdx"))
+    assert(has_import(facts.imports, "../guide/intro.mdx#section"))
+    assert(has_import(facts.imports, "./ref.md"))
+    assert(has_import(facts.imports, "./angle.md"))
+    assert(has_import(facts.imports, "my-note"))
+    assert(!has_import(facts.imports, "./inside-fence.md"))
+    assert(!has_import(facts.imports, "./fake.md"))
+    assert(!has_import(facts.imports, "./arch.png"))
+    assert(!has_import(facts.imports, "mailto:hi@example.com"))
+    assert(!has_import(facts.imports, "#top"))
+    assert(!has_import(facts.imports, "https://example.com/page"))
+}
+
+test "python raw string escaped quote does not swallow defs" {
+    let src = r#"
+def _build_regex():
+    name_chars = r'[\w.!#$%&\'*+\-/=?^_`{|}~]'
+    return name_chars
+
+def validate_email(value: str):
+    return value
+"#
+    let facts = extract_file("networks.py", src, 0)
+    assert(facts.lang == .Python)
+    assert(has_def(facts.defs, "_build_regex", .Function))
+    assert(has_def(facts.defs, "validate_email", .Function))
 }
 
 test "unknown file fallback" {

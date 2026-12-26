@@ -134,22 +134,38 @@ priv fn ts_is_arrow_fn_at(toks: [Token], start_idx: u64, src: str) -> Option<(u6
     }
     if (p >= n) { return .None }
     let param_count: u64 = 0
+    let is_single_ident = false
     if (toks[p].kind == .LParen) {
         let .Some(close_p) = match_delim(toks, p, .LParen, .RParen) else { return .None }
         param_count = count_params(toks, p, close_p)
         p = close_p + 1
     } else if (toks[p].kind == .Ident) {
         param_count = 1
+        is_single_ident = true
         p += 1
     } else {
         return .None
     }
-    let scan = p
+    if (p >= n) { return .None }
+    if (toks[p].kind == .FatArrow) {
+        let body_start = p + 1
+        if (body_start < n && toks[body_start].kind == .LBrace) {
+            let close_b = match_delim(toks, body_start, .LBrace, .RBrace) ?? (n - 1)
+            return .Some((body_start, close_b, param_count))
+        }
+        return .Some((body_start, body_start, param_count))
+    }
+    if (is_single_ident || toks[p].kind != .Colon) {
+        return .None
+    }
+    let scan = p + 1
     let paren_d: u64 = 0
     let angle_d: u64 = 0
+    let brace_d: u64 = 0
+    let bracket_d: u64 = 0
     while (scan < n && scan < p + 48) {
         let k = toks[scan].kind
-        if (k == .FatArrow && paren_d == 0 && angle_d == 0) {
+        if (k == .FatArrow && paren_d == 0 && angle_d == 0 && brace_d == 0 && bracket_d == 0) {
             let body_start = scan + 1
             if (body_start < n && toks[body_start].kind == .LBrace) {
                 let close_b = match_delim(toks, body_start, .LBrace, .RBrace) ?? (n - 1)
@@ -157,15 +173,58 @@ priv fn ts_is_arrow_fn_at(toks: [Token], start_idx: u64, src: str) -> Option<(u6
             }
             return .Some((body_start, body_start, param_count))
         }
-        if (k == .Semi || k == .Eq) { return .None }
-        if (k == .LBrace && paren_d == 0 && angle_d == 0) { return .None }
-        if (k == .LParen) { paren_d += 1 }
-        else if (k == .RParen) { if (paren_d > 0) { paren_d -= 1 } }
-        else if (k == .LAngle) { angle_d += 1 }
+        if ((k == .Semi || k == .Eq || k == .Comma) && paren_d == 0 && angle_d == 0 && brace_d == 0 && bracket_d == 0) {
+            return .None
+        }
+        if (k == .LBrace) { brace_d += 1 }
+        else if (k == .RBrace) {
+            if (brace_d == 0) { return .None }
+            brace_d -= 1
+        } else if (k == .LBracket) { bracket_d += 1 }
+        else if (k == .RBracket) {
+            if (bracket_d == 0) { return .None }
+            bracket_d -= 1
+        } else if (k == .LParen) { paren_d += 1 }
+        else if (k == .RParen) {
+            if (paren_d == 0) { return .None }
+            paren_d -= 1
+        } else if (k == .LAngle) { angle_d += 1 }
         else if (k == .RAngle) { if (angle_d > 0) { angle_d -= 1 } }
         scan += 1
     }
     .None
+}
+
+priv fn ts_find_body_brace(toks: [Token], start_idx: u64) -> Option<u64> {
+    let n = toks.len()
+    let k = start_idx
+    while (k < n) {
+        let tk = toks[k].kind
+        if (tk == .LBrace) {
+            return .Some(k)
+        }
+        if (tk == .Semi) {
+            return .None
+        }
+        if (tk == .LAngle) {
+            k = (match_delim(toks, k, .LAngle, .RAngle) ?? k) + 1
+            continue
+        }
+        if (tk == .LParen) {
+            k = (match_delim(toks, k, .LParen, .RParen) ?? k) + 1
+            continue
+        }
+        if (tk == .LBracket) {
+            k = (match_delim(toks, k, .LBracket, .RBracket) ?? k) + 1
+            continue
+        }
+        k += 1
+    }
+    .None
+}
+
+priv fn ts_is_class_header_kw(src: str, tok: Token) -> bool {
+    tok_is(src, tok, "extends") || tok_is(src, tok, "implements")
 }
 
 priv fn ts_qualifier_before(src: str, toks: [Token], idx: u64) -> str {
@@ -370,17 +429,9 @@ pub fn extract_ts(src: str, toks: [Token], lang: Lang) -> (Vec<SymbolDef>, Vec<I
                     fp += 1
                 }
                 let pcount = ts_fn_param_count(toks, fp)
-                let k = fp
-                while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi) {
-                    if (toks[k].kind == .LParen) {
-                        k = (match_delim(toks, k, .LParen, .RParen) ?? k) + 1
-                    } else {
-                        k += 1
-                    }
-                }
                 let end_line = line
                 let comp: u64 = 1
-                if (k < n && toks[k].kind == .LBrace) {
+                if (ts_find_body_brace(toks, fp) is .Some(k)) {
                     let close_b = match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)
                     end_line = toks[close_b].line
                     comp = ts_complexity(src, toks, k, close_b)
@@ -401,18 +452,18 @@ pub fn extract_ts(src: str, toks: [Token], lang: Lang) -> (Vec<SymbolDef>, Vec<I
                 i = fp
                 continue
             }
-            if (p < n && tok_is(src, toks[p], "class") && p + 1 < n && toks[p + 1].kind == .Ident) {
+            if (p < n && tok_is(src, toks[p], "class") && p + 1 < n && toks[p + 1].kind == .Ident && !ts_is_class_header_kw(src, toks[p + 1])) {
                 let cname = tok_text(src, toks[p + 1])
-                let k = p + 2
-                while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi) { k += 1 }
+                let next_i = p + 2
                 let end_line = line
-                if (k < n && toks[k].kind == .LBrace) {
+                if (ts_find_body_brace(toks, p + 2) is .Some(k)) {
                     let close_b = match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)
                     end_line = toks[close_b].line
                     in_class = true
                     class_depth = brace_depth + 1
                     scope_names.push(cname.clone())
                     scope_depths.push(brace_depth + 1)
+                    next_i = k
                 }
                 defs.push(SymbolDef {
                     name: cname,
@@ -425,15 +476,13 @@ pub fn extract_ts(src: str, toks: [Token], lang: Lang) -> (Vec<SymbolDef>, Vec<I
                     complexity: 1,
                     param_count: 0,
                 })
-                i = p + 2
+                i = next_i
                 continue
             }
             if (p < n && tok_is(src, toks[p], "interface") && p + 1 < n && toks[p + 1].kind == .Ident) {
                 let iname = tok_text(src, toks[p + 1])
-                let k = p + 2
-                while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi) { k += 1 }
                 let end_line = line
-                if (k < n && toks[k].kind == .LBrace) {
+                if (ts_find_body_brace(toks, p + 2) is .Some(k)) {
                     let close_b = match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)
                     end_line = toks[close_b].line
                 }
@@ -501,6 +550,10 @@ pub fn extract_ts(src: str, toks: [Token], lang: Lang) -> (Vec<SymbolDef>, Vec<I
                     if (ts_is_arrow_fn_at(toks, eq_idx + 1, src) is .Some((body_s, body_e, pcount))) {
                         let end_line = if (toks[body_s].kind == .LBrace) { toks[body_e].line } else { ts_expr_end(toks, body_s) }
                         let comp = if (toks[body_s].kind == .LBrace) { ts_complexity(src, toks, body_s, body_e) } else { 1 }
+                        if (toks[body_s].kind == .LBrace) {
+                            scope_names.push(vname.clone())
+                            scope_depths.push(brace_depth + 1)
+                        }
                         defs.push(SymbolDef {
                             name: vname,
                             kind: .ArrowFn,
@@ -560,17 +613,9 @@ pub fn extract_ts(src: str, toks: [Token], lang: Lang) -> (Vec<SymbolDef>, Vec<I
             if (fp < n && toks[fp].kind == .Ident) {
                 let fname = tok_text(src, toks[fp])
                 let pcount = ts_fn_param_count(toks, fp + 1)
-                let k = fp + 1
-                while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi) {
-                    if (toks[k].kind == .LParen) {
-                        k = (match_delim(toks, k, .LParen, .RParen) ?? k) + 1
-                    } else {
-                        k += 1
-                    }
-                }
                 let end_line = line
                 let comp: u64 = 1
-                if (k < n && toks[k].kind == .LBrace) {
+                if (ts_find_body_brace(toks, fp + 1) is .Some(k)) {
                     let close_b = match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)
                     end_line = toks[close_b].line
                     comp = ts_complexity(src, toks, k, close_b)
@@ -593,18 +638,18 @@ pub fn extract_ts(src: str, toks: [Token], lang: Lang) -> (Vec<SymbolDef>, Vec<I
             }
         }
 
-        if (t.kind == .Ident && tok_is(src, t, "class") && i + 1 < n && toks[i + 1].kind == .Ident) {
+        if (t.kind == .Ident && tok_is(src, t, "class") && i + 1 < n && toks[i + 1].kind == .Ident && !ts_is_class_header_kw(src, toks[i + 1])) {
             let cname = tok_text(src, toks[i + 1])
-            let k = i + 2
-            while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi) { k += 1 }
+            let next_i = i + 2
             let end_line = t.line
-            if (k < n && toks[k].kind == .LBrace) {
+            if (ts_find_body_brace(toks, i + 2) is .Some(k)) {
                 let close_b = match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)
                 end_line = toks[close_b].line
                 in_class = true
                 class_depth = brace_depth + 1
                 scope_names.push(cname.clone())
                 scope_depths.push(brace_depth + 1)
+                next_i = k
             }
             defs.push(SymbolDef {
                 name: cname,
@@ -617,16 +662,14 @@ pub fn extract_ts(src: str, toks: [Token], lang: Lang) -> (Vec<SymbolDef>, Vec<I
                 complexity: 1,
                 param_count: 0,
             })
-            i += 2
+            i = next_i
             continue
         }
 
         if (t.kind == .Ident && tok_is(src, t, "interface") && i + 1 < n && toks[i + 1].kind == .Ident) {
             let iname = tok_text(src, toks[i + 1])
-            let k = i + 2
-            while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi) { k += 1 }
             let end_line = t.line
-            if (k < n && toks[k].kind == .LBrace) {
+            if (ts_find_body_brace(toks, i + 2) is .Some(k)) {
                 let close_b = match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)
                 end_line = toks[close_b].line
             }
@@ -700,6 +743,10 @@ pub fn extract_ts(src: str, toks: [Token], lang: Lang) -> (Vec<SymbolDef>, Vec<I
                 if (ts_is_arrow_fn_at(toks, eq_idx + 1, src) is .Some((body_s, body_e, pcount))) {
                     let end_line = if (toks[body_s].kind == .LBrace) { toks[body_e].line } else { ts_expr_end(toks, body_s) }
                     let comp = if (toks[body_s].kind == .LBrace) { ts_complexity(src, toks, body_s, body_e) } else { 1 }
+                    if (toks[body_s].kind == .LBrace) {
+                        scope_names.push(vname.clone())
+                        scope_depths.push(brace_depth + 1)
+                    }
                     defs.push(SymbolDef {
                         name: vname,
                         kind: .ArrowFn,
@@ -733,28 +780,34 @@ pub fn extract_ts(src: str, toks: [Token], lang: Lang) -> (Vec<SymbolDef>, Vec<I
             }
         }
 
-        if (in_class && brace_depth == class_depth && t.kind == .Ident && i + 1 < n && toks[i + 1].kind == .LParen && !ts_is_non_call_kw(src, t)) {
-            if (match_delim(toks, i + 1, .LParen, .RParen) is .Some(close_p)) {
-                let pcount = count_params(toks, i + 1, close_p)
-                let k = close_p + 1
-                while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi && toks[k].line <= toks[close_p].line + 2) {
-                    k += 1
+        if (in_class && brace_depth == class_depth && t.kind == .Ident && !ts_is_non_call_kw(src, t)) {
+            let mp = i + 1
+            if (mp < n && toks[mp].kind == .LAngle) {
+                if (match_delim(toks, mp, .LAngle, .RAngle) is .Some(close_ang)) {
+                    mp = close_ang + 1
                 }
-                if (k < n && toks[k].kind == .LBrace) {
-                    let close_b = match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)
-                    defs.push(SymbolDef {
-                        name: tok_text(src, t),
-                        kind: .Method,
-                        exported: false,
-                        start_line: t.line,
-                        end_line: toks[close_b].line,
-                        signature: line_slice_at(src, t.start),
-                        enclosing: cur_enclosing,
-                        complexity: ts_complexity(src, toks, k, close_b),
-                        param_count: pcount,
-                    })
-                    i = close_p + 1
-                    continue
+            }
+            if (mp < n && toks[mp].kind == .LParen) {
+                if (match_delim(toks, mp, .LParen, .RParen) is .Some(close_p)) {
+                    let pcount = count_params(toks, mp, close_p)
+                    if (ts_find_body_brace(toks, close_p + 1) is .Some(k)) {
+                        if (toks[k].line <= toks[close_p].line + 4) {
+                            let close_b = match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)
+                            defs.push(SymbolDef {
+                                name: tok_text(src, t),
+                                kind: .Method,
+                                exported: false,
+                                start_line: t.line,
+                                end_line: toks[close_b].line,
+                                signature: line_slice_at(src, t.start),
+                                enclosing: cur_enclosing,
+                                complexity: ts_complexity(src, toks, k, close_b),
+                                param_count: pcount,
+                            })
+                            i = k
+                            continue
+                        }
+                    }
                 }
             }
         }

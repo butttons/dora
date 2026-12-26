@@ -34,7 +34,7 @@ src/
 │   ├── cache.blood   # Atomic binary cache (.bin + .bin.res)
 │   └── graph.blood   # CodeGraph, adjacency lists, symbol index, exact ref matching
 ├── lang/             # Built-in extractors (ts, rust, go, python, swift, kotlin, blood, astro, sql, md)
-├── resolve/          # Workspace & import resolvers (ts, rust, go, python, jsonc, project)
+├── resolve/          # Workspace & import resolvers (ts, rust, go, python, kotlin, swift, blood, sql, md, jsonc, project)
 ├── query/            # map, ls, inspect, refs, impact, deps, path, health, status
 ├── format/           # Text and JSON formatters
 └── *_tests.blood     # Unit and end-to-end tests
@@ -56,3 +56,7 @@ See [AGENTS.md](./AGENTS.md) for Blood conventions, performance guidelines, and 
 - `blood test` passes
 - If CLI commands, flags, or install steps changed, keep `SKILL.md`, `README.md`, `docs/public/llms.txt`, and `docs/src/pages/index.astro` in sync
 - If `docs/` changed, `cd docs && bun run build` passes
+
+## Running CI on PRs
+
+CI does not run automatically on every push. A repository maintainer (`OWNER`, `MEMBER`, or `COLLABORATOR`) triggers the test suite on a pull request by commenting `/test` on the PR. The workflow checks out the PR's exact `head.sha`, runs `blood check`, `blood lint`, `blood test`, and the binary smoke suite, and reports the `ci/test` commit status back to that commit.

@@ -5,10 +5,25 @@ pub struct GoModule {
     pub dir: str,
 }
 
+pub struct GoReplace {
+    pub old_path: str,
+    pub target_dir: str,
+}
+
 pub struct GoResolver {
     pub root: str,
     pub modules: Vec<GoModule>,
+    pub replaces: Vec<GoReplace>,
     pub dir_to_file: Map<str, u64>,
+}
+
+priv fn go_file_abs(norm_root: str, p: str) -> str {
+    let np = norm_path(p)
+    if (np.starts_with("/") || norm_root.is_empty() || norm_root == ".") {
+        np
+    } else {
+        join_norm(norm_root, np)
+    }
 }
 
 priv fn go_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -19,21 +34,129 @@ priv fn go_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     .Some(res)
 }
 
-priv fn parse_go_mod(mod_path: str, dir: str) -> Option<GoModule> needs { std.sys.Fs } {
+priv fn strip_go_comment(raw: str) -> str {
+    let n = raw.len()
+    let in_quote = false
+    let i: u64 = 0
+    while (i < n) {
+        let b = raw.byte(i)
+        if (b == 34) {
+            in_quote = !in_quote
+        } else if (!in_quote && b == 47 && i + 1 < n && raw.byte(i + 1) == 47) {
+            return raw[0..i].trim()
+        }
+        i += 1
+    }
+    raw.trim()
+}
+
+priv fn unquote_go_token(tok: str) -> str {
+    let t = tok.trim()
+    if (t.len() >= 2 && t.starts_with("\"") && t.ends_with("\"")) {
+        return t[1..t.len() - 1].clone()
+    }
+    t
+}
+
+priv fn go_is_local_path(target: str) -> bool {
+    target == "." || target == ".." ||
+    target.starts_with("./") || target.starts_with("../") ||
+    target.starts_with("/")
+}
+
+priv fn parse_go_replace_line(line: str, dir: str) -> Option<GoReplace> {
+    let idx = line.find("=>") catch {
+        std.NotFound { .. } => return .None,
+    }
+    let lhs = line[0..idx].trim()
+    let rhs = line[idx + 2..line.len()].trim()
+    if (lhs.is_empty() || rhs.is_empty()) {
+        return .None
+    }
+    // Extract first whitespace-delimited token from lhs (old module path)
+    let old_end: u64 = 0
+    while (old_end < lhs.len() && lhs.byte(old_end) != 32 && lhs.byte(old_end) != 9) {
+        old_end += 1
+    }
+    let old_path = unquote_go_token(lhs[0..old_end].clone())
+    // Extract first whitespace-delimited token from rhs (new path)
+    let new_end: u64 = 0
+    while (new_end < rhs.len() && rhs.byte(new_end) != 32 && rhs.byte(new_end) != 9) {
+        new_end += 1
+    }
+    let new_target = unquote_go_token(rhs[0..new_end].clone())
+    if (old_path.is_empty() || !go_is_local_path(new_target)) {
+        return .None
+    }
+    let target_dir = if (new_target.starts_with("/")) {
+        norm_path(new_target)
+    } else {
+        join_norm(dir, new_target)
+    }
+    .Some(GoReplace { old_path: old_path, target_dir: target_dir })
+}
+
+priv fn parse_go_mod(mod_path: str, dir: str) -> Option<(GoModule, Vec<GoReplace>)> needs { std.sys.Fs } {
     let .Some(text) = go_read_text_opt(mod_path) else { return .None }
+    let mod_name = ""
+    let replaces: Vec<GoReplace> = []
+    let in_replace = false
     for raw_line in text.lines() {
-        let line = raw_line.trim()
-        if (line.starts_with("module ")) {
-            let mod_name = line[7..line.len()].trim()
-            if (mod_name.starts_with("\"") && mod_name.ends_with("\"") && mod_name.len() >= 2) {
-                mod_name = mod_name[1..mod_name.len() - 1].clone()
+        let line = strip_go_comment(raw_line)
+        if (line.is_empty()) {
+            continue
+        }
+        if (in_replace) {
+            if (line == ")") {
+                in_replace = false
+                continue
             }
-            if (!mod_name.is_empty()) {
-                return .Some(GoModule { path: mod_name, dir: dir.clone() })
+            if (parse_go_replace_line(line, dir) is .Some(rep)) {
+                replaces.push(rep)
+            }
+            continue
+        }
+        if (line.starts_with("module ") || line.starts_with("module\t")) {
+            let candidate = unquote_go_token(line[6..line.len()].clone())
+            if (!candidate.is_empty()) {
+                mod_name = candidate
+            }
+            continue
+        }
+        if (line.starts_with("replace")) {
+            let rest = line[7..line.len()].trim()
+            if (rest == "(") {
+                in_replace = true
+                continue
+            }
+            if (rest.starts_with("(")) {
+                let inner = rest[1..rest.len()].trim()
+                if (inner.ends_with(")")) {
+                    let body = inner[0..inner.len() - 1].trim()
+                    if (parse_go_replace_line(body, dir) is .Some(rep)) {
+                        replaces.push(rep)
+                    }
+                } else {
+                    in_replace = true
+                    if (!inner.is_empty()) {
+                        if (parse_go_replace_line(inner, dir) is .Some(rep)) {
+                            replaces.push(rep)
+                        }
+                    }
+                }
+                continue
+            }
+            if (!rest.is_empty()) {
+                if (parse_go_replace_line(rest, dir) is .Some(rep)) {
+                    replaces.push(rep)
+                }
             }
         }
     }
-    .None
+    if (mod_name.is_empty()) {
+        return .None
+    }
+    .Some((GoModule { path: mod_name, dir: dir.clone() }, replaces))
 }
 
 priv fn parse_go_work_dirs(work_path: str, root: str) -> Vec<str> needs { std.sys.Fs } {
@@ -41,12 +164,8 @@ priv fn parse_go_work_dirs(work_path: str, root: str) -> Vec<str> needs { std.sy
     let .Some(text) = go_read_text_opt(work_path) else { return dirs }
     let in_use = false
     for raw_line in text.lines() {
-        let line = raw_line.trim()
-        if (line.is_empty() || line.starts_with("//")) {
-            continue
-        }
-        if (line.starts_with("use (")) {
-            in_use = true
+        let line = strip_go_comment(raw_line)
+        if (line.is_empty()) {
             continue
         }
         if (in_use) {
@@ -54,65 +173,175 @@ priv fn parse_go_work_dirs(work_path: str, root: str) -> Vec<str> needs { std.sy
                 in_use = false
                 continue
             }
-            let d = line.replace("\"", "")
+            let d = unquote_go_token(line)
             if (!d.is_empty()) {
                 dirs.push(join_norm(root, d))
             }
             continue
         }
-        if (line.starts_with("use ")) {
-            let d = line[4..line.len()].trim().replace("\"", "")
-            if (!d.is_empty()) {
-                dirs.push(join_norm(root, d))
+        if (line.starts_with("use")) {
+            let rest = line[3..line.len()].trim()
+            if (rest == "(") {
+                in_use = true
+                continue
+            }
+            if (rest.starts_with("(")) {
+                let inner = rest[1..rest.len()].trim()
+                if (inner.ends_with(")")) {
+                    let d = unquote_go_token(inner[0..inner.len() - 1].clone())
+                    if (!d.is_empty()) {
+                        dirs.push(join_norm(root, d))
+                    }
+                } else {
+                    in_use = true
+                    if (!inner.is_empty()) {
+                        let d = unquote_go_token(inner)
+                        if (!d.is_empty()) {
+                            dirs.push(join_norm(root, d))
+                        }
+                    }
+                }
+                continue
+            }
+            if (!rest.is_empty()) {
+                let d = unquote_go_token(rest)
+                if (!d.is_empty()) {
+                    dirs.push(join_norm(root, d))
+                }
             }
         }
     }
     dirs
 }
 
+priv fn go_file_stem(path: str) -> str {
+    let base = path.clone()
+    let slash = path.rfind("/") catch {
+        std.NotFound { .. } => {
+            if (base.ends_with(".go")) {
+                return base[0..base.len() - 3].clone()
+            }
+            return base
+        },
+    }
+    base = path[slash + 1..path.len()].clone()
+    if (base.ends_with(".go")) {
+        return base[0..base.len() - 3].clone()
+    }
+    base
+}
+
+priv fn go_dir_base(dir: str) -> str {
+    let slash = dir.rfind("/") catch {
+        std.NotFound { .. } => return dir.clone(),
+    }
+    dir[slash + 1..dir.len()].clone()
+}
+
+priv fn go_is_vendor_path(p: str) -> bool {
+    p.contains("/vendor/") || p.starts_with("vendor/")
+}
+
+priv fn go_try_add_mod(
+    dir: str,
+    mut seen_mod_dirs: Set<str>,
+    mut modules: Vec<GoModule>,
+    mut replaces: Vec<GoReplace>,
+) needs { std.sys.Fs } {
+    if (seen_mod_dirs.contains(dir)) {
+        return
+    }
+    let mp = join_norm(dir, "go.mod")
+    if (parse_go_mod(mp, dir) is .Some((gm, reps))) {
+        seen_mod_dirs.insert(gm.dir.clone())
+        modules.push(gm)
+        for r in reps {
+            replaces.push(GoReplace { old_path: r.old_path.clone(), target_dir: r.target_dir.clone() })
+        }
+    }
+}
+
 pub fn build_go_resolver(root: str, files: [FileFacts]) -> GoResolver needs { std.sys.Fs } {
     let norm_root = norm_path(root)
     let modules: Vec<GoModule> = []
+    let replaces: Vec<GoReplace> = []
     let seen_mod_dirs: Set<str> = Set.new()
+    let checked_dirs: Set<str> = Set.new()
+
     let work_path = join_norm(norm_root, "go.work")
     let work_dirs = parse_go_work_dirs(work_path, norm_root)
     for wd in work_dirs {
-        let mp = join_norm(wd, "go.mod")
-        if (parse_go_mod(mp, wd) is .Some(gm)) {
-            if (seen_mod_dirs.insert(gm.dir.clone())) {
-                modules.push(gm)
-            }
-        }
+        checked_dirs.insert(wd.clone())
+        go_try_add_mod(wd, mut seen_mod_dirs, mut modules, mut replaces)
     }
-    let root_mod = join_norm(norm_root, "go.mod")
-    if (parse_go_mod(root_mod, norm_root) is .Some(gm)) {
-        if (seen_mod_dirs.insert(gm.dir.clone())) {
-            modules.push(gm)
-        }
-    }
+
+    checked_dirs.insert(norm_root.clone())
+    go_try_add_mod(norm_root, mut seen_mod_dirs, mut modules, mut replaces)
+
     let dir_to_file: Map<str, u64> = Map.new()
     for i in 0..files.len() {
         let f = files[i]
         if (f.lang != .Go) {
             continue
         }
-        let d = dir_of(norm_path(f.path))
-        let is_test = f.path.ends_with("_test.go")
-        if (!dir_to_file.contains(d)) {
-            dir_to_file.insert(d, i)
-        } else if (!is_test) {
-            if (dir_to_file.lookup(d) is .Some(prev_idx)) {
-                if (files[prev_idx].path.ends_with("_test.go")) {
-                    dir_to_file.insert(d, i)
+        let abs_p = go_file_abs(norm_root, f.path)
+        let d = dir_of(abs_p)
+
+        // Discover nested go.mod files along ancestor directories up to norm_root.
+        if (!go_is_vendor_path(d)) {
+            let cur = d.clone()
+            while (cur.len() >= norm_root.len() && checked_dirs.insert(cur.clone())) {
+                if (cur == norm_root || cur.starts_with("${norm_root}/")) {
+                    go_try_add_mod(cur, mut seen_mod_dirs, mut modules, mut replaces)
                 }
+                let parent = dir_of(cur)
+                if (parent == cur || parent.is_empty()) {
+                    break
+                }
+                cur = parent
             }
+        }
+
+        let is_test = f.path.ends_with("_test.go")
+        match (dir_to_file.lookup(d)) {
+            .None => {
+                dir_to_file.insert(d, i)
+            },
+            .Some(prev_idx) => {
+                if (!is_test) {
+                    let prev_path = files[prev_idx].path
+                    if (prev_path.ends_with("_test.go")) {
+                        dir_to_file.insert(d, i)
+                    } else {
+                        let pkg_name = go_dir_base(d)
+                        let cur_stem = go_file_stem(f.path)
+                        let prev_stem = go_file_stem(prev_path)
+                        if (cur_stem == pkg_name && prev_stem != pkg_name) {
+                            dir_to_file.insert(d, i)
+                        }
+                    }
+                }
+            },
         }
     }
     GoResolver {
         root: norm_root,
         modules: modules,
+        replaces: replaces,
         dir_to_file: dir_to_file,
     }
+}
+
+priv fn go_match_target_dir(spec: str, base_path: str, base_dir: str) -> Option<str> {
+    if (spec == base_path) {
+        return .Some(base_dir.clone())
+    }
+    let prefix = "${base_path}/"
+    if (spec.starts_with(prefix)) {
+        let sub = spec[prefix.len()..spec.len()].clone()
+        return .Some(join_norm(base_dir, sub))
+    }
+    .None
 }
 
 pub fn resolve_go_import(res: GoResolver, raw_spec: str) -> ResolveOutcome {
@@ -120,22 +349,41 @@ pub fn resolve_go_import(res: GoResolver, raw_spec: str) -> ResolveOutcome {
     if (spec.is_empty()) {
         return ResolveOutcome { status: .External, target_idx: 0 }
     }
-    for m in res.modules {
-        if (spec == m.path) {
-            if (res.dir_to_file.lookup(m.dir) is .Some(idx)) {
-                return ResolveOutcome { status: .Resolved, target_idx: idx }
+
+    // Longest-prefix match across local replace directives and discovered modules.
+    let best_len: u64 = 0
+    let matched = false
+    let best_dir = ""
+
+    for r in res.replaces {
+        if (go_match_target_dir(spec, r.old_path, r.target_dir) is .Some(td)) {
+            if (!matched || r.old_path.len() >= best_len) {
+                if (res.dir_to_file.contains(td) || !matched) {
+                    best_len = r.old_path.len()
+                    best_dir = td
+                    matched = true
+                }
             }
-            return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
-        }
-        let prefix = "${m.path}/"
-        if (spec.starts_with(prefix)) {
-            let sub = spec[prefix.len()..spec.len()].clone()
-            let target_dir = join_norm(m.dir, sub)
-            if (res.dir_to_file.lookup(target_dir) is .Some(idx)) {
-                return ResolveOutcome { status: .Resolved, target_idx: idx }
-            }
-            return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
         }
     }
-    ResolveOutcome { status: .External, target_idx: 0 }
+
+    for m in res.modules {
+        if (go_match_target_dir(spec, m.path, m.dir) is .Some(td)) {
+            if (!matched || m.path.len() > best_len) {
+                best_len = m.path.len()
+                best_dir = td
+                matched = true
+            } else if (m.path.len() == best_len && !res.dir_to_file.contains(best_dir) && res.dir_to_file.contains(td)) {
+                best_dir = td
+            }
+        }
+    }
+
+    if (!matched) {
+        return ResolveOutcome { status: .External, target_idx: 0 }
+    }
+    if (res.dir_to_file.lookup(best_dir) is .Some(idx)) {
+        return ResolveOutcome { status: .Resolved, target_idx: idx }
+    }
+    ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
 }

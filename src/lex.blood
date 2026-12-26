@@ -681,20 +681,18 @@ pub fn lex(src: str, lang: Lang) -> Vec<Token> {
             }
         }
 
-        if (lang == .Python && (b == 114 || b == 82 || b == 98 || b == 66 || b == 102 || b == 70) && i + 1 < n) {
+        if (lang == .Python && (b == 114 || b == 82 || b == 98 || b == 66 || b == 102 || b == 70 || b == 117 || b == 85) && i + 1 < n) {
             let next_b = src.byte(i + 1)
             if (next_b == 34 || next_b == 39) {
-                let is_raw = b == 114 || b == 82
-                let allow_esc = !is_raw
                 if (i + 3 < n && src.byte(i + 2) == next_b && src.byte(i + 3) == next_b) {
-                    let (ni, nln, nc) = skip_triple_string(src, i + 1, n, next_b, allow_esc, line, col + 1)
+                    let (ni, nln, nc) = skip_triple_string(src, i + 1, n, next_b, true, line, col + 1)
                     toks.push(Token { kind: .Str, start: i, end: ni, line: line, col: col })
                     i = ni
                     line = nln
                     col = nc
                     continue
                 }
-                let (ni, nln, nc) = skip_quoted_string(src, i + 1, n, next_b, allow_esc, false, line, col + 1)
+                let (ni, nln, nc) = skip_quoted_string(src, i + 1, n, next_b, true, true, line, col + 1)
                 toks.push(Token { kind: .Str, start: i, end: ni, line: line, col: col })
                 i = ni
                 line = nln
@@ -723,7 +721,7 @@ pub fn lex(src: str, lang: Lang) -> Vec<Token> {
         }
 
         if (b == 34) {
-            let (ni, nln, nc) = skip_quoted_string(src, i, n, 34, lang != .Sql, is_js, line, col)
+            let (ni, nln, nc) = skip_quoted_string(src, i, n, 34, lang != .Sql, is_js || lang == .Python, line, col)
             toks.push(Token { kind: .Str, start: i, end: ni, line: line, col: col })
             i = ni
             line = nln
@@ -769,7 +767,7 @@ pub fn lex(src: str, lang: Lang) -> Vec<Token> {
         }
 
         if (b == 96) {
-            if (lang == .Go) {
+            if (lang == .Go || lang == .Sql) {
                 let (ni, nln, nc) = skip_quoted_string(src, i, n, 96, false, false, line, col)
                 toks.push(Token { kind: .Str, start: i, end: ni, line: line, col: col })
                 i = ni

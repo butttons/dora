@@ -1,5 +1,19 @@
 # dora
 
+## 3.1.0
+
+### Highlights
+
+- **Full dependency graphs for all 10 languages:** `deps`, `impact`, `path`, and `refs` now resolve cross-file edges for **Kotlin** (Gradle & Maven multi-module repos, #22), **Swift** (SwiftPM targets), **Blood**, **SQL** (`\i`/`\ir` includes and cross-file table/view/function references), and **Markdown / MDX** (relative/root doc links, wikilinks, and MDX imports).
+- **Major accuracy improvements across existing languages:**
+  - **Go:** Multi-module `go.mod`, `go.work`, `replace` directives, generics, and grouped `type`/`const`/`var` blocks.
+  - **Rust:** Workspace member globs, custom `[[bin]]`/`[[test]]` paths, `self::`/`super::` resolution, `#[path]` modules, and `macro_rules!`.
+  - **Python:** `pyproject.toml` source roots (maturin, setuptools, hatch, poetry), `from . import` submodule resolution, `TYPE_CHECKING`, PEP 695 type aliases, and raw-string parsing.
+  - **TypeScript / JavaScript:** Accurate spans for generic classes and methods, anonymous `class extends`, and scoped workspace packages.
+  - **Astro:** `<script>` imports and refs, accurate frontmatter line numbers, `index.astro`, `astro:` builtins, and `**` workspace globs.
+- **Faster indexing and queries:** 10–26% faster cold indexing and faster warm queries across multi-thousand-file repositories.
+- **Maintainer-gated PR CI:** Comment `/test` on a pull request to run the full test suite and report a `ci/test` commit status.
+
 ## 3.0.0
 
 ### Major Changes

@@ -6,6 +6,17 @@ priv fn go_is_control_kw(src: str, tok: Token) -> bool {
     tok_is(src, tok, "go") || tok_is(src, tok, "defer") || tok_is(src, tok, "range")
 }
 
+priv fn go_is_top_kw(src: str, tok: Token) -> bool {
+    tok_is(src, tok, "func") || tok_is(src, tok, "type") ||
+    tok_is(src, tok, "const") || tok_is(src, tok, "var") ||
+    tok_is(src, tok, "import") || tok_is(src, tok, "package")
+}
+
+priv fn go_is_exported(src: str, tok: Token) -> bool {
+    let first_b = src.byte(tok.start)
+    first_b >= 65 && first_b <= 90
+}
+
 priv fn go_complexity(src: str, toks: [Token], start_idx: u64, end_idx: u64) -> u64 {
     let c: u64 = 1
     let i = start_idx
@@ -27,6 +38,11 @@ priv fn go_receiver_type(src: str, toks: [Token], open_p: u64, close_p: u64) -> 
     let last_ident = ""
     let i = open_p + 1
     while (i < close_p) {
+        if (toks[i].kind == .LBracket) {
+            let close_b = match_delim(toks, i, .LBracket, .RBracket) ?? i
+            i = close_b + 1
+            continue
+        }
         if (toks[i].kind == .Ident) {
             last_ident = tok_text(src, toks[i])
         }
@@ -35,17 +51,235 @@ priv fn go_receiver_type(src: str, toks: [Token], open_p: u64, close_p: u64) -> 
     last_ident
 }
 
+priv fn go_extract_type_spec(
+    src: str,
+    toks: [Token],
+    start: u64,
+    limit: u64,
+    sig_tok: Token,
+    mut defs: Vec<SymbolDef>,
+) -> u64 {
+    let n = toks.len()
+    let name_tok = toks[start]
+    let name = tok_text(src, name_tok)
+    let is_exp = go_is_exported(src, name_tok)
+    let k = start + 1
+
+    // Skip optional generic type parameters: type Foo[T any] ...
+    if (k < limit && toks[k].kind == .LBracket) {
+        let close_b = match_delim(toks, k, .LBracket, .RBracket) ?? k
+        k = close_b + 1
+    }
+
+    // Optional alias '=' token: type Foo = Bar
+    let is_alias = false
+    if (k < limit && toks[k].kind == .Eq) {
+        is_alias = true
+        k += 1
+    }
+
+    let kind: SymbolKind = .TypeAlias
+    let end_line = sig_tok.line
+    let next_i = k
+
+    if (k < limit && !is_alias && tok_is(src, toks[k], "struct")) {
+        kind = .Struct
+        if (k + 1 < n && toks[k + 1].kind == .LBrace) {
+            let close = match_delim(toks, k + 1, .LBrace, .RBrace) ?? (n - 1)
+            end_line = toks[close].line
+            next_i = close + 1
+        } else {
+            next_i = k + 1
+        }
+    } else if (k < limit && !is_alias && tok_is(src, toks[k], "interface")) {
+        kind = .Interface
+        if (k + 1 < n && toks[k + 1].kind == .LBrace) {
+            let close = match_delim(toks, k + 1, .LBrace, .RBrace) ?? (n - 1)
+            end_line = toks[close].line
+            next_i = close + 1
+        } else {
+            next_i = k + 1
+        }
+    } else {
+        // Defined type or type alias: advance to end of spec line (skipping nested delims).
+        let spec_line = name_tok.line
+        while (next_i < limit) {
+            let tk = toks[next_i]
+            if (tk.kind == .Semi) {
+                next_i += 1
+                break
+            }
+            if (tk.kind == .LParen) {
+                let close = match_delim(toks, next_i, .LParen, .RParen) ?? next_i
+                end_line = toks[close].line
+                spec_line = end_line
+                next_i = close + 1
+                continue
+            }
+            if (tk.kind == .LBracket) {
+                let close = match_delim(toks, next_i, .LBracket, .RBracket) ?? next_i
+                end_line = toks[close].line
+                spec_line = end_line
+                next_i = close + 1
+                continue
+            }
+            if (tk.kind == .LBrace) {
+                let close = match_delim(toks, next_i, .LBrace, .RBrace) ?? next_i
+                end_line = toks[close].line
+                spec_line = end_line
+                next_i = close + 1
+                continue
+            }
+            if (tk.line > spec_line) {
+                break
+            }
+            end_line = tk.line
+            next_i += 1
+        }
+    }
+
+    if (name != "_") {
+        defs.push(SymbolDef {
+            name: name,
+            kind: kind,
+            exported: is_exp,
+            start_line: sig_tok.line,
+            end_line: end_line,
+            signature: line_slice_at(src, sig_tok.start),
+            enclosing: "",
+            complexity: 1,
+            param_count: 0,
+        })
+    }
+    next_i
+}
+
+priv fn go_extract_value_spec(
+    src: str,
+    toks: [Token],
+    start: u64,
+    limit: u64,
+    mut defs: Vec<SymbolDef>,
+) -> u64 {
+    // Parse one const/var spec starting at `start`:
+    //   Name1, Name2 [Type] [= expr1, expr2]
+    let k = start
+    while (k < limit && toks[k].kind == .Ident) {
+        let name_tok = toks[k]
+        let name = tok_text(src, name_tok)
+        if (name != "_") {
+            defs.push(SymbolDef {
+                name: name,
+                kind: .Const,
+                exported: go_is_exported(src, name_tok),
+                start_line: name_tok.line,
+                end_line: name_tok.line,
+                signature: line_slice_at(src, name_tok.start),
+                enclosing: "",
+                complexity: 1,
+                param_count: 0,
+            })
+        }
+        k += 1
+        if (k < limit && toks[k].kind == .Comma) {
+            k += 1
+        } else {
+            break
+        }
+    }
+    // Skip remainder of spec until ';' or a new line at depth 0.
+    let spec_line = toks[start].line
+    while (k < limit) {
+        let tk = toks[k]
+        if (tk.kind == .Semi) {
+            k += 1
+            break
+        }
+        if (tk.kind == .LParen) {
+            let close = match_delim(toks, k, .LParen, .RParen) ?? k
+            spec_line = toks[close].line
+            k = close + 1
+            continue
+        }
+        if (tk.kind == .LBracket) {
+            let close = match_delim(toks, k, .LBracket, .RBracket) ?? k
+            spec_line = toks[close].line
+            k = close + 1
+            continue
+        }
+        if (tk.kind == .LBrace) {
+            let close = match_delim(toks, k, .LBrace, .RBrace) ?? k
+            spec_line = toks[close].line
+            k = close + 1
+            continue
+        }
+        if (tk.line > spec_line) {
+            break
+        }
+        k += 1
+    }
+    k
+}
+
 pub fn extract_go(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
     let n = toks.len()
     let defs: Vec<SymbolDef> = []
     let imports: Vec<ImportEntry> = []
     let refs: Vec<RefSite> = []
     let cur_fn = ""
+    let brace_depth: u64 = 0
     let i: u64 = 0
 
     while (i < n) {
         let t = toks[i]
-        if (t.kind == .Ident && tok_is(src, t, "import")) {
+
+        if (t.kind == .LBrace) {
+            brace_depth += 1
+            i += 1
+            continue
+        }
+        if (t.kind == .RBrace) {
+            if (brace_depth > 0) {
+                brace_depth -= 1
+                if (brace_depth == 0) {
+                    cur_fn = ""
+                }
+            }
+            i += 1
+            continue
+        }
+
+        if (brace_depth == 0 && t.kind == .Ident && tok_is(src, t, "import")) {
+            if (i + 1 < n && toks[i + 1].kind == .LParen) {
+                let close = match_delim(toks, i + 1, .LParen, .RParen) ?? (n - 1)
+                let j = i + 2
+                while (j < close) {
+                    if (toks[j].kind == .Str) {
+                        let names: Vec<str> = []
+                        let is_star = false
+                        if (j > i + 2 && toks[j - 1].line == toks[j].line) {
+                            if (toks[j - 1].kind == .Dot) {
+                                is_star = true
+                                names.push(".")
+                            } else if (toks[j - 1].kind == .Ident) {
+                                names.push(tok_text(src, toks[j - 1]))
+                            }
+                        }
+                        imports.push(ImportEntry {
+                            specifier: unquote_str(src, toks[j]),
+                            names: names,
+                            is_reexport: false,
+                            is_star: is_star,
+                            is_type_only: false,
+                            is_mod_decl: false,
+                            line: toks[j].line,
+                        })
+                    }
+                    j += 1
+                }
+                i = close + 1
+                continue
+            }
             if (i + 1 < n && toks[i + 1].kind == .Str) {
                 imports.push(ImportEntry {
                     specifier: unquote_str(src, toks[i + 1]),
@@ -59,33 +293,30 @@ pub fn extract_go(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>,
                 i += 2
                 continue
             }
-            if (i + 1 < n && toks[i + 1].kind == .LParen) {
-                let close = match_delim(toks, i + 1, .LParen, .RParen) ?? (n - 1)
-                let j = i + 2
-                while (j < close) {
-                    if (toks[j].kind == .Str) {
-                        let names: Vec<str> = []
-                        if (j > i + 2 && toks[j - 1].kind == .Ident) {
-                            names.push(tok_text(src, toks[j - 1]))
-                        }
-                        imports.push(ImportEntry {
-                            specifier: unquote_str(src, toks[j]),
-                            names: names,
-                            is_reexport: false,
-                            is_star: false,
-                            is_type_only: false,
-                            is_mod_decl: false,
-                            line: toks[j].line,
-                        })
-                    }
-                    j += 1
+            if (i + 2 < n && toks[i + 2].kind == .Str && (toks[i + 1].kind == .Ident || toks[i + 1].kind == .Dot)) {
+                let names: Vec<str> = []
+                let is_star = false
+                if (toks[i + 1].kind == .Dot) {
+                    is_star = true
+                    names.push(".")
+                } else {
+                    names.push(tok_text(src, toks[i + 1]))
                 }
-                i = close + 1
+                imports.push(ImportEntry {
+                    specifier: unquote_str(src, toks[i + 2]),
+                    names: names,
+                    is_reexport: false,
+                    is_star: is_star,
+                    is_type_only: false,
+                    is_mod_decl: false,
+                    line: t.line,
+                })
+                i += 3
                 continue
             }
         }
 
-        if (t.kind == .Ident && tok_is(src, t, "func")) {
+        if (brace_depth == 0 && t.kind == .Ident && tok_is(src, t, "func")) {
             let p = i + 1
             let is_method = false
             let recv_type = ""
@@ -96,66 +327,92 @@ pub fn extract_go(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>,
                 p = close_recv + 1
             }
             if (p < n && toks[p].kind == .Ident) {
-                let name = tok_text(src, toks[p])
-                let first_b = src.byte(toks[p].start)
-                let is_exp = first_b >= 65 && first_b <= 90
-                let pcount: u64 = 0
+                let name_tok = toks[p]
                 let k = p + 1
+                // Skip optional generic type parameters on functions: func Foo[T any](...)
+                if (!is_method && k < n && toks[k].kind == .LBracket) {
+                    let close_b = match_delim(toks, k, .LBracket, .RBracket) ?? k
+                    k = close_b + 1
+                }
+                // Real Go func/method declarations must be followed by parameter list '('.
                 if (k < n && toks[k].kind == .LParen) {
+                    let name = tok_text(src, name_tok)
+                    let is_exp = go_is_exported(src, name_tok)
                     let close_p = match_delim(toks, k, .LParen, .RParen) ?? k
-                    pcount = count_params(toks, k, close_p)
+                    let pcount = count_params(toks, k, close_p)
                     k = close_p + 1
+                    while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi && !(toks[k].line > t.line && go_is_top_kw(src, toks[k]))) {
+                        if (toks[k].kind == .LParen) {
+                            k = (match_delim(toks, k, .LParen, .RParen) ?? k) + 1
+                        } else if (toks[k].kind == .LBracket) {
+                            k = (match_delim(toks, k, .LBracket, .RBracket) ?? k) + 1
+                        } else {
+                            k += 1
+                        }
+                    }
+                    let end_line = t.line
+                    let comp: u64 = 1
+                    if (k < n && toks[k].kind == .LBrace) {
+                        let close = match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)
+                        end_line = toks[close].line
+                        comp = go_complexity(src, toks, k, close)
+                    } else if (k > 0) {
+                        end_line = toks[k - 1].line
+                    }
+                    cur_fn = name.clone()
+                    defs.push(SymbolDef {
+                        name: name,
+                        kind: if (is_method) { .Method } else { .Function },
+                        exported: is_exp,
+                        start_line: t.line,
+                        end_line: end_line,
+                        signature: line_slice_at(src, t.start),
+                        enclosing: recv_type,
+                        complexity: comp,
+                        param_count: pcount,
+                    })
+                    i = p + 1
+                    continue
                 }
-                while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi) {
-                    if (toks[k].kind == .LParen) { k = (match_delim(toks, k, .LParen, .RParen) ?? k) + 1 } else { k += 1 }
+            }
+        }
+
+        if (brace_depth == 0 && t.kind == .Ident && tok_is(src, t, "type")) {
+            if (i + 1 < n && toks[i + 1].kind == .LParen) {
+                let close = match_delim(toks, i + 1, .LParen, .RParen) ?? (n - 1)
+                let j = i + 2
+                while (j < close) {
+                    if (toks[j].kind == .Ident) {
+                        j = go_extract_type_spec(src, toks, j, close, toks[j], mut defs)
+                    } else {
+                        j += 1
+                    }
                 }
-                let end_line = t.line
-                let comp: u64 = 1
-                if (k < n && toks[k].kind == .LBrace) {
-                    let close = match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)
-                    end_line = toks[close].line
-                    comp = go_complexity(src, toks, k, close)
-                }
-                cur_fn = name.clone()
-                defs.push(SymbolDef {
-                    name: name,
-                    kind: if (is_method) { .Method } else { .Function },
-                    exported: is_exp,
-                    start_line: t.line,
-                    end_line: end_line,
-                    signature: line_slice(src, t.line),
-                    enclosing: recv_type,
-                    complexity: comp,
-                    param_count: pcount,
-                })
-                i = p + 1
+                i = close + 1
+                continue
+            }
+            if (i + 1 < n && toks[i + 1].kind == .Ident) {
+                i = go_extract_type_spec(src, toks, i + 1, n, t, mut defs)
                 continue
             }
         }
 
-        if (t.kind == .Ident && tok_is(src, t, "type") && i + 2 < n && toks[i + 1].kind == .Ident) {
-            let name = tok_text(src, toks[i + 1])
-            let first_b = src.byte(toks[i + 1].start)
-            let is_exp = first_b >= 65 && first_b <= 90
-            let next_t = toks[i + 2]
-            if (tok_is(src, next_t, "struct") || tok_is(src, next_t, "interface")) {
-                let kind: SymbolKind = if (tok_is(src, next_t, "struct")) { .Struct } else { .Interface }
-                let end_line = t.line
-                if (i + 3 < n && toks[i + 3].kind == .LBrace) {
-                    end_line = toks[match_delim(toks, i + 3, .LBrace, .RBrace) ?? (n - 1)].line
+        if (brace_depth == 0 && t.kind == .Ident && (tok_is(src, t, "const") || tok_is(src, t, "var"))) {
+            if (i + 1 < n && toks[i + 1].kind == .LParen) {
+                let close = match_delim(toks, i + 1, .LParen, .RParen) ?? (n - 1)
+                let j = i + 2
+                while (j < close) {
+                    if (toks[j].kind == .Ident) {
+                        j = go_extract_value_spec(src, toks, j, close, mut defs)
+                    } else {
+                        j += 1
+                    }
                 }
-                defs.push(SymbolDef {
-                    name: name,
-                    kind: kind,
-                    exported: is_exp,
-                    start_line: t.line,
-                    end_line: end_line,
-                    signature: line_slice(src, t.line),
-                    enclosing: "",
-                    complexity: 1,
-                    param_count: 0,
-                })
-                i += 3
+                i = close + 1
+                continue
+            }
+            if (i + 1 < n && toks[i + 1].kind == .Ident) {
+                i = go_extract_value_spec(src, toks, i + 1, n, mut defs)
                 continue
             }
         }
