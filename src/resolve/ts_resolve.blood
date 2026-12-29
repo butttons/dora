@@ -513,7 +513,8 @@ priv fn parse_tsconfig_chain(path: str, depth: u64) -> TsConfig needs { std.sys.
     let clean = strip_jsonc(raw)
     let cur = std.json.Cursor.new(clean)
     let ext_opt = cur.opt_field("extends") catch { std.json.Bad { .. } => .None }
-    if (ext_opt is .Some(ext_val)) {
+    if (ext_opt is .Some(found)) {
+        let ext_val = found
         let kind = ext_val.kind() catch { std.json.Bad { .. } => .Null }
         let ext_list: Vec<str> = []
         if (kind == .Str) {
@@ -556,7 +557,8 @@ priv fn parse_tsconfig_chain(path: str, depth: u64) -> TsConfig needs { std.sys.
             }
         }
         let paths_opt = co.opt_field("paths") catch { std.json.Bad { .. } => .None }
-        if (paths_opt is .Some(po)) {
+        if (paths_opt is .Some(found)) {
+            let po = found
             let pbase = if (!cfg.base_url.is_empty()) { cfg.base_url.clone() } else { dir.clone() }
             let child_rules: Vec<TsPathRule> = []
             loop {

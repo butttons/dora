@@ -274,14 +274,16 @@ priv fn check_real_repo(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if (!fs_exists(root)) {
         return false
     }
-    let opts = walk.Options.new([root.clone()])
+    let opts = walk.Options.new([std.path.OsPath.from_str(root)])
     let w = walk.Walk.new(opts)
     let paths: Vec<str> = []
     loop {
         match (w.next()) {
             .Some(entry) => {
-                if (entry.kind == .File && !should_skip_repo_rel(entry.rel)) {
-                    paths.push(entry.path)
+                let path = entry.path.to_str() catch { std.Malformed { .. } => { continue } }
+                let rel = entry.rel.to_str() catch { std.Malformed { .. } => { continue } }
+                if (entry.kind == .File && !should_skip_repo_rel(rel)) {
+                    paths.push(path)
                 }
             },
             .None => break,
