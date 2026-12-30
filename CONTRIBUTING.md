@@ -2,7 +2,7 @@
 
 ## Development setup
 
-Requires [Blood](https://github.com/anomalyco/blood) `0.0.26+`.
+Requires [Blood](https://github.com/anomalyco/blood) `0.0.28+`.
 
 ```sh
 git clone https://github.com/butttons/dora.git
@@ -40,7 +40,7 @@ src/
 └── *_tests.blood     # Unit and end-to-end tests
 ```
 
-See [AGENTS.md](./AGENTS.md) for Blood conventions, performance guidelines, and caching details.
+See [AGENTS.md](./AGENTS.md) for Blood conventions, performance guidelines, and caching details, and [docs/adr/README.md](./docs/adr/README.md) for core engineering principles and invariants (`ADR-001..ADR-004`).
 
 ## Adding a language extractor
 

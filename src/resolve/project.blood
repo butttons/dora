@@ -57,6 +57,24 @@ priv fn clone_strs(items: [str]) -> Vec<str> {
     out
 }
 
+priv fn resolve_c_import(norm_root: str, file_by_path: Map<str, u64>, abs_p: str, spec: str) -> ResolveOutcome {
+    let clean = spec.trim()
+    if (clean.is_empty()) {
+        return ResolveOutcome { status: .External, target_idx: 0 }
+    }
+    let rel_cand = join_norm(dir_of(abs_p), clean)
+    if (file_by_path.lookup(rel_cand) is .Some(idx)) {
+        return ResolveOutcome { status: .Resolved, target_idx: idx }
+    }
+    if (!norm_root.is_empty() && norm_root != ".") {
+        let root_cand = join_norm(norm_root, clean)
+        if (file_by_path.lookup(root_cand) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+    }
+    ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+}
+
 priv fn file_abs_path(norm_root: str, p: str) -> str {
     let np = norm_path(p)
     if (np.starts_with("/") || norm_root.is_empty() || norm_root == ".") {
@@ -331,6 +349,8 @@ pub fn resolve_project(root: str, files: [FileFacts]) -> ResolvedProject needs {
                     (.Some(md_res), .Some(ts_res)) => resolve_md_import(md_res, ts_res, abs_p, im),
                     _ => ResolveOutcome { status: .External, target_idx: 0 },
                 }
+            } else if (lang == .C) {
+                resolve_c_import(norm_root, file_by_path, abs_p, im.specifier)
             } else {
                 ResolveOutcome { status: .External, target_idx: 0 }
             }

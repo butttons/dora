@@ -1,0 +1,554 @@
+namespace dora
+
+priv fn sort_strs(mut xs: Vec<str>) {
+    xs.sort_by { a, b => cmp_text(a, b) }
+}
+
+priv fn sorted_edge_paths(g: CodeGraph, idxs: [u64]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(idxs.len())
+    for idx in idxs {
+        out.push(g.files[idx].path.clone())
+    }
+    sort_strs(mut out)
+    out
+}
+
+priv fn assert_graph_parity(a: CodeGraph, b: CodeGraph) {
+    assert(a.files.len() == b.files.len())
+    assert(a.resolved.edges.len() == b.resolved.edges.len())
+    assert(a.resolved.unresolved_internal.len() == b.resolved.unresolved_internal.len())
+
+    for i in 0..a.files.len() {
+        let fa = a.files[i]
+        let fb = b.files[i]
+        assert(fa.path == fb.path)
+        assert(fa.lang == fb.lang)
+        assert(fa.defs.len() == fb.defs.len())
+        assert(fa.imports.len() == fb.imports.len())
+        assert(fa.refs.len() == fb.refs.len())
+
+        for j in 0..fa.defs.len() {
+            assert(fa.defs[j].name == fb.defs[j].name)
+            assert(fa.defs[j].kind == fb.defs[j].kind)
+            assert(fa.defs[j].exported == fb.defs[j].exported)
+            assert(fa.defs[j].start_line == fb.defs[j].start_line)
+            assert(fa.defs[j].end_line == fb.defs[j].end_line)
+            assert(fa.defs[j].complexity == fb.defs[j].complexity)
+            assert(fa.defs[j].param_count == fb.defs[j].param_count)
+        }
+        for j in 0..fa.imports.len() {
+            assert(fa.imports[j].specifier == fb.imports[j].specifier)
+            assert(fa.imports[j].names.len() == fb.imports[j].names.len())
+            assert(fa.imports[j].is_reexport == fb.imports[j].is_reexport)
+            assert(fa.imports[j].is_star == fb.imports[j].is_star)
+            assert(fa.imports[j].line == fb.imports[j].line)
+        }
+        for j in 0..fa.refs.len() {
+            assert(fa.refs[j].name == fb.refs[j].name)
+            assert(fa.refs[j].qualifier == fb.refs[j].qualifier)
+            assert(fa.refs[j].line == fb.refs[j].line)
+            assert(fa.refs[j].enclosing == fb.refs[j].enclosing)
+        }
+
+        let a_deps = sorted_edge_paths(a, a.out_edges[i])
+        let b_deps = sorted_edge_paths(b, b.out_edges[i])
+        assert(a_deps.len() == b_deps.len())
+        for j in 0..a_deps.len() {
+            assert(a_deps[j] == b_deps[j])
+        }
+
+        let a_rdeps = sorted_edge_paths(a, a.in_edges[i])
+        let b_rdeps = sorted_edge_paths(b, b.in_edges[i])
+        assert(a_rdeps.len() == b_rdeps.len())
+        for j in 0..a_rdeps.len() {
+            assert(a_rdeps[j] == b_rdeps[j])
+        }
+    }
+}
+
+priv fn assert_no_tmp_files(dir_path: str) needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(dir_path) catch { std.sys.IoError { .. } => false }
+    if (!exists) {
+        return
+    }
+    let w = walk.Walk.new(walk.Options.new([std.path.OsPath.from_str(dir_path)]))
+    loop {
+        match (w.next()) {
+            .Some(entry) => {
+                let rel = entry.rel.to_str() catch { std.Malformed { .. } => { continue } }
+                assert(!rel.contains(".tmp."))
+            },
+            .None => break,
+        }
+    }
+}
+
+priv fn json_parse_strict(raw: str) -> std.json.Value {
+    std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => {
+            assert(false)
+            std.json.Value.Null
+        },
+    }
+}
+
+priv fn json_obj_get(val: std.json.Value, key: str) -> Option<std.json.Value> {
+    match (val) {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if (keys[i] == key) {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn json_expect_str(val: std.json.Value, key: str) -> str {
+    match (json_obj_get(val, key)) {
+        .Some(.Str { value }) => value,
+        _ => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+priv fn json_expect_num_text(val: std.json.Value, key: str) -> str {
+    match (json_obj_get(val, key)) {
+        .Some(.Number { value }) => value.text,
+        _ => {
+            assert(false)
+            ""
+        },
+    }
+}
+
+// CAC-01: Cold-vs-warm incremental cache parity oracle across edit/add/rename/delete.
+test "test_cac_01_cold_warm_incremental_parity" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let repo = std.r#test.TempDir.with_prefix("dora-cac01-repo")?
+            defer { repo.close_quiet() }
+            let warm_cache = std.r#test.TempDir.with_prefix("dora-cac01-warm")?
+            defer { warm_cache.close_quiet() }
+            let cold_cache = std.r#test.TempDir.with_prefix("dora-cac01-cold")?
+            defer { cold_cache.close_quiet() }
+
+            let root = repo.path()
+            let src_dir = std.path.join(root, "src")
+            std.sys.Fs.make_dir_all(src_dir)?
+            std.sys.write_text(std.path.join(root, "package.json"), "{\"name\":\"cac01\"}\n")?
+            std.sys.write_text(
+                std.path.join(src_dir, "alpha.ts"),
+                "import { beta } from './beta';\nimport { gamma } from './gamma';\nexport function runAlpha() { return beta() + gamma(); }\n",
+            )?
+            std.sys.write_text(
+                std.path.join(src_dir, "beta.ts"),
+                "import { delta } from './delta';\nexport function beta() { return delta(); }\n",
+            )?
+            std.sys.write_text(
+                std.path.join(src_dir, "gamma.ts"),
+                "export function gamma() { return 3; }\n",
+            )?
+            std.sys.write_text(
+                std.path.join(src_dir, "delta.ts"),
+                "export function delta() { return 4; }\n",
+            )?
+
+            let p_cold1 = std.sys.EnvPatch.new().set("XDG_CACHE_HOME", warm_cache.path()) catch {
+                std.Malformed { .. } => { assert(false); return },
+            }
+            provide { std.sys.Env.Overlay(move p_cold1) } {
+                let g0 = build_graph(root, false)
+                assert(!g0.cache_hit)
+                assert(g0.files.len() == 4)
+                assert(g0.reparsed == 4)
+            }
+
+            // Mutate: edit beta.ts + alpha.ts, add epsilon.ts, rename gamma.ts, delete delta.ts.
+            std.sys.write_text(
+                std.path.join(src_dir, "beta.ts"),
+                "export function betaV2(x: number) { return x + 2; }\nexport function betaExtra() { return 9; }\n",
+            )?
+            std.sys.write_text(
+                std.path.join(src_dir, "epsilon.ts"),
+                "export function epsilon() { return 5; }\n",
+            )?
+            std.sys.Fs.rename(
+                std.path.join(src_dir, "gamma.ts"),
+                std.path.join(src_dir, "gamma_renamed.ts"),
+            )?
+            std.sys.write_text(
+                std.path.join(src_dir, "alpha.ts"),
+                "import { betaV2 } from './beta';\nimport { gamma } from './gamma_renamed';\nimport { epsilon } from './epsilon';\nexport function runAlpha() { return betaV2(gamma()) + epsilon(); }\n",
+            )?
+            std.sys.Fs.remove_os(std.path.OsPath.from_str(std.path.join(src_dir, "delta.ts")))?
+
+            let p_warm = std.sys.EnvPatch.new().set("XDG_CACHE_HOME", warm_cache.path()) catch {
+                std.Malformed { .. } => { assert(false); return },
+            }
+            let warm_graph = provide { std.sys.Env.Overlay(move p_warm) } {
+                build_graph(root, false)
+            }
+            assert(warm_graph.cache_hit)
+            assert(warm_graph.files.len() == 4)
+            assert(find_file_idx(warm_graph, "src/gamma.ts").is_none())
+            assert(find_file_idx(warm_graph, "src/delta.ts").is_none())
+            assert(find_file_idx(warm_graph, "src/gamma_renamed.ts").is_some())
+            assert(find_file_idx(warm_graph, "src/epsilon.ts").is_some())
+
+            let p_fresh = std.sys.EnvPatch.new().set("XDG_CACHE_HOME", cold_cache.path()) catch {
+                std.Malformed { .. } => { assert(false); return },
+            }
+            let fresh_graph = provide { std.sys.Env.Overlay(move p_fresh) } {
+                build_graph(root, true)
+            }
+            assert(!fresh_graph.cache_hit)
+            assert(fresh_graph.reparsed == 4)
+            assert_graph_parity(warm_graph, fresh_graph)
+            assert_no_tmp_files(std.path.join(warm_cache.path(), "dora"))
+            assert_no_tmp_files(std.path.join(cold_cache.path(), "dora"))
+        }
+    }
+}
+
+// CAC-02: Cache truncation, bad magic/version, bit-flip corruption & atomic .tmp.* hygiene.
+test "test_cac_02_truncation_bitflip_and_tmp_hygiene" {
+    provide { std.sys.Host } {
+        provide { std.tasks.PoolTasks } {
+            let repo = std.r#test.TempDir.with_prefix("dora-cac02-repo")?
+            defer { repo.close_quiet() }
+            let cache_root = std.r#test.TempDir.with_prefix("dora-cac02-cache")?
+            defer { cache_root.close_quiet() }
+
+            let root = repo.path()
+            let src_dir = std.path.join(root, "src")
+            std.sys.Fs.make_dir_all(src_dir)?
+            std.sys.write_text(
+                std.path.join(src_dir, "lib.ts"),
+                "export function add(a: number, b: number) { return a + b; }\n",
+            )?
+            std.sys.write_text(
+                std.path.join(src_dir, "main.ts"),
+                "import { add } from './lib';\nexport const sum = add(1, 2);\n",
+            )?
+
+            let p1 = std.sys.EnvPatch.new().set("XDG_CACHE_HOME", cache_root.path()) catch {
+                std.Malformed { .. } => { assert(false); return },
+            }
+            let baseline = provide { std.sys.Env.Overlay(move p1) } {
+                build_graph(root, false)
+            }
+            assert(!baseline.cache_hit)
+            let bin_path = baseline.cache_path.clone()
+            let res_path = resolved_cache_path(bin_path)
+            let valid_bin = std.sys.Fs.read(bin_path)?
+            let valid_res = std.sys.Fs.read(res_path)?
+            assert(decode_cache(valid_bin).is_some())
+            assert(valid_res.len() > 16)
+
+            // Truncated prefixes: empty, header, mid-body, and tail.
+            let trunc_lens: Vec<u64> = [
+                0, 1, 3, 4, 7, 11,
+                valid_bin.len() / 4,
+                valid_bin.len() / 2,
+                (valid_bin.len() * 3) / 4,
+                valid_bin.len() - 8,
+                valid_bin.len() - 4,
+                valid_bin.len() - 1,
+            ]
+            for tl in trunc_lens {
+                assert(decode_cache(valid_bin[0..tl]).is_none())
+            }
+
+            // Bad magic (bytes 0..3) and bad version (bytes 4..7).
+            for i in 0..8 {
+                let mutated = valid_bin.clone()
+                mutated[i] = mutated[i] ^ 0xFF
+                assert(decode_cache(mutated).is_none())
+            }
+
+            // Bit-flipped payloads across the whole file: zero panics.
+            let step = if (valid_bin.len() > 32) { valid_bin.len() / 16 } else { 1 }
+            let off: u64 = 12
+            while (off < valid_bin.len()) {
+                let flipped = valid_bin.clone()
+                flipped[off] = flipped[off] ^ 0xFF
+                let _ = decode_cache(flipped)
+                off += step
+            }
+
+            // Corrupt resolved cache truncation & header flips.
+            assert(decode_resolved(valid_res[0..0], "sig").is_none())
+            assert(decode_resolved(valid_res[0..4], "sig").is_none())
+            assert(decode_resolved(valid_res[0..(valid_res.len() / 2)], "sig").is_none())
+            let bad_res = valid_res.clone()
+            bad_res[0] = bad_res[0] ^ 0x01
+            assert(decode_resolved(bad_res, "sig").is_none())
+
+            // Write truncated cache + corrupted resolved cache, verify clean self-heal.
+            std.sys.Fs.write_atomic(bin_path, valid_bin[0..(valid_bin.len() / 2)])?
+            std.sys.Fs.write_atomic(res_path, bad_res)?
+            assert(load_cache(bin_path).is_none())
+
+            let p2 = std.sys.EnvPatch.new().set("XDG_CACHE_HOME", cache_root.path()) catch {
+                std.Malformed { .. } => { assert(false); return },
+            }
+            let healed = provide { std.sys.Env.Overlay(move p2) } {
+                build_graph(root, false)
+            }
+            assert(!healed.cache_hit)
+            assert(healed.reparsed == baseline.files.len())
+            assert_graph_parity(baseline, healed)
+
+            // Verify zero leftover .tmp.* files in cache dir.
+            assert_no_tmp_files(std.path.join(cache_root.path(), "dora"))
+        }
+    }
+}
+
+// CLI-01: RFC 8259 JSON escaping torture across map, inspect, health, deps, impact.
+test "test_cli_01_json_escaping_torture" {
+    let weird_path = "src/q\"u\\ote\tline\n\r\u{0008}\u{000c}_café_日本語_🚀.ts"
+    let weird_sym = "sym\"\\_\t\n_é_🚀"
+    let weird_sig = "export function \"fn\"(\\arg: string)\t{\n  return \"café🚀\";\n}"
+    let weird_spec = "./miss\"\\ing\t\n🚀"
+    let caller_path = "src/caller\"\\_\t🚀.ts"
+
+    let f0 = FileFacts {
+        path: weird_path.clone(),
+        lang: .Ts,
+        mtime_ns: 1,
+        size: 100,
+        loc: 5,
+        sloc: 4,
+        defs: [
+            SymbolDef {
+                name: weird_sym.clone(),
+                kind: .Function,
+                exported: true,
+                start_line: 1,
+                end_line: 4,
+                signature: weird_sig.clone(),
+                enclosing: "",
+                complexity: 2,
+                param_count: 1,
+            },
+        ],
+        imports: [
+            ImportEntry {
+                specifier: weird_spec.clone(),
+                names: [weird_sym.clone()],
+                is_reexport: false,
+                is_star: false,
+                is_type_only: false,
+                is_mod_decl: false,
+                line: 1,
+            },
+        ],
+        refs: [],
+    }
+    let f1 = FileFacts {
+        path: caller_path.clone(),
+        lang: .Ts,
+        mtime_ns: 1,
+        size: 80,
+        loc: 3,
+        sloc: 2,
+        defs: [],
+        imports: [
+            ImportEntry {
+                specifier: weird_path.clone(),
+                names: [weird_sym.clone()],
+                is_reexport: false,
+                is_star: false,
+                is_type_only: false,
+                is_mod_decl: false,
+                line: 1,
+            },
+        ],
+        refs: [
+            RefSite { name: weird_sym.clone(), qualifier: "", line: 2, enclosing: "" },
+        ],
+    }
+    let scan = ScanSummary {
+        files: [f0, f1],
+        total_files: 2,
+        reparsed: 2,
+        cached: 0,
+        cache_path: "",
+        cache_hit: false,
+        manifest_sig: "",
+        is_dirty: false,
+    }
+    let resolved = ResolvedProject {
+        edges: [
+            ResolvedEdge {
+                from_idx: 1,
+                to_idx: 0,
+                specifier: weird_path.clone(),
+                names: [weird_sym.clone()],
+                is_reexport: false,
+                is_star: false,
+                is_mod_decl: false,
+                line: 1,
+            },
+        ],
+        unresolved_internal: [
+            UnresolvedImport { file: weird_path.clone(), specifier: weird_spec.clone(), line: 1 },
+        ],
+        internal_total: 2,
+        internal_resolved: 1,
+        external_count: 0,
+        workspace_packages: ["pkg\"\\_\t\n🚀"],
+    }
+    let g = build_code_graph("/repo/\"\\_\t\n🚀", move scan, move resolved)
+
+    let v_map = json_parse_strict(format_map_json(query_map(g)))
+    assert(json_expect_str(v_map, "root") == "/repo/\"\\_\t\n🚀")
+    assert(json_expect_num_text(v_map, "total_files") == "2")
+
+    let v_insp_file = json_parse_strict(format_inspect_json(query_inspect(g, weird_path)))
+    assert(json_expect_str(v_insp_file, "mode") == "file")
+    assert(json_expect_str(v_insp_file, "target") == weird_path)
+    match (json_obj_get(v_insp_file, "defs")) {
+        .Some(.List { items }) => {
+            assert(items.len() == 1)
+            assert(json_expect_str(items[0], "name") == weird_sym)
+            assert(json_expect_str(items[0], "file") == weird_path)
+            assert(json_expect_str(items[0], "signature") == weird_sig)
+        },
+        _ => assert(false),
+    }
+
+    let v_insp_sym = json_parse_strict(format_inspect_json(query_inspect(g, weird_sym)))
+    assert(json_expect_str(v_insp_sym, "mode") == "symbol")
+    assert(json_expect_str(v_insp_sym, "target") == weird_sym)
+
+    let v_health = json_parse_strict(format_health_json(query_health(g, .Unresolved)))
+    assert(json_expect_str(v_health, "mode") == "unresolved")
+    match (json_obj_get(v_health, "unresolved")) {
+        .Some(.List { items }) => {
+            assert(items.len() == 1)
+            assert(json_expect_str(items[0], "file") == weird_path)
+            assert(json_expect_str(items[0], "specifier") == weird_spec)
+        },
+        _ => assert(false),
+    }
+
+    let v_deps = json_parse_strict(format_deps_json(query_deps(g, caller_path, 2)))
+    assert(json_expect_str(v_deps, "file") == caller_path)
+    match (json_obj_get(v_deps, "deps")) {
+        .Some(.List { items }) => {
+            assert(items.len() == 1)
+            assert(json_expect_str(items[0], "path") == weird_path)
+        },
+        _ => assert(false),
+    }
+
+    let v_imp = json_parse_strict(format_impact_json(query_impact(g, weird_path, 2)))
+    match (json_obj_get(v_imp, "affected")) {
+        .Some(.List { items }) => {
+            assert(items.len() == 1)
+            assert(json_expect_str(items[0], "path") == caller_path)
+        },
+        _ => assert(false),
+    }
+}
+
+priv fn assert_mcp_error(mut server: jsonrpc.Server<McpHandler>, req: str, expected_code: i32) {
+    let resp = server.handle_str(req)
+    let .Some(raw) = resp else {
+        assert(false)
+        return
+    }
+    let v = json_parse_strict(raw)
+    assert(json_expect_str(v, "jsonrpc") == "2.0")
+    match (json_obj_get(v, "error")) {
+        .Some(err_obj) => {
+            let code_txt = json_expect_num_text(err_obj, "code")
+            assert(code_txt == "${expected_code}")
+        },
+        _ => assert(false),
+    }
+}
+
+// CLI-02: MCP JSON-RPC 2.0 contract: initialize, tools/list, tools/call, error codes.
+test "test_cli_02_mcp_jsonrpc_contract" {
+    let g = make_e2e_graph()
+    let server = jsonrpc.Server.new<McpHandler>(McpHandler { graph: g })
+
+    // initialize
+    let init_opt = server.handle_str(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+    let .Some(init_raw) = init_opt else { assert(false); return }
+    let v_init = json_parse_strict(init_raw)
+    assert(json_expect_str(v_init, "jsonrpc") == "2.0")
+    assert(json_expect_num_text(v_init, "id") == "1")
+    match (json_obj_get(v_init, "result")) {
+        .Some(res) => {
+            assert(json_expect_str(res, "protocolVersion") == "2024-11-05")
+            match (json_obj_get(res, "serverInfo")) {
+                .Some(info) => assert(json_expect_str(info, "name") == "dora"),
+                _ => assert(false),
+            }
+        },
+        _ => assert(false),
+    }
+
+    // tools/list
+    let list_opt = server.handle_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#)
+    let .Some(list_raw) = list_opt else { assert(false); return }
+    let v_list = json_parse_strict(list_raw)
+    assert(json_expect_str(v_list, "jsonrpc") == "2.0")
+    match (json_obj_get(v_list, "result")) {
+        .Some(res) => {
+            match (json_obj_get(res, "tools")) {
+                .Some(.List { items }) => assert(items.len() == 7),
+                _ => assert(false),
+            }
+        },
+        _ => assert(false),
+    }
+
+    // valid tools/call
+    let call_opt = server.handle_str(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"inspect","arguments":{"target":"formatId"}}}"#)
+    let .Some(call_raw) = call_opt else { assert(false); return }
+    let v_call = json_parse_strict(call_raw)
+    assert(json_expect_str(v_call, "jsonrpc") == "2.0")
+    assert(json_expect_num_text(v_call, "id") == "3")
+    match (json_obj_get(v_call, "result")) {
+        .Some(res) => {
+            match (json_obj_get(res, "content")) {
+                .Some(.List { items }) => {
+                    assert(items.len() == 1)
+                    assert(json_expect_str(items[0], "type") == "text")
+                    assert(json_expect_str(items[0], "text").contains("src/util.ts"))
+                },
+                _ => assert(false),
+            }
+        },
+        _ => assert(false),
+    }
+
+    // notification produces no response
+    assert(server.handle_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none())
+
+    // -32602 missing / invalid params
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":10,"method":"tools/call"}"#, jsonrpc.ERR_INVALID_PARAMS)
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{}}"#, jsonrpc.ERR_INVALID_PARAMS)
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"inspect","arguments":{}}}"#, jsonrpc.ERR_INVALID_PARAMS)
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"refs","arguments":{}}}"#, jsonrpc.ERR_INVALID_PARAMS)
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"impact","arguments":{"diff":true}}}"#, jsonrpc.ERR_INVALID_PARAMS)
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"path","arguments":{"from":"a"}}}"#, jsonrpc.ERR_INVALID_PARAMS)
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"health","arguments":{"mode":"bogus"}}}"#, jsonrpc.ERR_INVALID_PARAMS)
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"map","arguments":{"limit":"nope"}}}"#, jsonrpc.ERR_INVALID_PARAMS)
+
+    // -32601 unknown method
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":20,"method":"does/not_exist"}"#, jsonrpc.ERR_METHOD_NOT_FOUND)
+
+    // -32700 malformed JSON
+    assert_mcp_error(mut server, r#"{not valid json"#, jsonrpc.ERR_PARSE_ERROR)
+}

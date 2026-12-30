@@ -1,0 +1,414 @@
+namespace dora
+
+priv fn write_inv_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir_of(path))?
+    std.sys.write_text(path, content)?
+}
+
+priv fn has_inv_file(files: [FileFacts], rel: str) -> bool {
+    let target = norm_path(rel)
+    for f in files {
+        if (norm_path(f.path) == target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_inv_edge(g: CodeGraph, from_rel: str, to_rel: str) -> bool {
+    let .Some(fi) = find_file_idx(g, from_rel) else { return false }
+    let .Some(ti) = find_file_idx(g, to_rel) else { return false }
+    for dst in g.out_edges[fi] {
+        if (dst == ti) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_inv_resolved_edge(files: [FileFacts], res: ResolvedProject, from_rel: str, to_rel: str) -> bool {
+    let f_norm = norm_path(from_rel)
+    let t_norm = norm_path(to_rel)
+    for e in res.edges {
+        if (e.from_idx < files.len() && e.to_idx < files.len()) {
+            if (norm_path(files[e.from_idx].path) == f_norm && norm_path(files[e.to_idx].path) == t_norm) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let parts: Vec<str> = Vec.with_capacity(count)
+    for _ in 0..count {
+        parts.push(s.clone())
+    }
+    std.text.join(parts, "")
+}
+
+priv fn assert_graph_symmetry(g: CodeGraph) {
+    let n = g.files.len()
+    assert(g.out_edges.len() == n)
+    assert(g.in_edges.len() == n)
+    for u in 0..n {
+        let seen_out: Set<u64> = Set.new()
+        for v in g.out_edges[u] {
+            assert(v < n)
+            assert(v != u)
+            assert(seen_out.insert(v))
+            let found_rev = false
+            for back in g.in_edges[v] {
+                if (back == u) {
+                    found_rev = true
+                    break
+                }
+            }
+            assert(found_rev)
+        }
+        let seen_in: Set<u64> = Set.new()
+        for v in g.in_edges[u] {
+            assert(v < n)
+            assert(v != u)
+            assert(seen_in.insert(v))
+            let found_fwd = false
+            for fwd in g.out_edges[v] {
+                if (fwd == u) {
+                    found_fwd = true
+                    break
+                }
+            }
+            assert(found_fwd)
+        }
+    }
+}
+
+priv fn bfs_rdeps_oracle(g: CodeGraph, start_idx: u64) -> Map<u64, u64> {
+    let dist: Map<u64, u64> = Map.new()
+    dist.insert(start_idx, 0)
+    let queue: Vec<u64> = [start_idx]
+    let head: u64 = 0
+    while (head < queue.len()) {
+        let cur = queue[head]
+        head += 1
+        let d = match (dist.lookup(cur)) {
+            .Some(v) => v,
+            .None => 0,
+        }
+        for nxt in g.in_edges[cur] {
+            if (dist.lookup(nxt).is_none()) {
+                dist.insert(nxt, d + 1)
+                queue.push(nxt)
+            }
+        }
+    }
+    dist
+}
+
+priv fn assert_valid_path_chain(g: CodeGraph, pr: PathResult) {
+    assert(pr.found)
+    assert(pr.nodes.len() >= 1)
+    assert(pr.hops == pr.nodes.len() - 1)
+    assert(pr.nodes[0] == pr.from)
+    assert(pr.nodes[pr.nodes.len() - 1] == pr.to)
+    for i in 0..(pr.nodes.len() - 1) {
+        assert(has_inv_edge(g, pr.nodes[i], pr.nodes[i + 1]))
+    }
+}
+
+test "test_par_01_adversarial_syntax_all_langs" {
+    let open_braces = repeat_str("{", 400)
+    let close_braces = repeat_str("}", 400)
+    let deep_braces = "$open_braces let x = 1; $close_braces"
+    let open_parens = repeat_str("(", 200)
+    let huge_line = repeat_str("alpha_beta_gamma + ", 1800)
+    let utf8_bomb = "🚀 日本語 café λ résumé \"ünïcödé\" // 😀🔥\n"
+    let unterm_str = r#"export fn f() { let s = "never closed ' \" \n`unterm ${ { ("#
+    let unterm_comment = r##"/* outer /* nested still open
+<!-- html open
+"""triple open
+r#"raw open"##
+    let malformed = "}}))]] -> => :: === fn ((struct { enum trait class def import from ;;;"
+
+    let cases: Vec<(str, Lang)> = [
+        ("torture.ts", .Ts),
+        ("torture.astro", .Astro),
+        ("torture.rs", .Rust),
+        ("torture.go", .Go),
+        ("torture.py", .Python),
+        ("torture.kt", .Kotlin),
+        ("torture.swift", .Swift),
+        ("torture.blood", .Blood),
+        ("torture.c", .C),
+        ("torture.sql", .Sql),
+        ("torture.md", .Markdown),
+    ]
+    let payloads: Vec<str> = [
+        malformed,
+        unterm_str,
+        unterm_comment,
+        deep_braces,
+        "$open_parens x",
+        huge_line,
+        utf8_bomb,
+        r#"---
+const a = "🚀 日本語 café /*
+---
+<div>{{{{}}}}</div>
+"#,
+    ]
+    for (fname, expected_lang) in cases {
+        for payload in payloads {
+            let facts = extract_file(fname, payload, 0)
+            assert(facts.lang == expected_lang)
+            assert(facts.size == payload.len())
+            assert(facts.loc >= 1)
+        }
+    }
+    // Verify SQL and Markdown unterminated forms also terminate cleanly
+    let sql_bad = r#"CREATE TABLE t (a INT; /* /* unclosed $$ BEGIN CASE 'unterm -- tail"#
+    let sql_f = extract_file("bad.sql", sql_bad, 0)
+    assert(sql_f.lang == .Sql)
+    assert(sql_f.size == sql_bad.len())
+    let md_bad = "---\nfront: [unclosed\n```ts\nconst x = \"unclosed\n[link](unclosed"
+    let md_f = extract_file("bad.md", md_bad, 0)
+    assert(md_f.lang == .Markdown)
+    assert(md_f.size == md_bad.len())
+}
+
+test "test_par_02_binary_gitignore_symlink_loop" {
+    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-par02")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+
+        std.sys.Fs.make_dir_all("$root/.git")?
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.Fs.make_dir_all("$root/ignored_dir")?
+        std.sys.Fs.make_dir_all("$root/a")?
+
+        write_inv_file("$root/.gitignore", "ignored_dir/\nignored_file.ts\n")?
+        write_inv_file("$root/src/good.ts", "export function good() { return 42; }\n")?
+        write_inv_file("$root/ignored_dir/skip.ts", "export const skipped = 1;\n")?
+        write_inv_file("$root/ignored_file.ts", "export const skipped2 = 2;\n")?
+
+        // Invalid UTF-8 + NUL binary bytes written as a .ts file
+        let bin_bytes: Vec<u8> = [0x00, 0xFF, 0xFE, 0x00, 0x80, 0x81, 0x61, 0x00, 0xC3]
+        std.sys.Fs.write_atomic("$root/src/binary.ts", bin_bytes)?
+
+        // Directory symlink loop: a/loop -> ..
+        std.sys.Fs.symlink("..", "$root/a/loop")?
+
+        let summary = load_or_refresh(root, true)
+        assert(has_inv_file(summary.files, "src/good.ts"))
+        assert(!has_inv_file(summary.files, "ignored_dir/skip.ts"))
+        assert(!has_inv_file(summary.files, "ignored_file.ts"))
+        assert(!has_inv_file(summary.files, "src/binary.ts"))
+    }
+    }
+}
+
+test "test_res_01_graph_symmetry_and_no_dups" {
+    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        // 1. Existing test/fixtures/ repo
+        if (fs_exists("test/fixtures")) {
+            let fx_scan = load_or_refresh("test/fixtures", true)
+            let fx_res = resolve_project("test/fixtures", fx_scan.files)
+            let fx_graph = build_code_graph("test/fixtures", move fx_scan, move fx_res)
+            assert_graph_symmetry(fx_graph)
+        }
+
+        // 2. Synthetic multi-language repo
+        let tmp = std.r#test.TempDir.with_prefix("dora-res01")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+
+        write_inv_file("$root/tsconfig.json", "{\"compilerOptions\":{\"paths\":{\"@/*\":[\"./ts/*\"]}}}\n")?
+        write_inv_file("$root/ts/base.ts", "export function baseFn() { return 1; }\n")?
+        write_inv_file("$root/ts/mid.ts", "import { baseFn } from '@/base';\nexport const mid = () => baseFn() + baseFn();\n")?
+        write_inv_file("$root/ts/app.ts", "import { mid } from './mid';\nimport { baseFn } from './base';\nexport const run = () => mid() + baseFn();\n")?
+
+        write_inv_file("$root/Cargo.toml", "[package]\nname = \"sym_demo\"\nversion = \"0.1.0\"\n")?
+        write_inv_file("$root/src/lib.rs", "pub mod alpha;\npub mod beta;\n")?
+        write_inv_file("$root/src/alpha.rs", "use crate::beta::val;\npub fn get() -> i32 { val() }\n")?
+        write_inv_file("$root/src/beta.rs", "pub fn val() -> i32 { 7 }\n")?
+
+        write_inv_file("$root/go.mod", "module example.com/sym\n\ngo 1.22\n")?
+        write_inv_file("$root/cmd/main.go", "package main\nimport \"example.com/sym/pkg\"\nfunc main() { pkg.Go() }\n")?
+        write_inv_file("$root/pkg/p.go", "package pkg\nfunc Go() {}\n")?
+
+        let scan = load_or_refresh(root, true)
+        let res = resolve_project(root, scan.files)
+        let g = build_code_graph(root, move scan, move res)
+        assert_graph_symmetry(g)
+        assert(has_inv_edge(g, "ts/app.ts", "ts/mid.ts"))
+        assert(has_inv_edge(g, "ts/app.ts", "ts/base.ts"))
+        assert(has_inv_edge(g, "ts/mid.ts", "ts/base.ts"))
+        assert(has_inv_edge(g, "src/alpha.rs", "src/beta.rs"))
+        assert(has_inv_edge(g, "cmd/main.go", "pkg/p.go"))
+    }
+    }
+}
+
+test "test_res_02_impact_path_cycles_oracle" {
+    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        // Controlled graph: diamond + disconnected DAG branch + planted 3-node cycle
+        let tmp = std.r#test.TempDir.with_prefix("dora-res02-mix")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+
+        write_inv_file("$root/base.ts", "export function base() { return 1; }\n")?
+        write_inv_file("$root/left.ts", "import { base } from './base';\nexport const left = () => base();\n")?
+        write_inv_file("$root/right.ts", "import { base } from './base';\nexport const right = () => base();\n")?
+        write_inv_file("$root/top.ts", "import { left } from './left';\nimport { right } from './right';\nexport const top = () => left() + right();\n")?
+
+        write_inv_file("$root/dag_c.ts", "export const c = 3;\n")?
+        write_inv_file("$root/dag_b.ts", "import { c } from './dag_c';\nexport const b = c + 1;\n")?
+        write_inv_file("$root/dag_a.ts", "import { b } from './dag_b';\nexport const a = b + 1;\n")?
+
+        write_inv_file("$root/c1.ts", "import { f2 } from './c2';\nexport const f1 = () => f2();\n")?
+        write_inv_file("$root/c2.ts", "import { f3 } from './c3';\nexport const f2 = () => f3();\n")?
+        write_inv_file("$root/c3.ts", "import { f1 } from './c1';\nexport const f3 = () => f1();\n")?
+
+        let scan = load_or_refresh(root, true)
+        let res = resolve_project(root, scan.files)
+        let g = build_code_graph(root, move scan, move res)
+        assert_graph_symmetry(g)
+
+        // Exact BFS oracle for impact(base.ts)
+        let .Some(base_idx) = find_file_idx(g, "base.ts") else { assert(false); return }
+        let oracle = bfs_rdeps_oracle(g, base_idx)
+        let imp = query_impact(g, "base.ts", 10)
+        // Expected affected count = oracle.len() - 1 (excluding start node)
+        assert(imp.affected.len() == oracle.len() - 1)
+        for ent in imp.affected {
+            let .Some(eidx) = find_file_idx(g, ent.path) else { assert(false); return }
+            assert(oracle.lookup(eidx) == .Some(ent.distance))
+        }
+        assert(imp.affected.len() == 3)
+
+        // Shortest path verification & disconnected check
+        let p_top_base = query_path(g, "top.ts", "base.ts")
+        assert_valid_path_chain(g, p_top_base)
+        assert(p_top_base.hops == 2)
+
+        let p_disconn = query_path(g, "dag_a.ts", "base.ts")
+        assert(!p_disconn.found)
+
+        // Impact on disconnected DAG branch
+        let imp_dag = query_impact(g, "dag_c.ts", 10)
+        assert(imp_dag.affected.len() == 2)
+        assert(imp_dag.affected[0].path == "dag_b.ts" && imp_dag.affected[0].distance == 1)
+        assert(imp_dag.affected[1].path == "dag_a.ts" && imp_dag.affected[1].distance == 2)
+
+        // Planted 3-node cycle detected
+        let health = query_health(g, .Cycles)
+        assert(health.cycles.len() == 1)
+        assert(health.cycles[0].files.len() == 3)
+        assert(health.cycles[0].files[0] == "c1.ts")
+        assert(health.cycles[0].files[1] == "c2.ts")
+        assert(health.cycles[0].files[2] == "c3.ts")
+
+        // Pure DAG reports 0 cycles
+        let dag_tmp = std.r#test.TempDir.with_prefix("dora-res02-dag")?
+        let dag_root = dag_tmp.path()
+        defer { dag_tmp.close_quiet() }
+        write_inv_file("$dag_root/b.ts", "export const b = 1;\n")?
+        write_inv_file("$dag_root/l.ts", "import { b } from './b';\nexport const l = b;\n")?
+        write_inv_file("$dag_root/r.ts", "import { b } from './b';\nexport const r = b;\n")?
+        write_inv_file("$dag_root/t.ts", "import { l } from './l';\nimport { r } from './r';\nexport const t = l + r;\n")?
+        let dag_scan = load_or_refresh(dag_root, true)
+        let dag_res = resolve_project(dag_root, dag_scan.files)
+        let dag_g = build_code_graph(dag_root, move dag_scan, move dag_res)
+        assert(query_health(dag_g, .Cycles).cycles.len() == 0)
+    }
+    }
+}
+
+test "test_res_03_cross_file_resolver_accuracy" {
+    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-res03")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+
+        // TS barrel index.ts + tsconfig path aliases + missing import (must be unresolved, no ghost edge)
+        write_inv_file("$root/tsconfig.json", """
+{
+  "compilerOptions": {
+    "paths": {
+      "@ui": ["./src/ui/index.ts"],
+      "@ui/*": ["./src/ui/*"]
+    }
+  }
+}
+""")?
+        write_inv_file("$root/src/ui/button.ts", "export function Button() { return 'btn'; }\n")?
+        write_inv_file("$root/src/ui/index.ts", "export { Button } from './button';\n")?
+        write_inv_file("$root/src/page.ts", """
+import { Button } from '@ui';
+import { Button as Btn2 } from '@ui/button';
+import { Ghost } from '@ui/does_not_exist';
+export const view = () => Button() + Btn2() + Ghost();
+""")?
+
+        // Rust mod + crate::
+        write_inv_file("$root/Cargo.toml", "[package]\nname = \"res03_rs\"\nversion = \"0.1.0\"\n")?
+        write_inv_file("$root/src/helper.rs", "pub fn ping() -> u32 { 1 }\n")?
+        write_inv_file("$root/src/lib.rs", "pub mod helper;\nuse crate::helper::ping;\npub fn call() -> u32 { ping() }\n")?
+
+        // Python relative ..
+        write_inv_file("$root/pypkg/__init__.py", "")?
+        write_inv_file("$root/pypkg/common.py", "def shared():\n    return 9\n")?
+        write_inv_file("$root/pypkg/sub/__init__.py", "")?
+        write_inv_file("$root/pypkg/sub/mod.py", "from ..common import shared\ndef run():\n    return shared()\n")?
+
+        // Blood package namespace + cross-file ref
+        write_inv_file("$root/bl/package.blood", "Package {\n    name: \"res03_bl\"\n    version: \"0.1.0\"\n    src: \"src\"\n}\n")?
+        write_inv_file("$root/bl/src/types.blood", "namespace res03_bl\npub struct Item { pub id: u64 }\n")?
+        write_inv_file("$root/bl/src/main.blood", "namespace res03_bl\npub fn make_item() -> Item { Item { id: 1 } }\n")?
+
+        // C #include local header
+        write_inv_file("$root/native/util.h", "#pragma once\nint util_add(int a, int b);\n")?
+        write_inv_file("$root/native/main.c", "#include \"util.h\"\n#include <stdint.h>\nint run_c(void) { return util_add(1, 2); }\n")?
+
+        let scan = load_or_refresh(root, true)
+        let res = resolve_project(root, scan.files)
+
+        // TS barrel + path alias resolve accurately
+        assert(has_inv_resolved_edge(scan.files, res, "src/page.ts", "src/ui/index.ts"))
+        assert(has_inv_resolved_edge(scan.files, res, "src/page.ts", "src/ui/button.ts"))
+        assert(has_inv_resolved_edge(scan.files, res, "src/ui/index.ts", "src/ui/button.ts"))
+
+        // Missing import recorded as unresolved with zero ghost edges
+        let found_ghost = false
+        for u in res.unresolved_internal {
+            if (u.specifier == "@ui/does_not_exist") {
+                found_ghost = true
+            }
+        }
+        assert(found_ghost)
+
+        // Rust mod + crate::
+        assert(has_inv_resolved_edge(scan.files, res, "src/lib.rs", "src/helper.rs"))
+
+        // Python relative ..
+        assert(has_inv_resolved_edge(scan.files, res, "pypkg/sub/mod.py", "pypkg/common.py"))
+
+        // Blood namespace cross-file edge
+        assert(has_inv_resolved_edge(scan.files, res, "bl/src/main.blood", "bl/src/types.blood"))
+
+        // C local #include edge
+        assert(has_inv_resolved_edge(scan.files, res, "native/main.c", "native/util.h"))
+
+        // Every resolved edge must point within valid file bounds
+        for e in res.edges {
+            assert(e.from_idx < scan.files.len())
+            assert(e.to_idx < scan.files.len())
+        }
+    }
+    }
+}

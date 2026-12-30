@@ -1,5 +1,13 @@
 # dora
 
+## 3.2.1
+
+### Changes
+
+- **Blood `0.0.28+` alignment & docs refresh:** Updated `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, `docs/public/llms.txt`, and `docs/src/components/InstallCard.astro` to reference Blood `0.0.28+` and current v3 resolvers/cache skip dirs.
+- **Principle ADRs:** Added [docs/adr/README.md](docs/adr/README.md) with `ADR-001..ADR-004` documenting core invariants for polyglot scanning (`PAR-01..02`), graph/resolver consistency (`RES-01..03`), atomic cache & incremental parity (`CAC-01..02`), and JSON CLI/MCP contracts (`CLI-01..02`).
+- **Invariant test suites:** Added native `blood test` invariant coverage in `src/invariants_parse_resolve_tests.blood` and `src/invariants_cache_cli_tests.blood` complementing the existing 130 unit, v3.2, and e2e tests.
+
 ## 3.1.0
 
 ### Highlights
