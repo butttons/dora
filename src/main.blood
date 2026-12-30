@@ -240,7 +240,7 @@ priv fn build_graph(root: str, no_cache: bool) -> CodeGraph needs { std.sys.Fs, 
     build_code_graph(root, move scan, move resolved)
 }
 
-pub fn run_cli(opts: CliOpts) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
+pub fn run_cli(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     if (opts.is_version) {
         return write_out("dora 3.2.0\n")
     }
@@ -406,7 +406,7 @@ pub fn run_cli(opts: CliOpts) -> u8 needs { std.sys.Host, std.tasks.Tasks } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio, std.tasks.PoolTasks } {
         let args = std.os.args()
         match (parse_cli(args)) {
             .Ok(opts) => run_cli(opts),
