@@ -675,3 +675,32 @@ test "v32 round5 ts generic call refs, class method infer mask, and multiline ar
     assert(t_ref_lines.len() == 1)
     assert(t_ref_lines[0] == 2)
 }
+
+test "v32 round6 exact member-body generic tparams and arrow angle tracking" {
+    // 1. Expression-bodied generic arrow stops at ASI newline; T on line 2 is a ref
+    let arrow_lt = extract_file("r6_arrow_lt.ts", "const f = <T>(x: T) => x < 1\nconst y: T = z;\n", 0)
+    let t_ref_lines: Vec<u64> = []
+    for r in arrow_lt.refs {
+        if (r.name == "T") {
+            t_ref_lines.push(r.line)
+        }
+    }
+    assert(t_ref_lines.len() == 1)
+    assert(t_ref_lines[0] == 2)
+
+    // 2. Class/interface member-level generic methods without param types suppress T
+    let iface_semi = extract_file("r6_iface_semi.ts", "interface I { run<T>(); }\n", 0)
+    assert(!v32ta_has_ref(iface_semi.refs, "T"))
+    let class_semi = extract_file("r6_class_semi.ts", "class C { run<T>(); }\n", 0)
+    assert(!v32ta_has_ref(class_semi.refs, "T"))
+
+    // 3. Generic calls inside function/method bodies still emit T refs
+    let fn_call = extract_file("r6_fn_call.ts", "function f() { foo<T>({ a: 1 }); }\n", 0)
+    assert(v32ta_has_ref(fn_call.refs, "T"))
+    let method_call = extract_file("r6_method_call.ts", "class C { m() { foo<T>({ a: 1 }); } }\n", 0)
+    assert(v32ta_has_ref(method_call.refs, "T"))
+
+    // 4. Interface method return type tracks angles across newline
+    let iface_arrow = extract_file("r6_iface_arrow.ts", "interface I { run<T>(x: T): () => Promise<\n T\n> | T; }\n", 0)
+    assert(!v32ta_has_ref(iface_arrow.refs, "T"))
+}

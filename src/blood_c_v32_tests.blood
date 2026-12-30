@@ -608,6 +608,47 @@ typedef void fn_proto3(size_t);
     assert(find_def(facts.defs, "double").is_none())
 }
 
+test "c typedef parenthesized declarators after export macros and special types" {
+    let src = """
+typedef API_EXPORT unsigned long long (u64);
+typedef API_EXPORT struct S (my_s);
+typedef API_EXPORT int (my_int);
+typedef __int128 unsigned (u128);
+typedef __typeof__(x) *(Alias);
+typedef const Foo (bar);
+typedef Foo (my_foo)(int);
+typedef int const fn_proto(size_t);
+typedef Foo const fn_proto2(Bar);
+typedef void fn_proto3(size_t);
+typedef struct S fn_s(int);
+"""
+    let facts = extract_file("typedef_macro_rule.h", src, 0)
+    assert(has_def(facts.defs, "u64", .TypeAlias))
+    assert(has_def(facts.defs, "my_s", .Struct))
+    assert(has_def(facts.defs, "my_int", .TypeAlias))
+    assert(has_def(facts.defs, "u128", .TypeAlias))
+    assert(has_def(facts.defs, "Alias", .TypeAlias))
+    assert(has_def(facts.defs, "bar", .TypeAlias))
+    assert(has_def(facts.defs, "my_foo", .TypeAlias))
+    assert(has_def(facts.defs, "fn_proto", .TypeAlias))
+    assert(has_def(facts.defs, "fn_proto2", .TypeAlias))
+    assert(has_def(facts.defs, "fn_proto3", .TypeAlias))
+    assert(has_def(facts.defs, "fn_s", .Struct))
+    assert(find_def(facts.defs, "API_EXPORT").is_none())
+    assert(find_def(facts.defs, "__int128").is_none())
+    assert(find_def(facts.defs, "x").is_none())
+    assert(find_def(facts.defs, "size_t").is_none())
+    assert(find_def(facts.defs, "Bar").is_none())
+    assert(has_ref(facts.refs, "API_EXPORT"))
+}
+
+test "c typedef struct tag macro emits ref before body" {
+    let src = "typedef struct MY_TAG { int a; } MyS;\n"
+    let facts = extract_file("tag_macro.h", src, 0)
+    assert(has_def(facts.defs, "MyS", .Struct))
+    assert(has_ref(facts.refs, "MY_TAG"))
+}
+
 test "impact matches bare relative specs for deleted markdown and sql files" {
     assert(spec_matches_deleted_path("docs/index.md", "guide/missing.md", "docs/guide/missing.md"))
     assert(spec_matches_deleted_path("docs/index.md", "guide/missing#section", "docs/guide/missing.md"))

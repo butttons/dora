@@ -209,6 +209,7 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
             let has_base_type = false
             let non_kw_idents: u64 = 0
             let expecting_tag = false
+            let prev_was_tag = false
             let base_macro_idxs: Vec<u64> = []
             let k = i + 1
             let last_ident = ""
@@ -221,6 +222,7 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
                 }
                 if (tk.kind == .LBrace) {
                     expecting_tag = false
+                    prev_was_tag = false
                     let close_b = match_delim(toks, k, .LBrace, .RBrace) ?? k
                     c_scan_macro_refs(src, toks, k + 1, close_b, is_enum, "", mut refs)
                     k = close_b + 1
@@ -228,6 +230,7 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
                 }
                 if (tk.kind == .LBracket) {
                     expecting_tag = false
+                    prev_was_tag = false
                     let close_br = match_delim(toks, k, .LBracket, .RBracket) ?? k
                     c_scan_macro_refs(src, toks, k + 1, close_br, false, "", mut refs)
                     k = close_br + 1
@@ -240,7 +243,10 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
                         (toks[k + 1].kind == .Star || toks[k + 1].kind == .LParen)
                     let no_declarator_yet = (has_base_type && non_kw_idents == 0) ||
                         (!has_base_type && non_kw_idents <= 1)
-                    if (starts_with_star_or_paren || no_declarator_yet) {
+                    let prev_was_base_or_ptr = prev_was_tag || (k > 0 && (
+                        toks[k - 1].kind == .Star || toks[k - 1].kind == .RBrace ||
+                        (toks[k - 1].kind == .Ident && c_is_builtin_type_kw(src, toks[k - 1]))))
+                    if (prev_was_base_or_ptr || starts_with_star_or_paren || no_declarator_yet) {
                         let inner = c_extract_paren_ident(src, toks, k, close_p)
                         if (!inner.is_empty()) {
                             last_ident = inner
@@ -252,6 +258,7 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
                         c_scan_macro_refs(src, toks, k + 1, close_p, false, last_ident, mut refs)
                     }
                     expecting_tag = false
+                    prev_was_tag = false
                     k = close_p + 1
                     continue
                 }
@@ -259,9 +266,14 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
                     if (expecting_tag) {
                         expecting_tag = false
                         last_ident = tok_text(src, tk)
+                        if (c_is_upper_macro(src, tk)) {
+                            base_macro_idxs.push(k)
+                        }
+                        prev_was_tag = true
                         k += 1
                         continue
                     }
+                    prev_was_tag = false
                     if (c_is_type_decl_kw(src, tk)) {
                         has_base_type = true
                         expecting_tag = true
@@ -276,6 +288,7 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
                     last_ident = tok_text(src, tk)
                 } else {
                     expecting_tag = false
+                    prev_was_tag = false
                 }
                 k += 1
             }
