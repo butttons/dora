@@ -642,3 +642,36 @@ test "v32 round4 ts generic calls, arrow lt scope, abstract semi tparams, infer 
     assert(!v32ta_has_ref(infer_arrow.refs, "T"))
     assert(!v32ta_has_ref(infer_arrow.refs, "U"))
 }
+
+test "v32 round5 ts generic call refs, class method infer mask, and multiline arrow return type" {
+    // 1. Bare generic calls/constructors and typed calls emit refs for callee and type args
+    let call_gen = extract_file("r5_call_gen.ts", "A<B>();\n", 0)
+    assert(v32ta_has_ref(call_gen.refs, "A"))
+    assert(v32ta_has_ref(call_gen.refs, "B"))
+    let new_gen = extract_file("r5_new_gen.ts", "const x = new A<B>();\n", 0)
+    assert(v32ta_has_ref(new_gen.refs, "A"))
+    assert(v32ta_has_ref(new_gen.refs, "B"))
+    let typed_call = extract_file("r5_typed_call.ts", "foo<T>(x);\n", 0)
+    assert(v32ta_has_ref(typed_call.refs, "foo"))
+    assert(v32ta_has_ref(typed_call.refs, "T"))
+    let abs_semi = extract_file("r5_abs_semi.ts", "abstract class Base { abstract run<T>(x: T); }\ninterface I { run<T>(x: T); }\n", 0)
+    assert(!v32ta_has_ref(abs_semi.refs, "T"))
+
+    // 2. Class method `infer U` in return type is a tparam across the method body
+    let infer_method = extract_file("r5_infer_method.ts", "class M { map<T>(x: T): T extends infer U ? U : T { let y: U; return y as any; } }\n", 0)
+    assert(!v32ta_has_ref(infer_method.refs, "U"))
+    assert(!v32ta_has_ref(infer_method.refs, "T"))
+
+    // 3. Multiline arrow return type in interface method tracks angle depth past `=>`
+    let iface_arrow = extract_file("r5_iface_arrow.ts", "interface I { run<T>(x: T): () => Promise<\n T\n> | T; }\n", 0)
+    assert(!v32ta_has_ref(iface_arrow.refs, "T"))
+    let arrow_lt = extract_file("r5_arrow_lt.ts", "const f = <T>(x: T) => x < 1;\nconst y: T = z;\n", 0)
+    let t_ref_lines: Vec<u64> = []
+    for r in arrow_lt.refs {
+        if (r.name == "T") {
+            t_ref_lines.push(r.line)
+        }
+    }
+    assert(t_ref_lines.len() == 1)
+    assert(t_ref_lines[0] == 2)
+}

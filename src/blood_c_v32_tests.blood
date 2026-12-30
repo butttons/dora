@@ -578,6 +578,36 @@ typedef struct { char data[MAX_LEN]; } Holder;
     assert(!has_ref(facts.refs, "K_ONE") && !has_ref(facts.refs, "K_TWO"))
 }
 
+test "c typedef parenthesized declarator grammar rule" {
+    let src = """
+typedef Foo (my_foo)(int);
+typedef const Foo (bar);
+typedef struct S (my_s);
+typedef struct S fn_s(int);
+typedef unsigned long long (u64);
+typedef long double (ld);
+typedef int const fn_proto(size_t);
+typedef Foo const fn_proto2(Bar);
+typedef void fn_proto3(size_t);
+"""
+    let facts = extract_file("typedef_rule.h", src, 0)
+    assert(has_def(facts.defs, "my_foo", .TypeAlias))
+    assert(has_def(facts.defs, "bar", .TypeAlias))
+    assert(has_def(facts.defs, "my_s", .Struct))
+    assert(has_def(facts.defs, "fn_s", .Struct))
+    assert(has_def(facts.defs, "u64", .TypeAlias))
+    assert(has_def(facts.defs, "ld", .TypeAlias))
+    assert(has_def(facts.defs, "fn_proto", .TypeAlias))
+    assert(has_def(facts.defs, "fn_proto2", .TypeAlias))
+    assert(has_def(facts.defs, "fn_proto3", .TypeAlias))
+    assert(find_def(facts.defs, "Foo").is_none())
+    assert(find_def(facts.defs, "S").is_none())
+    assert(find_def(facts.defs, "size_t").is_none())
+    assert(find_def(facts.defs, "Bar").is_none())
+    assert(find_def(facts.defs, "long").is_none())
+    assert(find_def(facts.defs, "double").is_none())
+}
+
 test "impact matches bare relative specs for deleted markdown and sql files" {
     assert(spec_matches_deleted_path("docs/index.md", "guide/missing.md", "docs/guide/missing.md"))
     assert(spec_matches_deleted_path("docs/index.md", "guide/missing#section", "docs/guide/missing.md"))
