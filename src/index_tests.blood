@@ -308,7 +308,7 @@ test "real repo cold and warm timing smoke" {
         }
         provide { std.sys.Env.Overlay(move patch) } {
             let t0 = std.sys.Clock.now()
-            let cold = load_or_refresh(repo_root, true)
+            let cold = load_or_refresh(repo_root, false)
             let t1 = std.sys.Clock.now()
             let warm = load_or_refresh(repo_root, false)
             let t2 = std.sys.Clock.now()

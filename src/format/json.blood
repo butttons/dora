@@ -54,3 +54,13 @@ pub fn format_guide_json(r: GuideResult) -> str {
     let s = std.json.encode<GuideResult>(r)
     "$s\n"
 }
+
+@derive(std.Json)
+priv struct ErrorJson {
+    pub error: str,
+}
+
+pub fn format_error_json(msg: str) -> str {
+    let s = std.json.encode<ErrorJson>(ErrorJson { error: msg.clone() })
+    "$s\n"
+}

@@ -25,7 +25,7 @@ priv struct CliOpts {
 
 priv fn help_text() -> str {
     """
-dora 3.2.0 - codebase graph & query engine
+dora 3.2.1 - codebase graph & query engine
 
 Usage: dora <command> [args] [flags]
 
@@ -179,7 +179,8 @@ priv fn parse_cli(args: [str]) -> Result<CliOpts, str> {
 }
 
 priv fn write_err(msg: str) needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("{\"error\":\"$msg\"}")
+    let s = format_error_json(msg)
+    let _ = std.sys.Stdio.eprintln(s.trim())
 }
 
 priv fn write_out(s: str) -> u8 needs { std.sys.Stdio } {
@@ -231,7 +232,7 @@ priv fn build_graph(root: str, no_cache: bool) -> CodeGraph needs { std.sys.Fs, 
         .Some(r) => r,
         .None => {
             let r = resolve_project(root, scan.files)
-            if (!scan.cache_path.is_empty()) {
+            if (!no_cache && !scan.cache_path.is_empty()) {
                 let _ = try { save_resolved_cache(scan.cache_path, scan.manifest_sig, r)? }
             }
             r
@@ -242,7 +243,7 @@ priv fn build_graph(root: str, no_cache: bool) -> CodeGraph needs { std.sys.Fs, 
 
 pub fn run_cli(opts: CliOpts) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     if (opts.is_version) {
-        return write_out("dora 3.2.0\n")
+        return write_out("dora 3.2.1\n")
     }
     if (opts.is_help || opts.cmd.is_empty()) {
         return write_out(help_text())

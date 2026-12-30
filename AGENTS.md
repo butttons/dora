@@ -1,6 +1,6 @@
 # AGENTS.md
 
-dora v3 is a standalone codebase graph & query CLI written in Blood (`blood 0.0.26+`).
+dora v3 is a standalone codebase graph & query CLI written in Blood (`blood 0.0.28+`).
 
 ## Layout
 
@@ -33,9 +33,10 @@ src/
 - **Binary cache:** Stored at `$XDG_CACHE_HOME/dora/<fnv1a64>.bin` (default `~/.cache/dora/`). A sibling `.res` file caches `ResolvedProject` keyed by a manifest fingerprint (`package.json`, `pnpm-workspace.yaml`, `tsconfig*.json`, `jsconfig*.json`, `Cargo.toml`, `go.mod`, `pyproject.toml`, `package.blood`, `Package.swift`, `settings.gradle`, `settings.gradle.kts`, `build.gradle`, `build.gradle.kts`, `pom.xml`).
 - **Incremental scanning:** `load_or_refresh` walks via `pkg/walk`, skips build/cache dirs (`.git`, `node_modules`, `dist`, `target`, `.next`, `.expo`, `.wrangler`, `build`, `.turbo`, `.blood`, `.dora`, `.build`, `.swiftpm`), and parses only dirty files with `std.tasks.par_map`.
 - **Performance:** Use `line_slice_at(src, tok.start)` (O(line length)), never `line_slice(src, line)` (O(file size)), in hot extractors. Avoid cloning `Vec`s inside `Map` accumulation loops.
+- **Principles & invariants:** See [docs/adr/README.md](docs/adr/README.md) (`ADR-001..ADR-004`).
 
 ## Conventions
 
-- Follow Blood `0.0.26` idioms: `//` comments only, explicit `mut`/`move`, `pub`/`priv` visibility, `.Some`/`.None`/`.Ok`/`.Err`.
+- Follow Blood `0.0.28` idioms: `//` comments only, explicit `mut`/`move`, `pub`/`priv` visibility, `.Some`/`.None`/`.Ok`/`.Err`.
 - No emojis. Errors to stderr as `{"error":"..."}` with exit code `1`.
 - Never commit, push, or merge without explicit user approval.

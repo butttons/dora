@@ -2,7 +2,7 @@
 
 [![BloodPkg](https://bloodpkg.org/badge/butttons/dora.svg)](https://bloodpkg.org/pkg/butttons/dora/)
 
-Fast, zero-config codebase graph & query CLI written in Blood (`0.0.26+`). Ships as a standalone ~2 MB binary with 10 built-in languages, full import resolvers across all 10 languages (TypeScript/JavaScript, Rust, Go, Python, Kotlin, Swift, Blood, Astro, SQL, Markdown/MDX), and an atomic binary cache under `~/.cache/dora`.
+Fast, zero-config codebase graph & query CLI written in Blood (`0.0.28+`). Ships as a standalone ~2 MB binary with 10 built-in languages, full import resolvers across all 10 languages (TypeScript/JavaScript, Rust, Go, Python, Kotlin, Swift, Blood, Astro, SQL, Markdown/MDX), and an atomic binary cache under `~/.cache/dora`.
 
 No SCIP indexer, no tree-sitter WASM, no SQLite, no `init`/`index`, no per-repo `.dora/` database.
 
@@ -34,7 +34,7 @@ chmod +x dora && sudo mv dora /usr/local/bin/dora
 
 ### Build from source
 
-Requires Blood `0.0.26+`:
+Requires Blood `0.0.28+`:
 
 ```sh
 blood build -o dora
@@ -118,6 +118,8 @@ Typical macOS arm64 timings (warm OS page cache):
 | Rust workspace (5 crates) | 44 | ~9 ms | ~5 ms |
 
 ## Development
+
+See [docs/adr/README.md](docs/adr/README.md) for core engineering principles and invariants.
 
 ```sh
 blood check

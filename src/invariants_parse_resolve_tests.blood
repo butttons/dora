@@ -1,0 +1,534 @@
+namespace dora
+
+priv fn write_inv_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir_of(path))?
+    std.sys.write_text(path, content)?
+}
+
+priv fn has_inv_file(files: [FileFacts], rel: str) -> bool {
+    let target = norm_path(rel)
+    for f in files {
+        if (norm_path(f.path) == target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_inv_edge(g: CodeGraph, from_rel: str, to_rel: str) -> bool {
+    let .Some(fi) = find_file_idx(g, from_rel) else { return false }
+    let .Some(ti) = find_file_idx(g, to_rel) else { return false }
+    for dst in g.out_edges[fi] {
+        if (dst == ti) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_inv_resolved_edge(files: [FileFacts], res: ResolvedProject, from_rel: str, to_rel: str) -> bool {
+    let f_norm = norm_path(from_rel)
+    let t_norm = norm_path(to_rel)
+    for e in res.edges {
+        if (e.from_idx < files.len() && e.to_idx < files.len()) {
+            if (norm_path(files[e.from_idx].path) == f_norm && norm_path(files[e.to_idx].path) == t_norm) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_inv_def(files: [FileFacts], rel: str, name: str) -> bool {
+    let target = norm_path(rel)
+    for f in files {
+        if (norm_path(f.path) == target) {
+            for d in f.defs {
+                if (d.name == name) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn assert_raw_edges_valid(files: [FileFacts], res: ResolvedProject) {
+    let n = files.len()
+    for e in res.edges {
+        assert(e.from_idx < n)
+        assert(e.to_idx < n)
+        assert(e.from_idx != e.to_idx)
+    }
+}
+
+priv fn assert_resolved_edges_eq(a: ResolvedProject, b: ResolvedProject) {
+    assert(a.edges.len() == b.edges.len())
+    assert(a.internal_total == b.internal_total)
+    assert(a.internal_resolved == b.internal_resolved)
+    assert(a.unresolved_internal.len() == b.unresolved_internal.len())
+    for i in 0..a.edges.len() {
+        assert(a.edges[i].from_idx == b.edges[i].from_idx)
+        assert(a.edges[i].to_idx == b.edges[i].to_idx)
+        assert(a.edges[i].specifier == b.edges[i].specifier)
+        assert(a.edges[i].line == b.edges[i].line)
+        assert(a.edges[i].is_reexport == b.edges[i].is_reexport)
+        assert(a.edges[i].is_star == b.edges[i].is_star)
+        assert(a.edges[i].is_mod_decl == b.edges[i].is_mod_decl)
+        assert(a.edges[i].names.len() == b.edges[i].names.len())
+        for j in 0..a.edges[i].names.len() {
+            assert(a.edges[i].names[j] == b.edges[i].names[j])
+        }
+    }
+}
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let parts: Vec<str> = Vec.with_capacity(count)
+    for _ in 0..count {
+        parts.push(s.clone())
+    }
+    std.text.join(parts, "")
+}
+
+priv fn assert_graph_symmetry(g: CodeGraph) {
+    let n = g.files.len()
+    assert(g.out_edges.len() == n)
+    assert(g.in_edges.len() == n)
+    for u in 0..n {
+        let seen_out: Set<u64> = Set.new()
+        for v in g.out_edges[u] {
+            assert(v < n)
+            assert(v != u)
+            assert(seen_out.insert(v))
+            let found_rev = false
+            for back in g.in_edges[v] {
+                if (back == u) {
+                    found_rev = true
+                    break
+                }
+            }
+            assert(found_rev)
+        }
+        let seen_in: Set<u64> = Set.new()
+        for v in g.in_edges[u] {
+            assert(v < n)
+            assert(v != u)
+            assert(seen_in.insert(v))
+            let found_fwd = false
+            for fwd in g.out_edges[v] {
+                if (fwd == u) {
+                    found_fwd = true
+                    break
+                }
+            }
+            assert(found_fwd)
+        }
+    }
+}
+
+priv fn bfs_rdeps_oracle(g: CodeGraph, start_idx: u64) -> Map<u64, u64> {
+    let dist: Map<u64, u64> = Map.new()
+    dist.insert(start_idx, 0)
+    let queue: Vec<u64> = [start_idx]
+    let head: u64 = 0
+    while (head < queue.len()) {
+        let cur = queue[head]
+        head += 1
+        let d = match (dist.lookup(cur)) {
+            .Some(v) => v,
+            .None => 0,
+        }
+        for nxt in g.in_edges[cur] {
+            if (dist.lookup(nxt).is_none()) {
+                dist.insert(nxt, d + 1)
+                queue.push(nxt)
+            }
+        }
+    }
+    dist
+}
+
+priv fn assert_valid_path_chain(g: CodeGraph, pr: PathResult) {
+    assert(pr.found)
+    assert(pr.nodes.len() >= 1)
+    assert(pr.hops == pr.nodes.len() - 1)
+    assert(pr.nodes[0] == pr.from)
+    assert(pr.nodes[pr.nodes.len() - 1] == pr.to)
+    for i in 0..(pr.nodes.len() - 1) {
+        assert(has_inv_edge(g, pr.nodes[i], pr.nodes[i + 1]))
+    }
+}
+
+priv fn scan_isolated(root: str, cache_dir: str) -> ScanSummary needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
+    let patch = std.sys.EnvPatch.new().set("XDG_CACHE_HOME", cache_dir) catch {
+        std.Malformed { .. } => {
+            assert(false)
+            return load_or_refresh(root, true)
+        },
+    }
+    provide { std.sys.Env.Overlay(move patch) } {
+        load_or_refresh(root, true)
+    }
+}
+
+test "test_par_01_adversarial_syntax_all_langs" {
+    let open_braces = repeat_str("{", 400)
+    let close_braces = repeat_str("}", 400)
+    let deep_braces = "$open_braces let x = 1; $close_braces"
+    let open_parens = repeat_str("(", 200)
+    let huge_line = repeat_str("alpha_beta_gamma + ", 1800)
+    let utf8_bomb = "🚀 日本語 café λ résumé \"ünïcödé\" // 😀🔥\n"
+    let unterm_str = r#"export fn f() { let s = "never closed ' \" \n`unterm ${ { ("#
+    let unterm_comment = r##"/* outer /* nested still open
+<!-- html open
+"""triple open
+r#"raw open"##
+    let malformed = "}}))]] -> => :: === fn ((struct { enum trait class def import from ;;;"
+
+    let cases: Vec<(str, Lang, str)> = [
+        ("torture.ts", .Ts, "import { a } from './a';\nexport function run() { return a(); }\n"),
+        ("torture.astro", .Astro, "---\nimport Card from './Card.astro';\nconst x = 1;\n---\n<Card />\n"),
+        ("torture.rs", .Rust, "use crate::a::b;\npub fn run() { b(); }\n"),
+        ("torture.go", .Go, "package p\nimport \"fmt\"\nfunc Run() { fmt.Println() }\n"),
+        ("torture.py", .Python, "import os\ndef run():\n    return os.getcwd()\n"),
+        ("torture.kt", .Kotlin, "package com.demo\nimport com.demo.Foo\nclass Bar { fun run() {} }\n"),
+        ("torture.swift", .Swift, "import Foundation\nstruct App { func run() {} }\n"),
+        ("torture.blood", .Blood, "namespace demo\npub fn run() -> u64 { 1 }\n"),
+        ("torture.c", .C, "#include \"util.h\"\nint run(void) { return 1; }\n"),
+        ("torture.sql", .Sql, "CREATE TABLE users (id INT PRIMARY KEY);\n"),
+        ("torture.md", .Markdown, "# Title\nSee [guide](./guide.md).\n"),
+    ]
+    let payloads: Vec<str> = [
+        "",
+        malformed,
+        unterm_str,
+        unterm_comment,
+        deep_braces,
+        "$open_parens x",
+        huge_line,
+        utf8_bomb,
+        r#"---
+const a = "🚀 日本語 café /*
+---
+<div>{{{{}}}}</div>
+"#,
+    ]
+    for (fname, expected_lang, valid_src) in cases {
+        for payload in payloads {
+            let f1 = extract_file(fname, payload, 0)
+            let f2 = extract_file(fname, payload, 0)
+            assert(f1.lang == expected_lang)
+            assert(f1.size == payload.len())
+            assert(f1.loc == f2.loc && f1.size == f2.size)
+            assert(f1.defs.len() == f2.defs.len())
+            for di in 0..f1.defs.len() {
+                assert(f1.defs[di].name == f2.defs[di].name)
+                assert(f1.defs[di].kind == f2.defs[di].kind)
+            }
+            assert(f1.imports.len() == f2.imports.len())
+            for ii in 0..f1.imports.len() {
+                assert(f1.imports[ii].specifier == f2.imports[ii].specifier)
+            }
+            assert(f1.refs.len() == f2.refs.len())
+            for ri in 0..f1.refs.len() {
+                assert(f1.refs[ri].name == f2.refs[ri].name)
+            }
+            if (payload.is_empty()) {
+                assert(f1.loc == 0 && f1.defs.len() == 0 && f1.imports.len() == 0)
+            } else {
+                assert(f1.loc >= 1)
+            }
+        }
+        // Non-trivial valid snippet guard: stub returning empty arrays cannot pass
+        let vf = extract_file(fname, valid_src, 0)
+        assert(vf.lang == expected_lang)
+        assert(vf.defs.len() > 0 || vf.imports.len() > 0)
+    }
+    let sql_bad = r#"CREATE TABLE t (a INT; /* /* unclosed $$ BEGIN CASE 'unterm -- tail"#
+    let sql_f = extract_file("bad.sql", sql_bad, 0)
+    assert(sql_f.lang == .Sql && sql_f.size == sql_bad.len())
+    let md_bad = "---\nfront: [unclosed\n```ts\nconst x = \"unclosed\n[link](unclosed"
+    let md_f = extract_file("bad.md", md_bad, 0)
+    assert(md_f.lang == .Markdown && md_f.size == md_bad.len())
+}
+
+test "test_par_02_binary_gitignore_symlink_loop" {
+    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-par02")?
+        defer { tmp.close_quiet() }
+        let cache_tmp = std.r#test.TempDir.with_prefix("dora-par02-cache")?
+        defer { cache_tmp.close_quiet() }
+        let root = tmp.path()
+
+        std.sys.Fs.make_dir_all("$root/.git")?
+        std.sys.Fs.make_dir_all("$root/src")?
+        std.sys.Fs.make_dir_all("$root/ignored_dir")?
+        std.sys.Fs.make_dir_all("$root/a")?
+
+        write_inv_file("$root/.gitignore", "ignored_dir/\nignored_file.ts\n")?
+        write_inv_file("$root/src/good.ts", "export function good() { return 42; }\n")?
+        write_inv_file("$root/ignored_dir/skip.ts", "export const skipped = 1;\n")?
+        write_inv_file("$root/ignored_file.ts", "export const skipped2 = 2;\n")?
+
+        // Sentinel files inside all 13 is_skipped_dir build/cache/VCS dirs
+        let skip_dirs: Vec<str> = [
+            "node_modules", "dist", "target", ".git", ".next", ".expo",
+            ".wrangler", "build", ".turbo", ".blood", ".dora", ".build", ".swiftpm",
+        ]
+        for sd in skip_dirs {
+            write_inv_file("$root/$sd/leak.ts", "export const leak = 1;\n")?
+        }
+
+        // Invalid UTF-8 + NUL binary bytes written as a .ts file
+        let bin_bytes: Vec<u8> = [0x00, 0xFF, 0xFE, 0x00, 0x80, 0x81, 0x61, 0x00, 0xC3]
+        std.sys.Fs.write_atomic("$root/src/binary.ts", bin_bytes)?
+
+        // Directory symlink loop: a/loop -> ..
+        std.sys.Fs.symlink("..", "$root/a/loop")?
+
+        let summary = scan_isolated(root, cache_tmp.path())
+        assert(has_inv_file(summary.files, "src/good.ts"))
+        assert(!has_inv_file(summary.files, "ignored_dir/skip.ts"))
+        assert(!has_inv_file(summary.files, "ignored_file.ts"))
+        assert(!has_inv_file(summary.files, "src/binary.ts"))
+        for sd in skip_dirs {
+            assert(!has_inv_file(summary.files, "$sd/leak.ts"))
+        }
+    }
+    }
+}
+
+test "test_res_01_graph_symmetry_and_no_dups" {
+    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        let cache_tmp = std.r#test.TempDir.with_prefix("dora-res01-cache")?
+        defer { cache_tmp.close_quiet() }
+
+        // 1. Existing test/fixtures/ repo (mandatory, fail if missing)
+        assert(fs_exists("test/fixtures"))
+        let fx_scan = scan_isolated("test/fixtures", cache_tmp.path())
+        let fx_res = resolve_project("test/fixtures", fx_scan.files)
+        assert_raw_edges_valid(fx_scan.files, fx_res)
+        let fx_graph = build_code_graph("test/fixtures", move fx_scan, move fx_res)
+        assert_graph_symmetry(fx_graph)
+
+        // 2. Synthetic multi-language repo
+        let tmp = std.r#test.TempDir.with_prefix("dora-res01")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+
+        write_inv_file("$root/tsconfig.json", "{\"compilerOptions\":{\"paths\":{\"@/*\":[\"./ts/*\"]}}}\n")?
+        write_inv_file("$root/ts/base.ts", "export function baseFn() { return 1; }\n")?
+        write_inv_file("$root/ts/mid.ts", "import { baseFn } from '@/base';\nexport const mid = () => baseFn() + baseFn();\n")?
+        write_inv_file("$root/ts/app.ts", "import { mid } from './mid';\nimport { baseFn } from './base';\nexport const run = () => mid() + baseFn();\n")?
+
+        write_inv_file("$root/Cargo.toml", "[package]\nname = \"sym_demo\"\nversion = \"0.1.0\"\n")?
+        write_inv_file("$root/src/lib.rs", "pub mod alpha;\npub mod beta;\n")?
+        write_inv_file("$root/src/alpha.rs", "use crate::beta::val;\npub fn get() -> i32 { val() }\n")?
+        write_inv_file("$root/src/beta.rs", "pub fn val() -> i32 { 7 }\n")?
+
+        write_inv_file("$root/go.mod", "module example.com/sym\n\ngo 1.22\n")?
+        write_inv_file("$root/cmd/main.go", "package main\nimport \"example.com/sym/pkg\"\nfunc main() { pkg.Go() }\n")?
+        write_inv_file("$root/pkg/p.go", "package pkg\nfunc Go() {}\n")?
+
+        let scan = scan_isolated(root, cache_tmp.path())
+        let res = resolve_project(root, scan.files)
+        assert_raw_edges_valid(scan.files, res)
+        let g = build_code_graph(root, move scan, move res)
+        assert_graph_symmetry(g)
+        assert(has_inv_edge(g, "ts/app.ts", "ts/mid.ts"))
+        assert(has_inv_edge(g, "ts/app.ts", "ts/base.ts"))
+        assert(has_inv_edge(g, "ts/mid.ts", "ts/base.ts"))
+        assert(has_inv_edge(g, "src/alpha.rs", "src/beta.rs"))
+        assert(has_inv_edge(g, "cmd/main.go", "pkg/p.go"))
+    }
+    }
+}
+
+test "test_res_02_impact_path_cycles_oracle" {
+    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-res02-mix")?
+        defer { tmp.close_quiet() }
+        let cache_tmp = std.r#test.TempDir.with_prefix("dora-res02-cache")?
+        defer { cache_tmp.close_quiet() }
+        let root = tmp.path()
+
+        write_inv_file("$root/base.ts", "export function base() { return 1; }\n")?
+        write_inv_file("$root/left.ts", "import { base } from './base';\nexport const left = () => base();\n")?
+        write_inv_file("$root/right.ts", "import { base } from './base';\nexport const right = () => base();\n")?
+        write_inv_file("$root/top.ts", "import { left } from './left';\nimport { right } from './right';\nexport const top = () => left() + right();\n")?
+
+        write_inv_file("$root/dag_c.ts", "export const c = 3;\n")?
+        write_inv_file("$root/dag_b.ts", "import { c } from './dag_c';\nexport const b = c + 1;\n")?
+        write_inv_file("$root/dag_a.ts", "import { b } from './dag_b';\nexport const a = b + 1;\n")?
+
+        write_inv_file("$root/c1.ts", "import { f2 } from './c2';\nexport const f1 = () => f2();\n")?
+        write_inv_file("$root/c2.ts", "import { f3 } from './c3';\nexport const f2 = () => f3();\n")?
+        write_inv_file("$root/c3.ts", "import { f1 } from './c1';\nexport const f3 = () => f1();\n")?
+
+        let scan = scan_isolated(root, cache_tmp.path())
+        let res = resolve_project(root, scan.files)
+        assert_raw_edges_valid(scan.files, res)
+        let g = build_code_graph(root, move scan, move res)
+        assert_graph_symmetry(g)
+
+        let .Some(base_idx) = find_file_idx(g, "base.ts") else { assert(false); return }
+        let oracle = bfs_rdeps_oracle(g, base_idx)
+        let imp = query_impact(g, "base.ts", 10)
+        assert(imp.affected.len() == oracle.len() - 1)
+        for ent in imp.affected {
+            let .Some(eidx) = find_file_idx(g, ent.path) else { assert(false); return }
+            assert(oracle.lookup(eidx) == .Some(ent.distance))
+        }
+        assert(imp.affected.len() == 3)
+
+        let p_top_base = query_path(g, "top.ts", "base.ts")
+        assert_valid_path_chain(g, p_top_base)
+        assert(p_top_base.hops == 2)
+        assert(!query_path(g, "dag_a.ts", "base.ts").found)
+
+        let imp_dag = query_impact(g, "dag_c.ts", 10)
+        assert(imp_dag.affected.len() == 2)
+        assert(imp_dag.affected[0].path == "dag_b.ts" && imp_dag.affected[0].distance == 1)
+        assert(imp_dag.affected[1].path == "dag_a.ts" && imp_dag.affected[1].distance == 2)
+
+        let health = query_health(g, .Cycles)
+        assert(health.cycles.len() == 1)
+        assert(health.cycles[0].files.len() == 3)
+        assert(health.cycles[0].files[0] == "c1.ts")
+        assert(health.cycles[0].files[1] == "c2.ts")
+        assert(health.cycles[0].files[2] == "c3.ts")
+
+        let dag_tmp = std.r#test.TempDir.with_prefix("dora-res02-dag")?
+        let dag_root = dag_tmp.path()
+        defer { dag_tmp.close_quiet() }
+        write_inv_file("$dag_root/b.ts", "export const b = 1;\n")?
+        write_inv_file("$dag_root/l.ts", "import { b } from './b';\nexport const l = b;\n")?
+        write_inv_file("$dag_root/r.ts", "import { b } from './b';\nexport const r = b;\n")?
+        write_inv_file("$dag_root/t.ts", "import { l } from './l';\nimport { r } from './r';\nexport const t = l + r;\n")?
+        let dag_scan = scan_isolated(dag_root, cache_tmp.path())
+        let dag_res = resolve_project(dag_root, dag_scan.files)
+        let dag_g = build_code_graph(dag_root, move dag_scan, move dag_res)
+        assert(query_health(dag_g, .Cycles).cycles.len() == 0)
+    }
+    }
+}
+
+test "test_res_03_cross_file_resolver_accuracy" {
+    provide { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        let cache_tmp = std.r#test.TempDir.with_prefix("dora-res03-cache")?
+        defer { cache_tmp.close_quiet() }
+
+        // 1. Existing test/fixtures/ unconditional check: edge + symbols + edge names
+        assert(fs_exists("test/fixtures"))
+        let fx_scan = scan_isolated("test/fixtures", cache_tmp.path())
+        let fx_res = resolve_project("test/fixtures", fx_scan.files)
+        assert(has_inv_resolved_edge(fx_scan.files, fx_res, "app.ts", "sample.ts"))
+        assert(has_inv_def(fx_scan.files, "sample.ts", "Logger"))
+        assert(has_inv_def(fx_scan.files, "sample.ts", "LogLevel"))
+        assert(has_inv_def(fx_scan.files, "sample.ts", "createLogger"))
+        assert(has_inv_def(fx_scan.files, "sample.ts", "DEFAULT_LOG_LEVEL"))
+        let fx_edge_has_names = false
+        for e in fx_res.edges {
+            if (norm_path(fx_scan.files[e.from_idx].path) == "app.ts" &&
+                norm_path(fx_scan.files[e.to_idx].path) == "sample.ts") {
+                assert(e.names.contains("Logger"))
+                assert(e.names.contains("LogLevel"))
+                assert(e.names.contains("createLogger"))
+                assert(e.names.contains("DEFAULT_LOG_LEVEL"))
+                fx_edge_has_names = true
+            }
+        }
+        assert(fx_edge_has_names)
+
+        // 2. Multi-language tricky resolver cases
+        let tmp = std.r#test.TempDir.with_prefix("dora-res03")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+
+        write_inv_file("$root/tsconfig.json", """
+{
+  "compilerOptions": {
+    "paths": {
+      "@ui": ["./src/ui/index.ts"],
+      "@ui/*": ["./src/ui/*"]
+    }
+  }
+}
+""")?
+        write_inv_file("$root/src/ui/button.ts", "export function Button() { return 'btn'; }\n")?
+        write_inv_file("$root/src/ui/index.ts", "export { Button } from './button';\n")?
+        write_inv_file("$root/src/page.ts", """
+import { Button } from '@ui';
+import { Button as Btn2 } from '@ui/button';
+import { Ghost } from '@ui/does_not_exist';
+export const view = () => Button() + Btn2() + Ghost();
+""")?
+
+        write_inv_file("$root/Cargo.toml", "[package]\nname = \"res03_rs\"\nversion = \"0.1.0\"\n")?
+        write_inv_file("$root/src/helper.rs", "pub fn ping() -> u32 { 1 }\n")?
+        write_inv_file("$root/src/lib.rs", "pub mod helper;\nuse crate::helper::ping;\npub fn call() -> u32 { ping() }\n")?
+
+        write_inv_file("$root/pypkg/__init__.py", "")?
+        write_inv_file("$root/pypkg/common.py", "def shared():\n    return 9\n")?
+        write_inv_file("$root/pypkg/sub/__init__.py", "")?
+        write_inv_file("$root/pypkg/sub/mod.py", "from ..common import shared\ndef run():\n    return shared()\n")?
+
+        write_inv_file("$root/bl/package.blood", "Package {\n    name: \"res03_bl\"\n    version: \"0.1.0\"\n    src: \"src\"\n}\n")?
+        write_inv_file("$root/bl/src/types.blood", "namespace res03_bl\npub struct Item { pub id: u64 }\n")?
+        write_inv_file("$root/bl/src/main.blood", "namespace res03_bl\npub fn make_item() -> Item { Item { id: 1 } }\n")?
+
+        // C #include: sibling header + root-relative header ("include/util.h" from "src/main.c")
+        write_inv_file("$root/native/util.h", "#pragma once\nint util_add(int a, int b);\n")?
+        write_inv_file("$root/native/main.c", "#include \"util.h\"\n#include <stdint.h>\nint run_c(void) { return util_add(1, 2); }\n")?
+        write_inv_file("$root/include/util.h", "#pragma once\nint root_util(void);\n")?
+        write_inv_file("$root/src/main.c", "#include \"include/util.h\"\nint call_root(void) { return root_util(); }\n")?
+
+        let scan = scan_isolated(root, cache_tmp.path())
+        let res1 = resolve_project(root, scan.files)
+        let res2 = resolve_project(root, scan.files)
+        assert_raw_edges_valid(scan.files, res1)
+        assert_resolved_edges_eq(res1, res2)
+
+        assert(has_inv_resolved_edge(scan.files, res1, "src/page.ts", "src/ui/index.ts"))
+        assert(has_inv_resolved_edge(scan.files, res1, "src/page.ts", "src/ui/button.ts"))
+        assert(has_inv_resolved_edge(scan.files, res1, "src/ui/index.ts", "src/ui/button.ts"))
+
+        // Zero ghost edges and exact outgoing edge count for src/page.ts
+        let page_out: u64 = 0
+        for e in res1.edges {
+            if (norm_path(scan.files[e.from_idx].path) == "src/page.ts") {
+                assert(e.specifier != "@ui/does_not_exist")
+                page_out += 1
+            }
+        }
+        assert(page_out == 2)
+        let found_missing = false
+        for u in res1.unresolved_internal {
+            if (u.specifier == "@ui/does_not_exist") {
+                found_missing = true
+            }
+        }
+        assert(found_missing)
+
+        assert(has_inv_resolved_edge(scan.files, res1, "src/lib.rs", "src/helper.rs"))
+        assert(has_inv_resolved_edge(scan.files, res1, "pypkg/sub/mod.py", "pypkg/common.py"))
+        assert(has_inv_resolved_edge(scan.files, res1, "bl/src/main.blood", "bl/src/types.blood"))
+        assert(has_inv_resolved_edge(scan.files, res1, "native/main.c", "native/util.h"))
+        assert(has_inv_resolved_edge(scan.files, res1, "src/main.c", "include/util.h"))
+
+        // 3. C root-relative #include determinism with root = "." vs absolute root
+        let c_files: Vec<FileFacts> = [
+            extract_file("include/util.h", "#pragma once\nint root_util(void);\n", 0),
+            extract_file("src/main.c", "#include \"include/util.h\"\nint call_root(void) { return root_util(); }\n", 0),
+        ]
+        let c_dot = resolve_project(".", c_files)
+        let c_abs = resolve_project(root, c_files)
+        assert_resolved_edges_eq(c_dot, c_abs)
+        assert(has_inv_resolved_edge(c_files, c_dot, "src/main.c", "include/util.h"))
+    }
+    }
+}
