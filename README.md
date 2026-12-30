@@ -1,6 +1,8 @@
 # dora v3
 
-Fast, zero-config codebase graph & query CLI written in Blood (`0.0.19+`). Ships as a standalone ~2 MB binary with 10 built-in languages, full import resolvers across all 10 languages (TypeScript/JavaScript, Rust, Go, Python, Kotlin, Swift, Blood, Astro, SQL, Markdown/MDX), and an atomic binary cache under `~/.cache/dora`.
+[![BloodPkg](https://bloodpkg.org/badge/butttons/dora.svg)](https://bloodpkg.org/pkg/butttons/dora/)
+
+Fast, zero-config codebase graph & query CLI written in Blood (`0.0.26+`). Ships as a standalone ~2 MB binary with 10 built-in languages, full import resolvers across all 10 languages (TypeScript/JavaScript, Rust, Go, Python, Kotlin, Swift, Blood, Astro, SQL, Markdown/MDX), and an atomic binary cache under `~/.cache/dora`.
 
 No SCIP indexer, no tree-sitter WASM, no SQLite, no `init`/`index`, no per-repo `.dora/` database.
 
@@ -32,7 +34,7 @@ chmod +x dora && sudo mv dora /usr/local/bin/dora
 
 ### Build from source
 
-Requires Blood `0.0.19+`:
+Requires Blood `0.0.26+`:
 
 ```sh
 blood build -o dora

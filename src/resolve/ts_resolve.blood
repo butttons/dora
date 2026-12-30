@@ -31,6 +31,7 @@ pub struct TsResolver {
     pub packages: Vec<WorkspacePkg>,
     pub pkg_by_name: Map<str, u64>,
     pub pkg_scopes: Set<str>,
+    pub pkg_imports_by_dir: Map<str, Vec<TsExportEntry>>,
     pub configs: Vec<TsConfig>,
     pub config_by_dir: Map<str, u64>,
     pub file_by_path: Map<str, u64>,
@@ -163,8 +164,9 @@ pub fn strip_query_hash(spec: str) -> str {
     if (q < cut) {
         cut = q
     }
+    // Preserve leading `#` for Node package subpath imports (e.g. `#utils/foo`).
     let h = spec.find("#") catch { NotFound { .. } => cut }
-    if (h < cut) {
+    if (h > 0 && h < cut) {
         cut = h
     }
     if (cut == spec.len()) {
@@ -240,7 +242,7 @@ priv fn parse_pnpm_workspace_globs(root: str) -> Vec<str> needs { std.sys.Fs } {
         let .Some(cid) = cur_opt else { break }
         if (doc.as_str(cid) is .Some(val)) {
             let trimmed = val.trim()
-            if (!trimmed.is_empty() && !trimmed.starts_with("!")) {
+            if (!trimmed.is_empty()) {
                 globs.push(trimmed)
             }
         }
@@ -262,7 +264,7 @@ priv fn parse_pkg_json_workspace_globs(root: str) -> Vec<str> needs { std.sys.Fs
             let el_opt = ws.next_elem() catch { std.json.Bad { .. } => break }
             let .Some(el) = el_opt else { break }
             let s = el.as_str() catch { std.json.Bad { .. } => continue }
-            if (!s.is_empty() && !s.starts_with("!")) {
+            if (!s.is_empty()) {
                 globs.push(s)
             }
         }
@@ -273,7 +275,7 @@ priv fn parse_pkg_json_workspace_globs(root: str) -> Vec<str> needs { std.sys.Fs
             let el_opt = pk.next_elem() catch { std.json.Bad { .. } => break }
             let .Some(el) = el_opt else { break }
             let s = el.as_str() catch { std.json.Bad { .. } => continue }
-            if (!s.is_empty() && !s.starts_with("!")) {
+            if (!s.is_empty()) {
                 globs.push(s)
             }
         }
@@ -303,23 +305,41 @@ priv fn collect_export_targets(cur: std.json.Cursor, mut out: Vec<str>, depth: u
         return
     }
     if (kind == .Object) {
-        let keys_priority = ["import", "default", "module", "require", "types", "development", "production", "browser", "worker", "node"]
-        for pref in keys_priority {
-            let f_opt = cur.opt_field(pref) catch { std.json.Bad { .. } => .None }
-            if (f_opt is .Some(val)) {
-                collect_export_targets(val, mut out, depth + 1)
-            }
-        }
+        // Respect JSON declaration order to match Node.js conditional exports semantics.
         let c = cur
         loop {
             let f_opt = c.next_field() catch { std.json.Bad { .. } => break }
             let .Some(f) = f_opt else { break }
-            let k = f.key_str() catch { std.json.Bad { .. } => continue }
-            if (k != "import" && k != "default" && k != "module" && k != "require" && k != "types" && k != "development" && k != "production" && k != "browser" && k != "worker" && k != "node") {
-                collect_export_targets(f.value, mut out, depth + 1)
+            collect_export_targets(f.value, mut out, depth + 1)
+        }
+    }
+}
+
+priv fn parse_pkg_json_imports(pkg_json_path: str) -> Vec<TsExportEntry> needs { std.sys.Fs } {
+    let out: Vec<TsExportEntry> = []
+    let .Some(text) = read_text_opt(pkg_json_path) else { return out }
+    let cur = std.json.Cursor.new(text)
+    let imp_opt = cur.opt_field("imports") catch { std.json.Bad { .. } => .None }
+    if (imp_opt is .Some(imp)) {
+        let kind = imp.kind() catch { std.json.Bad { .. } => .Null }
+        if (kind == .Object) {
+            let it = imp
+            loop {
+                let f_opt = it.next_field() catch { std.json.Bad { .. } => break }
+                let .Some(f) = f_opt else { break }
+                let k = f.key_str() catch { std.json.Bad { .. } => continue }
+                if (!k.starts_with("#")) {
+                    continue
+                }
+                let targets: Vec<str> = []
+                collect_export_targets(f.value, mut targets, 0)
+                if (!targets.is_empty()) {
+                    out.push(TsExportEntry { subpath: k, targets: targets })
+                }
             }
         }
     }
+    out
 }
 
 priv fn parse_workspace_pkg(pkg_json_path: str, pkg_dir: str) -> Option<WorkspacePkg> needs { std.sys.Fs } {
@@ -384,10 +404,47 @@ priv fn parse_workspace_pkg(pkg_json_path: str, pkg_dir: str) -> Option<Workspac
     })
 }
 
+priv fn is_excluded_workspace_dir(root: str, dir: str, excludes: [str]) -> bool {
+    let norm_root = norm_path(root)
+    let norm_dir = norm_path(dir)
+    let rel = if (norm_dir == norm_root) {
+        "."
+    } else if (norm_dir.starts_with("$norm_root/")) {
+        norm_dir[norm_root.len() + 1..norm_dir.len()].clone()
+    } else {
+        norm_dir.clone()
+    }
+    for ex in excludes {
+        let clean = strip_leading_dot_slash(ex)
+        if (clean.ends_with("/")) {
+            clean = clean[0..clean.len() - 1].clone()
+        }
+        if (clean.is_empty()) {
+            continue
+        }
+        if (glob_path_match(clean, rel) || rel == clean || rel.starts_with("$clean/")) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn expand_workspace_dirs(root: str, globs: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let includes: Vec<str> = []
+    let excludes: Vec<str> = []
+    for g in globs {
+        if (g.starts_with("!")) {
+            let ex = g[1..g.len()].trim()
+            if (!ex.is_empty()) {
+                excludes.push(ex)
+            }
+        } else {
+            includes.push(g.clone())
+        }
+    }
     let seen: Set<str> = Set.new()
     let dirs: Vec<str> = []
-    for g in globs {
+    for g in includes {
         let clean = strip_leading_dot_slash(g)
         if (clean.ends_with("/")) {
             clean = clean[0..clean.len() - 1].clone()
@@ -398,7 +455,7 @@ priv fn expand_workspace_dirs(root: str, globs: [str]) -> Vec<str> needs { std.s
         let has_star = clean.contains("*")
         if (!has_star) {
             let full = join_norm(root, clean)
-            if (fs_exists(join_norm(full, "package.json"))) {
+            if (fs_exists(join_norm(full, "package.json")) && !is_excluded_workspace_dir(root, full, excludes)) {
                 if (seen.insert(full.clone())) {
                     dirs.push(full)
                 }
@@ -468,7 +525,7 @@ priv fn expand_workspace_dirs(root: str, globs: [str]) -> Vec<str> needs { std.s
             cur_dirs = next_dirs
         }
         for cd in cur_dirs {
-            if (fs_exists(join_norm(cd, "package.json"))) {
+            if (fs_exists(join_norm(cd, "package.json")) && !is_excluded_workspace_dir(root, cd, excludes)) {
                 if (seen.insert(cd.clone())) {
                     dirs.push(cd.clone())
                 }
@@ -479,25 +536,67 @@ priv fn expand_workspace_dirs(root: str, globs: [str]) -> Vec<str> needs { std.s
 }
 
 priv fn resolve_tsconfig_extends(from_dir: str, ext: str) -> Option<str> needs { std.sys.Fs } {
-    if (!ext.starts_with("./") && !ext.starts_with("../") && !ext.starts_with("/")) {
+    if (ext.starts_with("./") || ext.starts_with("../") || ext.starts_with("/")) {
+        let cand = join_norm(from_dir, ext)
+        if (fs_exists(cand) && cand.ends_with(".json")) {
+            return .Some(cand)
+        }
+        let with_json = "$cand.json"
+        if (fs_exists(with_json)) {
+            return .Some(with_json)
+        }
+        let as_dir = join_norm(cand, "tsconfig.json")
+        if (fs_exists(as_dir)) {
+            return .Some(as_dir)
+        }
         return .None
     }
-    let cand = join_norm(from_dir, ext)
-    if (fs_exists(cand) && cand.ends_with(".json")) {
-        return .Some(cand)
-    }
-    let with_json = "$cand.json"
-    if (fs_exists(with_json)) {
-        return .Some(with_json)
-    }
-    let as_dir = join_norm(cand, "tsconfig.json")
-    if (fs_exists(as_dir)) {
-        return .Some(as_dir)
+    // Package specifier (e.g. `astro/tsconfigs/strict`, `@tsconfig/node20/tsconfig.json`).
+    let (pkg_name, subpath) = split_package_spec(ext)
+    loop (cur: str = norm_path(from_dir)) {
+        let nm = join_norm(cur, "node_modules")
+        let direct = join_norm(nm, ext)
+        if (fs_exists(direct) && direct.ends_with(".json")) {
+            return .Some(direct)
+        }
+        let direct_json = "$direct.json"
+        if (fs_exists(direct_json)) {
+            return .Some(direct_json)
+        }
+        let direct_dir = join_norm(direct, "tsconfig.json")
+        if (fs_exists(direct_dir)) {
+            return .Some(direct_dir)
+        }
+        let pkg_dir = join_norm(nm, pkg_name)
+        let pkg_json = join_norm(pkg_dir, "package.json")
+        if (parse_workspace_pkg(pkg_json, pkg_dir) is .Some(pkg)) {
+            for ex in pkg.exports {
+                if (ex.subpath == subpath) {
+                    for t in ex.targets {
+                        let full = join_norm(pkg.dir, t)
+                        if (fs_exists(full) && full.ends_with(".json")) {
+                            return .Some(full)
+                        }
+                        if (fs_exists("$full.json")) {
+                            return .Some("$full.json")
+                        }
+                    }
+                }
+            }
+        }
+        if (cur == "/" || cur == ".") {
+            break
+        }
+        let parent = dir_of(cur)
+        if (parent == cur) {
+            break
+        }
+        continue(parent)
     }
     .None
 }
 
-priv fn parse_tsconfig_chain(path: str, depth: u64) -> TsConfig needs { std.sys.Fs } {
+priv fn parse_tsconfig_chain_inner(path: str, depth: u64, mut visited: Vec<str>) -> TsConfig needs { std.sys.Fs } {
     let norm = norm_path(path)
     let dir = dir_of(norm)
     let cfg = TsConfig {
@@ -509,11 +608,21 @@ priv fn parse_tsconfig_chain(path: str, depth: u64) -> TsConfig needs { std.sys.
     if (depth > 8) {
         return cfg
     }
-    let .Some(raw) = read_text_opt(norm) else { return cfg }
+    for v in visited {
+        if (v == norm) {
+            return cfg
+        }
+    }
+    visited.push(norm.clone())
+    let .Some(raw) = read_text_opt(norm) else {
+        let _ = try { let _ = visited.pop()?; true }
+        return cfg
+    }
     let clean = strip_jsonc(raw)
     let cur = std.json.Cursor.new(clean)
     let ext_opt = cur.opt_field("extends") catch { std.json.Bad { .. } => .None }
-    if (ext_opt is .Some(ext_val)) {
+    if (ext_opt is .Some(found)) {
+        let ext_val = found
         let kind = ext_val.kind() catch { std.json.Bad { .. } => .Null }
         let ext_list: Vec<str> = []
         if (kind == .Str) {
@@ -533,7 +642,7 @@ priv fn parse_tsconfig_chain(path: str, depth: u64) -> TsConfig needs { std.sys.
         }
         for ext in ext_list {
             if (resolve_tsconfig_extends(dir, ext) is .Some(parent_path)) {
-                let parent = parse_tsconfig_chain(parent_path, depth + 1)
+                let parent = parse_tsconfig_chain_inner(parent_path, depth + 1, mut visited)
                 if (!parent.base_url.is_empty()) {
                     cfg.base_url = parent.base_url
                 }
@@ -556,7 +665,8 @@ priv fn parse_tsconfig_chain(path: str, depth: u64) -> TsConfig needs { std.sys.
             }
         }
         let paths_opt = co.opt_field("paths") catch { std.json.Bad { .. } => .None }
-        if (paths_opt is .Some(po)) {
+        if (paths_opt is .Some(found)) {
+            let po = found
             let pbase = if (!cfg.base_url.is_empty()) { cfg.base_url.clone() } else { dir.clone() }
             let child_rules: Vec<TsPathRule> = []
             loop {
@@ -600,41 +710,71 @@ priv fn parse_tsconfig_chain(path: str, depth: u64) -> TsConfig needs { std.sys.
             }
         }
     }
+    let _ = try { let _ = visited.pop()?; true }
     cfg
 }
 
+priv fn parse_tsconfig_chain(path: str, depth: u64) -> TsConfig needs { std.sys.Fs } {
+    let visited: Vec<str> = []
+    parse_tsconfig_chain_inner(path, depth, mut visited)
+}
+
+priv fn find_config_in_dir(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let candidates = ["tsconfig.json", "jsconfig.json", "tsconfig.app.json"]
+    for c in candidates {
+        let p = join_norm(dir, c)
+        if (fs_exists(p)) {
+            return .Some(p)
+        }
+    }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    for ent in entries {
+        if (ent.kind != .Dir && ent.name.ends_with(".json")) {
+            if ((ent.name.starts_with("tsconfig.") || ent.name.starts_with("jsconfig.")) &&
+                ent.name != "tsconfig.base.json") {
+                return .Some(join_norm(dir, ent.name))
+            }
+        }
+    }
+    .None
+}
+
 priv fn collect_tsconfig_dirs(root: str, pkg_dirs: [str], files: [FileFacts]) -> Vec<str> needs { std.sys.Fs } {
+    let norm_root = norm_path(root)
     let seen: Set<str> = Set.new()
     let out: Vec<str> = []
-    let root_ts = join_norm(root, "tsconfig.json")
-    if (fs_exists(root_ts)) {
+    if (find_config_in_dir(norm_root) is .Some(root_ts)) {
         if (seen.insert(root_ts.clone())) {
             out.push(root_ts)
         }
     }
     for d in pkg_dirs {
-        let p = join_norm(d, "tsconfig.json")
-        if (fs_exists(p)) {
+        if (find_config_in_dir(d) is .Some(p)) {
             if (seen.insert(p.clone())) {
                 out.push(p)
             }
         }
     }
+    let checked_dirs: Set<str> = Set.new()
     for f in files {
         if (!is_js_family(f.lang)) {
             continue
         }
-        let d = dir_of(norm_path(f.path))
+        let abs_file = if (f.path.starts_with("/")) { norm_path(f.path) } else { join_norm(norm_root, f.path) }
+        let d = dir_of(abs_file)
         loop (cur: str = d) {
-            let p = join_norm(cur, "tsconfig.json")
-            if (seen.contains(p)) {
+            if (!checked_dirs.insert(cur.clone())) {
                 break
             }
-            if (fs_exists(p)) {
-                let _ = seen.insert(p.clone())
-                out.push(p)
+            if (find_config_in_dir(cur) is .Some(p)) {
+                if (seen.insert(p.clone())) {
+                    out.push(p)
+                }
+                break
             }
-            if (cur == norm_path(root) || cur == "/" || cur == ".") {
+            if (cur == norm_root || cur == "/" || cur == ".") {
                 break
             }
             let parent = dir_of(cur)
@@ -658,8 +798,17 @@ pub fn build_ts_resolver(root: str, files: [FileFacts], file_by_path: Map<str, u
     let packages: Vec<WorkspacePkg> = []
     let pkg_by_name: Map<str, u64> = Map.new()
     let pkg_scopes: Set<str> = Set.new()
+    let pkg_imports_by_dir: Map<str, Vec<TsExportEntry>> = Map.new()
+    let root_imports = parse_pkg_json_imports(join_norm(norm_root, "package.json"))
+    if (!root_imports.is_empty()) {
+        pkg_imports_by_dir.insert(norm_root.clone(), root_imports)
+    }
     for d in pkg_dirs {
         let pj = join_norm(d, "package.json")
+        let p_imports = parse_pkg_json_imports(pj)
+        if (!p_imports.is_empty()) {
+            pkg_imports_by_dir.insert(norm_path(d), p_imports)
+        }
         if (parse_workspace_pkg(pj, d) is .Some(pkg)) {
             let idx = packages.len()
             pkg_by_name.insert(pkg.name.clone(), idx)
@@ -686,6 +835,7 @@ pub fn build_ts_resolver(root: str, files: [FileFacts], file_by_path: Map<str, u
         packages: packages,
         pkg_by_name: pkg_by_name,
         pkg_scopes: pkg_scopes,
+        pkg_imports_by_dir: pkg_imports_by_dir,
         configs: configs,
         config_by_dir: config_by_dir,
         file_by_path: file_by_path.clone(),
@@ -698,9 +848,7 @@ priv fn try_exact_file(file_by_path: Map<str, u64>, path: str) -> Option<u64> {
 }
 
 priv fn try_ts_candidate(file_by_path: Map<str, u64>, base: str) -> Option<u64> {
-    if (try_exact_file(file_by_path, base) is .Some(idx)) {
-        return .Some(idx)
-    }
+    // Prefer TS source extensions over emitted JS when both exist (TS/bundler NodeNext resolution).
     if (base.ends_with(".js")) {
         let stem = base[0..base.len() - 3].clone()
         let exts = [".ts", ".tsx", ".mts", ".cts", ".d.ts", ".jsx"]
@@ -734,13 +882,16 @@ priv fn try_ts_candidate(file_by_path: Map<str, u64>, base: str) -> Option<u64> 
             }
         }
     }
+    if (try_exact_file(file_by_path, base) is .Some(idx)) {
+        return .Some(idx)
+    }
     let ext_list = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".astro", ".d.ts"]
     for ext in ext_list {
         if (try_exact_file(file_by_path, "$base$ext") is .Some(idx)) {
             return .Some(idx)
         }
     }
-    let index_list = ["/index.ts", "/index.tsx", "/index.mts", "/index.js", "/index.jsx", "/index.mjs", "/index.astro", "/index.d.ts"]
+    let index_list = ["/index.ts", "/index.tsx", "/index.mts", "/index.cts", "/index.js", "/index.jsx", "/index.mjs", "/index.cjs", "/index.astro", "/index.d.ts"]
     for ix in index_list {
         if (try_exact_file(file_by_path, "$base$ix") is .Some(idx)) {
             return .Some(idx)
@@ -887,6 +1038,45 @@ priv fn is_non_code_asset(spec: str) -> bool {
     spec.ends_with(".yml")
 }
 
+priv fn resolve_subpath_import(res: TsResolver, from_dir: str, spec: str) -> Option<u64> {
+    loop (cur: str = from_dir.clone()) {
+        if (res.pkg_imports_by_dir.lookup(cur) is .Some(entries)) {
+            for ex in entries {
+                if (ex.subpath == spec) {
+                    for t in ex.targets {
+                        let full = join_norm(cur, t)
+                        if (try_ts_candidate(res.file_by_path, full) is .Some(idx)) {
+                            return .Some(idx)
+                        }
+                    }
+                }
+            }
+            for ex in entries {
+                if (ex.subpath.contains("*")) {
+                    if (match_pattern(ex.subpath, spec) is .Some(captured)) {
+                        for t in ex.targets {
+                            let sub_t = substitute_star(t, captured)
+                            let full = join_norm(cur, sub_t)
+                            if (try_ts_candidate(res.file_by_path, full) is .Some(idx)) {
+                                return .Some(idx)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (cur == res.root || cur == "/" || cur == ".") {
+            break
+        }
+        let parent = dir_of(cur)
+        if (parent == cur) {
+            break
+        }
+        continue(parent)
+    }
+    .None
+}
+
 pub fn resolve_ts_import(res: TsResolver, from_file: str, raw_spec: str) -> ResolveOutcome {
     let spec = strip_query_hash(raw_spec.trim())
     if (spec.is_empty()) {
@@ -896,15 +1086,30 @@ pub fn resolve_ts_import(res: TsResolver, from_file: str, raw_spec: str) -> Reso
         return ResolveOutcome { status: .External, target_idx: 0 }
     }
     let from_dir = dir_of(norm_path(from_file))
-    if (spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("/")) {
-        if (is_non_code_asset(spec)) {
-            return ResolveOutcome { status: .External, target_idx: 0 }
-        }
-        let target = join_norm(from_dir, spec)
-        if (try_ts_candidate(res.file_by_path, target) is .Some(idx)) {
+    if (spec.starts_with("#")) {
+        if (resolve_subpath_import(res, from_dir, spec) is .Some(idx)) {
             return ResolveOutcome { status: .Resolved, target_idx: idx }
         }
         return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+    }
+    if (spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("/")) {
+        let target = if (spec.starts_with("/")) {
+            let rel = spec[1..spec.len()].clone()
+            join_norm(res.root, rel)
+        } else {
+            join_norm(from_dir, spec)
+        }
+        if (!is_non_code_asset(spec)) {
+            if (try_ts_candidate(res.file_by_path, target) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+            return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+        }
+        // Check indexed non-code files (including .sql / .md) before classifying as external asset.
+        if (try_exact_file(res.file_by_path, target) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        return ResolveOutcome { status: .External, target_idx: 0 }
     }
     let (pkg_name, subpath) = split_package_spec(spec)
     if (res.pkg_by_name.lookup(pkg_name) is .Some(pkg_idx)) {
@@ -921,6 +1126,9 @@ pub fn resolve_ts_import(res: TsResolver, from_file: str, raw_spec: str) -> Reso
                 matched_alias = true
                 for t in rule.targets {
                     let full = substitute_star(t, captured)
+                    if (try_exact_file(res.file_by_path, full) is .Some(idx)) {
+                        return ResolveOutcome { status: .Resolved, target_idx: idx }
+                    }
                     if (is_non_code_asset(full)) {
                         return ResolveOutcome { status: .External, target_idx: 0 }
                     }
@@ -942,10 +1150,15 @@ pub fn resolve_ts_import(res: TsResolver, from_file: str, raw_spec: str) -> Reso
     }
     if (spec.starts_with("@/")) {
         let rest = spec[2..spec.len()].clone()
+        let candidates = [join_norm(res.root, "src/$rest"), join_norm(res.root, rest)]
+        for c in candidates {
+            if (try_exact_file(res.file_by_path, c) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+        }
         if (is_non_code_asset(rest)) {
             return ResolveOutcome { status: .External, target_idx: 0 }
         }
-        let candidates = [join_norm(res.root, "src/$rest"), join_norm(res.root, rest)]
         for c in candidates {
             if (try_ts_candidate(res.file_by_path, c) is .Some(idx)) {
                 return ResolveOutcome { status: .Resolved, target_idx: idx }
@@ -955,10 +1168,15 @@ pub fn resolve_ts_import(res: TsResolver, from_file: str, raw_spec: str) -> Reso
     }
     if (spec.starts_with("~/")) {
         let rest = spec[2..spec.len()].clone()
+        let candidates = [join_norm(res.root, "src/$rest"), join_norm(res.root, rest)]
+        for c in candidates {
+            if (try_exact_file(res.file_by_path, c) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+        }
         if (is_non_code_asset(rest)) {
             return ResolveOutcome { status: .External, target_idx: 0 }
         }
-        let candidates = [join_norm(res.root, "src/$rest"), join_norm(res.root, rest)]
         for c in candidates {
             if (try_ts_candidate(res.file_by_path, c) is .Some(idx)) {
                 return ResolveOutcome { status: .Resolved, target_idx: idx }

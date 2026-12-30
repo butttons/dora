@@ -85,7 +85,34 @@ priv fn pick_best_sql_target(
         return same_dir_match
     }
     if (same_dir_count > 1) {
-        return .None
+        // Order candidates by migration filename: prefer nearest preceding definition,
+        // otherwise earliest definition in the same directory.
+        let from_base = basename_of(norm_path(files[from_idx].path))
+        let prev_best: Option<u64> = .None
+        let prev_name = ""
+        let first_best: Option<u64> = .None
+        let first_name = ""
+        for cidx in candidates {
+            if (cidx == from_idx) {
+                continue
+            }
+            if (dir_of(norm_path(files[cidx].path)) != from_dir) {
+                continue
+            }
+            let cbase = basename_of(norm_path(files[cidx].path))
+            if (first_best.is_none() || cbase < first_name) {
+                first_best = .Some(cidx)
+                first_name = cbase.clone()
+            }
+            if (cbase < from_base && (prev_best.is_none() || cbase > prev_name)) {
+                prev_best = .Some(cidx)
+                prev_name = cbase
+            }
+        }
+        if (prev_best.is_some()) {
+            return prev_best
+        }
+        return first_best
     }
 
     let best_idx: u64 = 0
@@ -183,10 +210,11 @@ pub fn add_sql_ref_edges(files: [FileFacts], mut edges: Vec<ResolvedEdge>) -> (u
         if (f.lang != .Sql || f.refs.is_empty()) {
             continue
         }
-        let local_defs: Set<str> = Set.new()
+        let local_exact: Set<str> = Set.new()
+        let local_bare: Set<str> = Set.new()
         for d in f.defs {
-            let _ = local_defs.insert(d.name.clone())
-            let _ = local_defs.insert(sql_bare_name(d.name))
+            let _ = local_exact.insert(d.name.clone())
+            let _ = local_bare.insert(sql_bare_name(d.name))
         }
         let from_dir = dir_of(norm_path(f.path))
         let target_buckets: Map<u64, u64> = Map.new()
@@ -195,15 +223,16 @@ pub fn add_sql_ref_edges(files: [FileFacts], mut edges: Vec<ResolvedEdge>) -> (u
         let target_ids: Vec<u64> = []
 
         for rf in f.refs {
+            let is_qualified = rf.name.contains(".")
             let bare = sql_bare_name(rf.name)
-            if (local_defs.contains(rf.name) || local_defs.contains(bare)) {
+            if (local_exact.contains(rf.name) || (!is_qualified && local_bare.contains(bare))) {
                 continue
             }
             let target_opt: Option<u64> = .None
             if (exact_buckets.lookup(rf.name) is .Some(bidx)) {
                 target_opt = pick_best_sql_target(files, i, from_dir, exact_lists[bidx])
             }
-            if (target_opt.is_none()) {
+            if (target_opt.is_none() && !is_qualified) {
                 if (bare_buckets.lookup(bare) is .Some(bidx)) {
                     target_opt = pick_best_sql_target(files, i, from_dir, bare_lists[bidx])
                 }

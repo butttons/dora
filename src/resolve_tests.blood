@@ -274,14 +274,16 @@ priv fn check_real_repo(root: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if (!fs_exists(root)) {
         return false
     }
-    let opts = walk.Options.new([root.clone()])
+    let opts = walk.Options.new([std.path.OsPath.from_str(root)])
     let w = walk.Walk.new(opts)
     let paths: Vec<str> = []
     loop {
         match (w.next()) {
             .Some(entry) => {
-                if (entry.kind == .File && !should_skip_repo_rel(entry.rel)) {
-                    paths.push(entry.path)
+                let path = entry.path.to_str() catch { std.Malformed { .. } => { continue } }
+                let rel = entry.rel.to_str() catch { std.Malformed { .. } => { continue } }
+                if (entry.kind == .File && !should_skip_repo_rel(rel)) {
+                    paths.push(path)
                 }
             },
             .None => break,
@@ -728,14 +730,15 @@ test "go relative paths nested modules go.work replace and pkg file pref" {
         assert(resolved.external_count == 1)
         assert(resolved.unresolved_internal.len() == 1)
         assert(resolved.unresolved_internal[0].specifier == "github.com/acme/app/internal/missing")
-        // First edge should prefer internal/store/store.go (index 3) over alpha.go (1) or store_test.go (2).
+        // First import emits preferred internal/store/store.go (index 3) before sibling alpha.go (1).
         assert(resolved.edges[0].to_idx == 3)
-        // Second edge should match nested module script/submod/helper/helper.go (index 4).
-        assert(resolved.edges[1].to_idx == 4)
-        // Third edge should match go.work module tools/cli/cli.go (index 5).
-        assert(resolved.edges[2].to_idx == 5)
-        // Fourth edge should match replace directive internal/shared/shared.go (index 6).
-        assert(resolved.edges[3].to_idx == 6)
+        assert(resolved.edges[1].to_idx == 1)
+        // Second import matches nested module script/submod/helper/helper.go (index 4).
+        assert(resolved.edges[2].to_idx == 4)
+        // Third import matches go.work module tools/cli/cli.go (index 5).
+        assert(resolved.edges[3].to_idx == 5)
+        // Fourth import matches replace directive internal/shared/shared.go (index 6).
+        assert(resolved.edges[4].to_idx == 6)
     }
 }
 

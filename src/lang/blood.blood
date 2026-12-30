@@ -31,10 +31,20 @@ priv fn bl_is_control_kw(src: str, tok: Token) -> bool {
     tok_is(src, tok, "false") || tok_is(src, tok, "try") || tok_is(src, tok, "defer") ||
     tok_is(src, tok, "yield") || tok_is(src, tok, "perform") || tok_is(src, tok, "handle") ||
     tok_is(src, tok, "resume") || tok_is(src, tok, "unsafe") || tok_is(src, tok, "extern") ||
-    tok_is(src, tok, "const") || tok_is(src, tok, "struct") || tok_is(src, tok, "enum") ||
-    tok_is(src, tok, "trait") || tok_is(src, tok, "impl") || tok_is(src, tok, "type") ||
-    tok_is(src, tok, "namespace") || tok_is(src, tok, "import") || tok_is(src, tok, "use") ||
-    tok_is(src, tok, "provide") || tok_is(src, tok, "where")
+    tok_is(src, tok, "shareable") || tok_is(src, tok, "service") || tok_is(src, tok, "layer") ||
+    tok_is(src, tok, "effect") || tok_is(src, tok, "default") || tok_is(src, tok, "const") ||
+    tok_is(src, tok, "struct") || tok_is(src, tok, "enum") || tok_is(src, tok, "trait") ||
+    tok_is(src, tok, "impl") || tok_is(src, tok, "type") || tok_is(src, tok, "namespace") ||
+    tok_is(src, tok, "import") || tok_is(src, tok, "use") || tok_is(src, tok, "provide") ||
+    tok_is(src, tok, "where")
+}
+
+priv fn bl_is_decl_starter(src: str, tok: Token) -> bool {
+    tok_is(src, tok, "fn") || tok_is(src, tok, "pub") || tok_is(src, tok, "priv") ||
+    tok_is(src, tok, "extern") || tok_is(src, tok, "shareable") || tok_is(src, tok, "unsafe") ||
+    tok_is(src, tok, "struct") || tok_is(src, tok, "enum") || tok_is(src, tok, "trait") ||
+    tok_is(src, tok, "service") || tok_is(src, tok, "layer") || tok_is(src, tok, "effect") ||
+    tok_is(src, tok, "const") || tok_is(src, tok, "type") || tok_is(src, tok, "impl")
 }
 
 priv fn bl_is_builtin_type(src: str, tok: Token) -> bool {
@@ -48,11 +58,245 @@ priv fn bl_is_builtin_type(src: str, tok: Token) -> bool {
 }
 
 priv fn bl_is_upper_ident(src: str, tok: Token) -> bool {
-    if (tok.kind != .Ident || tok.end <= tok.start) {
-        return false
-    }
+    if (tok.kind != .Ident || tok.end <= tok.start) { return false }
     let b = src.byte(tok.start)
     b >= 65 && b <= 90
+}
+
+priv fn bl_trim_trailing_sep(s: str) -> str {
+    let out = s.clone()
+    loop {
+        if (out.ends_with(".")) { out = out[0..out.len() - 1].clone() }
+        else if (out.ends_with("::")) { out = out[0..out.len() - 2].clone() }
+        else if (out.ends_with("/")) { out = out[0..out.len() - 1].clone() }
+        else { break }
+    }
+    out
+}
+
+priv fn bl_is_type_arg_tok(k: TokKind) -> bool {
+    k == .Ident || k == .Dot || k == .ColonColon || k == .Comma ||
+    k == .LAngle || k == .RAngle || k == .LBracket || k == .RBracket ||
+    k == .LParen || k == .RParen || k == .Star || k == .Amp ||
+    k == .Question || k == .Num || k == .Str
+}
+
+priv fn bl_match_type_args(toks: [Token], open_idx: u64) -> Option<u64> {
+    let n = toks.len()
+    if (open_idx >= n || toks[open_idx].kind != .LAngle) { return .None }
+    let depth: u64 = 0
+    let i = open_idx
+    while (i < n) {
+        let k = toks[i].kind
+        if (!bl_is_type_arg_tok(k)) { return .None }
+        if (k == .LAngle) { depth += 1 }
+        else if (k == .RAngle) {
+            if (depth <= 1) { return .Some(i) }
+            depth -= 1
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn bl_is_call_after(toks: [Token], idx: u64) -> bool {
+    let n = toks.len()
+    if (idx + 1 >= n) { return false }
+    let nk = toks[idx + 1].kind
+    if (nk == .LParen) { return true }
+    if (nk == .LAngle) {
+        if (bl_match_type_args(toks, idx + 1) is .Some(close_a)) {
+            return close_a + 1 < n && toks[close_a + 1].kind == .LParen
+        }
+    }
+    if (nk == .ColonColon && idx + 2 < n && toks[idx + 2].kind == .LAngle) {
+        if (bl_match_type_args(toks, idx + 2) is .Some(close_a)) {
+            return close_a + 1 < n && toks[close_a + 1].kind == .LParen
+        }
+    }
+    false
+}
+
+priv fn bl_read_dotted_name(src: str, toks: [Token], start_idx: u64) -> (str, u64) {
+    let n = toks.len()
+    if (start_idx >= n || toks[start_idx].kind != .Ident) {
+        return ("", start_idx)
+    }
+    let name = tok_text(src, toks[start_idx])
+    let p = start_idx + 1
+    while (p + 1 < n && toks[p].kind == .Dot && toks[p + 1].kind == .Ident) {
+        name.push(".")
+        name.push(tok_text(src, toks[p + 1]))
+        p += 2
+    }
+    (name, p)
+}
+
+priv fn bl_read_qualifier_before(src: str, toks: [Token], idx: u64) -> str {
+    if (idx < 2 || toks[idx - 1].kind != .Dot || toks[idx - 2].kind != .Ident) {
+        return ""
+    }
+    let start = idx - 2
+    while (start >= 2 && toks[start - 1].kind == .Dot && toks[start - 2].kind == .Ident) {
+        start -= 2
+    }
+    let q = tok_text(src, toks[start])
+    let p = start + 1
+    while (p + 1 < idx && toks[p].kind == .Dot && toks[p + 1].kind == .Ident) {
+        q.push(".")
+        q.push(tok_text(src, toks[p + 1]))
+        p += 2
+    }
+    q
+}
+
+priv fn bl_parse_import(src: str, toks: [Token], start_idx: u64) -> (ImportEntry, u64) {
+    let n = toks.len()
+    let line = toks[start_idx].line
+    let p = start_idx + 1
+    let path_s = ""
+    let names: Vec<str> = []
+    let is_star = false
+
+    while (p < n && toks[p].line == line) {
+        let tk = toks[p]
+        if (tk.kind == .Semi || tk.kind == .RBrace) {
+            if (tk.kind == .Semi) { p += 1 }
+            break
+        }
+        if (tk.kind == .Ident && tok_is(src, tk, "as")) {
+            p += 1
+            if (p < n && toks[p].kind == .Ident && toks[p].line == line) {
+                p += 1
+            }
+            if (p < n && toks[p].kind == .Semi) {
+                p += 1
+            }
+            break
+        }
+        if (tk.kind == .Star) {
+            is_star = true
+            p += 1
+            if (p < n && toks[p].kind == .Semi) {
+                p += 1
+            }
+            break
+        }
+        if (tk.kind == .LBrace) {
+            let close_b = match_delim(toks, p, .LBrace, .RBrace) ?? (n - 1)
+            let b = p + 1
+            let expect_item = true
+            while (b < close_b) {
+                let bt = toks[b]
+                if (bt.kind == .Comma) {
+                    expect_item = true
+                    b += 1
+                    continue
+                }
+                if (bt.kind == .Star) {
+                    is_star = true
+                    expect_item = false
+                    b += 1
+                    continue
+                }
+                if (bt.kind == .Ident && tok_is(src, bt, "as")) {
+                    b += 1
+                    if (b < close_b && toks[b].kind == .Ident) {
+                        b += 1
+                    }
+                    expect_item = false
+                    continue
+                }
+                if (bt.kind == .Ident && expect_item) {
+                    // Handle nested `sub.{X, Y}` or `Item` / `Item as Alias`.
+                    let item = tok_text(src, bt)
+                    b += 1
+                    while (b + 1 < close_b && (toks[b].kind == .Dot || toks[b].kind == .ColonColon) && toks[b + 1].kind == .Ident) {
+                        item = tok_text(src, toks[b + 1])
+                        b += 2
+                    }
+                    if (b < close_b && (toks[b].kind == .Dot || toks[b].kind == .ColonColon)) {
+                        b += 1
+                    }
+                    if (b < close_b && toks[b].kind == .LBrace) {
+                        continue
+                    }
+                    if (b < close_b && toks[b].kind == .Star) {
+                        is_star = true
+                        b += 1
+                        expect_item = false
+                        continue
+                    }
+                    names.push(item)
+                    expect_item = false
+                    continue
+                }
+                b += 1
+            }
+            p = close_b + 1
+            if (p < n && toks[p].kind == .Semi) {
+                p += 1
+            }
+            break
+        }
+        if (tk.kind == .Ident || tk.kind == .Dot || tk.kind == .Slash || tk.kind == .ColonColon) {
+            path_s.push(tok_text(src, tk))
+            p += 1
+            continue
+        }
+        break
+    }
+
+    let clean_spec = bl_trim_trailing_sep(path_s)
+    let entry = ImportEntry {
+        specifier: clean_spec,
+        names: names,
+        is_reexport: false,
+        is_star: is_star,
+        is_type_only: false,
+        is_mod_decl: false,
+        line: line,
+    }
+    (entry, p)
+}
+
+priv fn bl_self_base(name: str) -> str {
+    let dot = name.find(".") catch { NotFound { .. } => return name.clone() }
+    name[0..dot].clone()
+}
+
+priv fn bl_scan_header_refs(
+    src: str, toks: [Token], start_idx: u64, end_idx: u64,
+    decl_name: str, enclosing: str, mut refs: Vec<RefSite>,
+) {
+    let self_base = bl_self_base(decl_name)
+    let hi = start_idx
+    while (hi < end_idx && hi < toks.len()) {
+        let tk = toks[hi]
+        if (tk.kind == .Ident && tok_is(src, tk, "default") && hi + 1 < end_idx && toks[hi + 1].kind == .Ident) {
+            let (dname, next_hi) = bl_read_dotted_name(src, toks, hi + 1)
+            if (dname == decl_name || dname == self_base || dname.starts_with("${self_base}.")) {
+                hi = next_hi
+                continue
+            }
+        }
+        if (bl_is_upper_ident(src, tk) && !bl_is_control_kw(src, tk) && !bl_is_builtin_type(src, tk)) {
+            let tname = tok_text(src, tk)
+            let after_dot = hi >= 1 && toks[hi - 1].kind == .Dot
+            if (!after_dot) {
+                if (tname != decl_name && tname != self_base) {
+                    refs.push(RefSite { name: tname, qualifier: "", line: tk.line, enclosing: enclosing.clone() })
+                }
+            } else if (hi >= 2 && toks[hi - 2].kind == .Ident) {
+                let qual = bl_read_qualifier_before(src, toks, hi)
+                let full = "${qual}.${tname}"
+                if (full != decl_name && qual != decl_name) {
+                    refs.push(RefSite { name: tname, qualifier: qual, line: tk.line, enclosing: enclosing.clone() })
+                }
+            }
+        }
+        hi += 1
+    }
 }
 
 pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
@@ -93,15 +337,8 @@ pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
             }
             if (!ns_s.is_empty()) {
                 defs.push(SymbolDef {
-                    name: ns_s,
-                    kind: .Module,
-                    exported: true,
-                    start_line: t.line,
-                    end_line: t.line,
-                    signature: line_slice_at(src, t.start),
-                    enclosing: "",
-                    complexity: 1,
-                    param_count: 0,
+                    name: ns_s, kind: .Module, exported: true, start_line: t.line, end_line: t.line,
+                    signature: line_slice_at(src, t.start), enclosing: "", complexity: 1, param_count: 0,
                 })
             }
             i = p
@@ -109,63 +346,87 @@ pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
         }
 
         if (brace_depth == 0 && t.kind == .Ident && (tok_is(src, t, "import") || tok_is(src, t, "use")) && i + 1 < n) {
-            let p = i + 1
-            let path_s = ""
-            while (p < n && toks[p].line == t.line && (toks[p].kind == .Ident || toks[p].kind == .Dot || toks[p].kind == .Slash || toks[p].kind == .ColonColon)) {
-                path_s.push(tok_text(src, toks[p]))
-                p += 1
-            }
-            if (!path_s.is_empty()) {
-                imports.push(ImportEntry {
-                    specifier: path_s,
-                    names: [],
-                    is_reexport: false,
-                    is_star: false,
-                    is_type_only: false,
-                    is_mod_decl: false,
-                    line: t.line,
-                })
-            }
-            i = p
+            let (entry, next_i) = bl_parse_import(src, toks, i)
+            if (!entry.specifier.is_empty()) { imports.push(entry) }
+            i = next_i
             continue
         }
 
+        // Parse full modifier chain: pub / priv / shareable / extern / unsafe
         let is_pub = false
         let is_priv = false
+        let has_mod = false
         let start_line = t.line
         let start_pos = t.start
         let p = i
-        if (t.kind == .Ident && tok_is(src, t, "pub")) {
-            is_pub = true
-            p += 1
-        } else if (t.kind == .Ident && tok_is(src, t, "priv")) {
-            is_priv = true
-            p += 1
+        while (p < n && toks[p].kind == .Ident) {
+            if (tok_is(src, toks[p], "pub")) { is_pub = true; has_mod = true; p += 1 }
+            else if (tok_is(src, toks[p], "priv")) { is_priv = true; has_mod = true; p += 1 }
+            else if (tok_is(src, toks[p], "shareable") || tok_is(src, toks[p], "extern") || tok_is(src, toks[p], "unsafe")) {
+                has_mod = true; p += 1
+            } else { break }
         }
+        // If we consumed modifiers but nothing recognizable follows, fall back to ref handling.
+        if (has_mod && p >= n) { i += 1; continue }
 
+        // Function declarations: `fn name(...)`, `fn Type.method(...)`, bodyless trait/service methods, extern `fn name(...) = "sym"`
         if (p < n && toks[p].kind == .Ident && tok_is(src, toks[p], "fn") && p + 1 < n && toks[p + 1].kind == .Ident) {
             let fname = tok_text(src, toks[p + 1])
+            let fn_enclosing = cur_enclosing.clone()
+            let fn_kind = if (cur_enclosing.is_empty()) { SymbolKind.Function } else { SymbolKind.Method }
+            let after_name = p + 2
+            if (p + 3 < n && toks[p + 2].kind == .Dot && toks[p + 3].kind == .Ident) {
+                fn_enclosing = fname
+                fname = tok_text(src, toks[p + 3])
+                fn_kind = .Method
+                after_name = p + 4
+            }
             let pcount: u64 = 0
             let got_params = false
-            let k = p + 2
-            while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi) {
-                if (toks[k].kind == .LParen) {
+            let k = after_name
+            let sig_end_line = toks[after_name - 1].line
+            let expect_cont = false
+            while (k < n) {
+                let tk = toks[k]
+                if (tk.kind == .LBrace || tk.kind == .Semi || tk.kind == .RBrace) {
+                    break
+                }
+                if (tk.kind == .Eq) {
+                    sig_end_line = tk.line
+                    break
+                }
+                if (!expect_cont && tk.line > sig_end_line && tk.kind == .Ident && bl_is_decl_starter(src, tk)) {
+                    break
+                }
+                if (tk.kind == .LParen) {
                     let close_p = match_delim(toks, k, .LParen, .RParen) ?? k
                     if (!got_params) {
                         pcount = count_params(toks, k, close_p)
                         got_params = true
                     }
+                    sig_end_line = toks[close_p].line
                     k = close_p + 1
-                } else if (toks[k].kind == .Ident &&
-                    (tok_is(src, toks[k], "needs") || tok_is(src, toks[k], "fails") || tok_is(src, toks[k], "where")) &&
+                    expect_cont = false
+                } else if (tk.kind == .LAngle) {
+                    let close_a = bl_match_type_args(toks, k) ?? k
+                    sig_end_line = toks[close_a].line
+                    k = close_a + 1
+                    expect_cont = false
+                } else if (tk.kind == .Ident &&
+                    (tok_is(src, tk, "needs") || tok_is(src, tk, "fails") || tok_is(src, tk, "where")) &&
                     k + 1 < n && toks[k + 1].kind == .LBrace) {
                     let close_eff = match_delim(toks, k + 1, .LBrace, .RBrace) ?? (k + 1)
+                    sig_end_line = toks[close_eff].line
                     k = close_eff + 1
+                    expect_cont = false
                 } else {
+                    sig_end_line = tk.line
+                    expect_cont = tk.kind == .Arrow || tk.kind == .Comma || tk.kind == .Colon ||
+                        (tk.kind == .Ident && (tok_is(src, tk, "needs") || tok_is(src, tk, "fails") || tok_is(src, tk, "where")))
                     k += 1
                 }
             }
-            let end_line = start_line
+            let end_line = sig_end_line
             let comp: u64 = 1
             if (k < n && toks[k].kind == .LBrace) {
                 let close = match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)
@@ -173,58 +434,113 @@ pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
                 comp = bl_complexity(src, toks, k, close)
             }
             defs.push(SymbolDef {
-                name: fname,
-                kind: if (cur_enclosing.is_empty()) { .Function } else { .Method },
-                exported: is_pub && !is_priv,
-                start_line: start_line,
-                end_line: end_line,
-                signature: line_slice_at(src, start_pos),
-                enclosing: cur_enclosing,
-                complexity: comp,
-                param_count: pcount,
+                name: fname, kind: fn_kind, exported: is_pub && !is_priv, start_line: start_line, end_line: end_line,
+                signature: line_slice_at(src, start_pos), enclosing: fn_enclosing, complexity: comp, param_count: pcount,
             })
-            i = p + 2
+            i = after_name
             continue
         }
 
+        // Const and type alias declarations: never walk across lines into the next declaration's `{`
         if (p < n && toks[p].kind == .Ident && p + 1 < n && toks[p + 1].kind == .Ident) {
-            let sk_opt: Option<SymbolKind> = if (tok_is(src, toks[p], "struct")) { .Some(.Struct) }
-                else if (tok_is(src, toks[p], "enum")) { .Some(.Enum) }
-                else if (tok_is(src, toks[p], "trait")) { .Some(.Trait) }
-                else if (tok_is(src, toks[p], "const")) { .Some(.Const) }
+            let ct_opt: Option<SymbolKind> = if (tok_is(src, toks[p], "const")) { .Some(.Const) }
                 else if (tok_is(src, toks[p], "type")) { .Some(.TypeAlias) }
                 else { .None }
-            if (sk_opt is .Some(sk)) {
+            if (ct_opt is .Some(sk)) {
                 let name = tok_text(src, toks[p + 1])
-                let k = p + 2
-                while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi && toks[k].line <= start_line + 3) { k += 1 }
                 let end_line = start_line
-                if (k < n && toks[k].kind == .LBrace) {
-                    end_line = toks[match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)].line
+                let k = p + 2
+                while (k < n && toks[k].line == start_line) {
+                    if (toks[k].kind == .Semi) { break }
+                    if (toks[k].kind == .LBrace) {
+                        let close = match_delim(toks, k, .LBrace, .RBrace) ?? k
+                        end_line = toks[close].line
+                        break
+                    }
+                    k += 1
                 }
                 defs.push(SymbolDef {
-                    name: name,
-                    kind: sk,
-                    exported: is_pub && !is_priv,
-                    start_line: start_line,
-                    end_line: end_line,
-                    signature: line_slice_at(src, start_pos),
-                    enclosing: cur_enclosing,
-                    complexity: 1,
-                    param_count: 0,
+                    name: name, kind: sk, exported: is_pub && !is_priv, start_line: start_line, end_line: end_line,
+                    signature: line_slice_at(src, start_pos), enclosing: cur_enclosing, complexity: 1, param_count: 0,
                 })
                 i = p + 2
                 continue
             }
         }
 
+        // Struct, Enum, Trait, Service, Effect, Layer declarations
+        if (p < n && toks[p].kind == .Ident && p + 1 < n && toks[p + 1].kind == .Ident) {
+            let kw_tok = toks[p]
+            let is_trait = tok_is(src, kw_tok, "trait")
+            let is_service = tok_is(src, kw_tok, "service")
+            let is_effect = tok_is(src, kw_tok, "effect")
+            let is_layer = tok_is(src, kw_tok, "layer")
+            let sk_opt: Option<SymbolKind> = if (tok_is(src, kw_tok, "struct")) { .Some(.Struct) }
+                else if (tok_is(src, kw_tok, "enum")) { .Some(.Enum) }
+                else if (is_trait || is_service || is_effect) { .Some(.Trait) }
+                else if (is_layer) { .Some(.Impl) }
+                else { .None }
+            if (sk_opt is .Some(sk)) {
+                let push_scope = is_trait || is_service || is_effect || is_layer
+                let (name, after_name) = if (is_layer || is_service || is_effect) {
+                    bl_read_dotted_name(src, toks, p + 1)
+                } else {
+                    (tok_text(src, toks[p + 1]), p + 2)
+                }
+                let k = after_name
+                let header_end_line = toks[after_name - 1].line
+                while (k < n) {
+                    let tk = toks[k]
+                    if (tk.kind == .LBrace || tk.kind == .Semi || tk.kind == .RBrace) {
+                        break
+                    }
+                    if (tk.line > header_end_line && tk.kind == .Ident && bl_is_decl_starter(src, tk)) {
+                        break
+                    }
+                    if (tk.kind == .LParen) {
+                        let close_p = match_delim(toks, k, .LParen, .RParen) ?? k
+                        header_end_line = toks[close_p].line
+                        k = close_p + 1
+                    } else if (tk.kind == .LAngle) {
+                        let close_a = bl_match_type_args(toks, k) ?? k
+                        header_end_line = toks[close_a].line
+                        k = close_a + 1
+                    } else if (tk.kind == .Ident &&
+                        (tok_is(src, tk, "needs") || tok_is(src, tk, "fails") || tok_is(src, tk, "where")) &&
+                        k + 1 < n && toks[k + 1].kind == .LBrace) {
+                        let close_eff = match_delim(toks, k + 1, .LBrace, .RBrace) ?? (k + 1)
+                        header_end_line = toks[close_eff].line
+                        k = close_eff + 1
+                    } else {
+                        header_end_line = tk.line
+                        k += 1
+                    }
+                }
+                if (push_scope) {
+                    bl_scan_header_refs(src, toks, after_name, k, name, cur_enclosing, mut refs)
+                }
+                let end_line = header_end_line
+                if (k < n && toks[k].kind == .LBrace) {
+                    end_line = toks[match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)].line
+                    if (push_scope) {
+                        scope_names.push(name.clone())
+                        scope_depths.push(brace_depth + 1)
+                    }
+                }
+                defs.push(SymbolDef {
+                    name: name, kind: sk, exported: is_pub && !is_priv, start_line: start_line, end_line: end_line,
+                    signature: line_slice_at(src, start_pos), enclosing: cur_enclosing, complexity: 1, param_count: 0,
+                })
+                i = if (push_scope) { k } else { after_name }
+                continue
+            }
+        }
+
         if (p < n && toks[p].kind == .Ident && tok_is(src, toks[p], "impl")) {
             let k = p + 1
-            if (k < n && toks[k].kind == .LAngle) {
-                k = (match_delim(toks, k, .LAngle, .RAngle) ?? k) + 1
-            }
+            if (k < n && toks[k].kind == .LAngle) { k = (match_delim(toks, k, .LAngle, .RAngle) ?? k) + 1 }
             let impl_name = if (k < n && toks[k].kind == .Ident) { tok_text(src, toks[k]) } else { "impl" }
-            while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi) {
+            while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi && toks[k].kind != .RBrace) {
                 if (tok_is(src, toks[k], "for") && k + 1 < n && toks[k + 1].kind == .Ident) {
                     impl_name = tok_text(src, toks[k + 1])
                 }
@@ -237,37 +553,24 @@ pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
                 scope_depths.push(brace_depth + 1)
             }
             defs.push(SymbolDef {
-                name: impl_name,
-                kind: .Impl,
-                exported: false,
-                start_line: start_line,
-                end_line: end_line,
-                signature: line_slice_at(src, start_pos),
-                enclosing: cur_enclosing,
-                complexity: 1,
-                param_count: 0,
+                name: impl_name, kind: .Impl, exported: false, start_line: start_line, end_line: end_line,
+                signature: line_slice_at(src, start_pos), enclosing: cur_enclosing, complexity: 1, param_count: 0,
             })
             i = p + 1
             continue
         }
 
-        if (t.kind == .Ident && i + 1 < n && toks[i + 1].kind == .LParen && !bl_is_control_kw(src, t)) {
-            let qual = if (i >= 2 && toks[i - 1].kind == .Dot && toks[i - 2].kind == .Ident) { tok_text(src, toks[i - 2]) } else { "" }
-            refs.push(RefSite {
-                name: tok_text(src, t),
-                qualifier: qual,
-                line: t.line,
-                enclosing: cur_enclosing,
-            })
+        // Call references (including generic calls like `foo<T>()`, `Vec.filled<u64>()`, `mod.fn::<T>()`)
+        if (t.kind == .Ident && bl_is_call_after(toks, i) && !bl_is_control_kw(src, t)) {
+            let qual = bl_read_qualifier_before(src, toks, i)
+            refs.push(RefSite { name: tok_text(src, t), qualifier: qual, line: t.line, enclosing: cur_enclosing })
         } else if (bl_is_upper_ident(src, t) && !bl_is_control_kw(src, t) && !bl_is_builtin_type(src, t)) {
             let after_dot = i >= 1 && toks[i - 1].kind == .Dot
             if (!after_dot) {
-                refs.push(RefSite {
-                    name: tok_text(src, t),
-                    qualifier: "",
-                    line: t.line,
-                    enclosing: cur_enclosing,
-                })
+                refs.push(RefSite { name: tok_text(src, t), qualifier: "", line: t.line, enclosing: cur_enclosing })
+            } else if (i >= 2 && toks[i - 2].kind == .Ident) {
+                let qual = bl_read_qualifier_before(src, toks, i)
+                refs.push(RefSite { name: tok_text(src, t), qualifier: qual, line: t.line, enclosing: cur_enclosing })
             }
         }
 

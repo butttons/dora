@@ -1,0 +1,583 @@
+namespace dora
+
+priv fn v32_write_file(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir_of(path))?
+    std.sys.write_text(path, content)?
+}
+
+priv fn v32_has_def(defs: [SymbolDef], name: str, kind: SymbolKind) -> bool {
+    for d in defs {
+        if (d.name == name && d.kind == kind) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn v32_find_def(defs: [SymbolDef], name: str) -> Option<u64> {
+    for i in 0..defs.len() {
+        if (defs[i].name == name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn v32_has_ref(refs: [RefSite], name: str) -> bool {
+    for r in refs {
+        if (r.name == name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn v32_has_import(imps: [ImportEntry], spec: str) -> bool {
+    for im in imps {
+        if (im.specifier == spec) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn v32_has_edge(edges: [ResolvedEdge], from_idx: u64, to_idx: u64) -> bool {
+    for e in edges {
+        if (e.from_idx == from_idx && e.to_idx == to_idx) {
+            return true
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Swift v3.2 regression tests
+// ============================================================================
+
+test "swift v32 class func and class var are modifiers not type defs" {
+    let src = """
+class Service {
+    class func shared() -> Service {
+        return Service()
+    }
+    class var version: Int {
+        return 1
+    }
+}
+"""
+    let (defs, _, _) = extract_swift(src, lex(src, .Swift))
+    assert(v32_has_def(defs, "Service", .Class))
+    assert(!v32_has_def(defs, "func", .Class))
+    assert(!v32_has_def(defs, "var", .Class))
+    let .Some(si) = v32_find_def(defs, "shared") else {
+        assert(false)
+        return
+    }
+    assert(defs[si].kind == .Method)
+    assert(defs[si].enclosing == "Service")
+}
+
+test "swift v32 func param_count ignores return type parens" {
+    let src = """
+func make() async throws -> (Int, Int) {
+    return (1, 2)
+}
+func transform(a: Int, b: String) -> () -> Void {
+    return {}
+}
+func generic<T>(item: T) -> (T, Bool) {
+    return (item, true)
+}
+"""
+    let (defs, _, _) = extract_swift(src, lex(src, .Swift))
+    let .Some(mi) = v32_find_def(defs, "make") else { assert(false); return }
+    assert(defs[mi].param_count == 0)
+    let .Some(ti) = v32_find_def(defs, "transform") else { assert(false); return }
+    assert(defs[ti].param_count == 2)
+    let .Some(gi) = v32_find_def(defs, "generic") else { assert(false); return }
+    assert(defs[gi].param_count == 1)
+}
+
+test "swift v32 bodyless async throws protocol requirement stops before next member" {
+    let src = """
+protocol Loader {
+    func load() async throws
+    var cached: Bool { get }
+}
+"""
+    let (defs, _, _) = extract_swift(src, lex(src, .Swift))
+    let .Some(li) = v32_find_def(defs, "load") else { assert(false); return }
+    assert(defs[li].start_line == 2)
+    assert(defs[li].end_line == 2)
+}
+
+test "swift v32 emits type and conformance refs" {
+    let src = """
+import CoreLib
+class AppStore: StoreProtocol {
+    let store: Store
+    func fetch() -> Item {
+        return Item()
+    }
+}
+"""
+    let (_, _, refs) = extract_swift(src, lex(src, .Swift))
+    assert(v32_has_ref(refs, "StoreProtocol"))
+    assert(v32_has_ref(refs, "Store"))
+    assert(v32_has_ref(refs, "Item"))
+}
+
+test "swift v32 plugin default dir, same-target ref edges, and unresolved scoped import" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-swift-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        v32_write_file("$root/Package.swift", """
+import PackageDescription
+let package = Package(
+    name: "Demo",
+    targets: [
+        .target(name: "App"),
+        .target(name: "CoreLib"),
+        .plugin(name: "Gen"),
+    ]
+)
+""")?
+        let p_a = "$root/Sources/App/A.swift"
+        let p_b = "$root/Sources/App/B.swift"
+        let p_core = "$root/Sources/CoreLib/Store.swift"
+        let p_plugin = "$root/Plugins/Gen/plugin.swift"
+        let src_a = "struct Helper {}\n"
+        let src_b = "func run() {\n    let h: Helper\n    _ = h\n}\n"
+        let src_core = "public struct Store {}\n"
+        let src_plugin = "struct GenPlugin {}\n"
+        let (da, ia, ra) = extract_swift(src_a, lex(src_a, .Swift))
+        let (db, ib, rb) = extract_swift(src_b, lex(src_b, .Swift))
+        let (dc, ic, rc) = extract_swift(src_core, lex(src_core, .Swift))
+        let (dp, ip, rp) = extract_swift(src_plugin, lex(src_plugin, .Swift))
+        let files = [
+            FileFacts { path: p_a.clone(), lang: .Swift, mtime_ns: 0, size: 0, loc: 1, sloc: 1, defs: da, imports: ia, refs: ra },
+            FileFacts { path: p_b.clone(), lang: .Swift, mtime_ns: 0, size: 0, loc: 4, sloc: 4, defs: db, imports: ib, refs: rb },
+            FileFacts { path: p_core.clone(), lang: .Swift, mtime_ns: 0, size: 0, loc: 1, sloc: 1, defs: dc, imports: ic, refs: rc },
+            FileFacts { path: p_plugin.clone(), lang: .Swift, mtime_ns: 0, size: 0, loc: 1, sloc: 1, defs: dp, imports: ip, refs: rp },
+        ]
+        let abs_paths = [p_a.clone(), p_b.clone(), p_core.clone(), p_plugin.clone()]
+        let res = build_swift_resolver(root, files, abs_paths)
+
+        // Plugin target defaults to Plugins/Gen and discovers plugin.swift
+        let .Some(gen_idx) = res.target_by_name.lookup("Gen") else { assert(false); return }
+        assert(res.targets[gen_idx].dir.ends_with("Plugins/Gen"))
+        assert(res.targets[gen_idx].has_entry)
+
+        // Missing scoped symbol returns UnresolvedInternal
+        let (missing_status, missing_targets) = resolve_swift_import_targets(res, 1, "CoreLib.DoesNotExist", [])
+        assert(missing_status == .UnresolvedInternal)
+        assert(missing_targets.is_empty())
+
+        // Existing scoped symbol resolves directly to Store.swift
+        let (found_status, found_targets) = resolve_swift_import_targets(res, 1, "CoreLib.Store", [])
+        assert(found_status == .Resolved)
+        assert(found_targets.len() == 1 && found_targets[0] == 2)
+
+        // Same-target ref-backed edge B.swift -> A.swift with no explicit import
+        let edges: Vec<ResolvedEdge> = []
+        let (added, _) = add_swift_ref_edges(res, files, abs_paths, mut edges)
+        assert(added == 1)
+        assert(v32_has_edge(edges, 1, 0))
+    }
+}
+
+// ============================================================================
+// Kotlin v3.2 regression tests
+// ============================================================================
+
+test "kotlin v32 companion object anonymous and named scoping" {
+    let src = """
+class Outer {
+    companion object {
+        fun create() {}
+    }
+}
+class Other {
+    companion object Factory {
+        fun build() {}
+    }
+}
+"""
+    let (defs, _, _) = extract_kotlin(src, lex(src, .Kotlin))
+    assert(v32_has_def(defs, "Companion", .Object))
+    let .Some(ci) = v32_find_def(defs, "create") else { assert(false); return }
+    assert(defs[ci].enclosing == "Outer.Companion")
+    assert(v32_has_def(defs, "Factory", .Object))
+    let .Some(bi) = v32_find_def(defs, "build") else { assert(false); return }
+    assert(defs[bi].enclosing == "Other.Factory")
+}
+
+test "kotlin v32 same-package ref edges, wildcard type refs, and gradle comment stripping" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-kt-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        v32_write_file("$root/settings.gradle.kts", """
+include(":app") // ":ghost1"
+/*
+include(":ghost2")
+*/
+include(":lib")
+""")?
+        let p_a = "$root/app/src/main/kotlin/p/Model.kt"
+        let p_b = "$root/app/src/main/kotlin/p/Use.kt"
+        let p_user = "$root/lib/src/main/kotlin/q/User.kt"
+        let p_util = "$root/lib/src/main/kotlin/q/Util.kt"
+        let p_caller = "$root/app/src/main/kotlin/c/Caller.kt"
+
+        let src_a = "package p\nclass Model\n"
+        let src_b = "package p\nfun use(m: Model) {}\n"
+        let src_user = "package q\nclass User\n"
+        let src_util = "package q\nfun helper() {}\n"
+        let src_caller = "package c\nimport q.*\nfun run(u: User) { helper() }\n"
+
+        let (da, ia, ra) = extract_kotlin(src_a, lex(src_a, .Kotlin))
+        let (db, ib, rb) = extract_kotlin(src_b, lex(src_b, .Kotlin))
+        let (duser, iuser, ruser) = extract_kotlin(src_user, lex(src_user, .Kotlin))
+        let (dutil, iutil, rutil) = extract_kotlin(src_util, lex(src_util, .Kotlin))
+        let (dc, ic, rc) = extract_kotlin(src_caller, lex(src_caller, .Kotlin))
+
+        assert(v32_has_ref(rc, "User"))
+        assert(v32_has_ref(rc, "helper"))
+
+        let files = [
+            FileFacts { path: p_a.clone(), lang: .Kotlin, mtime_ns: 0, size: 0, loc: 2, sloc: 2, defs: da, imports: ia, refs: ra },
+            FileFacts { path: p_b.clone(), lang: .Kotlin, mtime_ns: 0, size: 0, loc: 2, sloc: 2, defs: db, imports: ib, refs: rb },
+            FileFacts { path: p_user.clone(), lang: .Kotlin, mtime_ns: 0, size: 0, loc: 2, sloc: 2, defs: duser, imports: iuser, refs: ruser },
+            FileFacts { path: p_util.clone(), lang: .Kotlin, mtime_ns: 0, size: 0, loc: 2, sloc: 2, defs: dutil, imports: iutil, refs: rutil },
+            FileFacts { path: p_caller.clone(), lang: .Kotlin, mtime_ns: 0, size: 0, loc: 3, sloc: 3, defs: dc, imports: ic, refs: rc },
+        ]
+        let abs_paths = [p_a, p_b, p_user, p_util, p_caller]
+        let res = build_kotlin_resolver(root, files, abs_paths)
+
+        // Commented-out modules must not be registered
+        let has_ghost = false
+        let has_app = false
+        let has_lib = false
+        for m in res.modules {
+            if (m.name == ":ghost1" || m.name == ":ghost2") { has_ghost = true }
+            if (m.name == ":app") { has_app = true }
+            if (m.name == ":lib") { has_lib = true }
+        }
+        assert(!has_ghost)
+        assert(has_app)
+        assert(has_lib)
+
+        // Wildcard import resolves BOTH User.kt (type ref) and Util.kt (call ref)
+        let matches = resolve_kotlin_import(res, files, 4, "q.*", true)
+        let hit_user = false
+        let hit_util = false
+        for m in matches {
+            if (m.target_idx == 2) { hit_user = true }
+            if (m.target_idx == 3) { hit_util = true }
+        }
+        assert(hit_user)
+        assert(hit_util)
+
+        // Wildcard with non-matching refs does not pick an arbitrary fallback file
+        let nonmatch_refs: Set<str> = Set.new()
+        let _ = nonmatch_refs.insert("CompletelyMissing")
+        let empty_matches = resolve_kotlin_import_with_refs(res, files, 4, "q.*", true, nonmatch_refs)
+        assert(empty_matches.is_empty())
+
+        // Same-package implicit ref edge Use.kt -> Model.kt
+        let edges: Vec<ResolvedEdge> = []
+        let (added, _) = add_kotlin_ref_edges(res, files, mut edges)
+        assert(added == 1)
+        assert(v32_has_edge(edges, 1, 0))
+    }
+}
+
+// ============================================================================
+// SQL v3.2 regression tests
+// ============================================================================
+
+test "sql v32 multi-table FROM, EXTRACT FROM, and CTE suppression" {
+    let src = """
+WITH recent AS (
+    SELECT id FROM logs
+)
+SELECT EXTRACT(YEAR FROM created_at), *
+FROM users u, orders o, recent;
+"""
+    let (_, _, refs) = extract_sql(src, lex(src, .Sql))
+    assert(v32_has_ref(refs, "logs"))
+    assert(v32_has_ref(refs, "users"))
+    assert(v32_has_ref(refs, "orders"))
+    assert(!v32_has_ref(refs, "created_at"))
+    assert(!v32_has_ref(refs, "recent"))
+}
+
+test "sql v32 trigger UPDATE ON table and EXECUTE FUNCTION" {
+    let src = """
+CREATE TRIGGER audit_users
+AFTER UPDATE ON public.users
+FOR EACH ROW
+EXECUTE FUNCTION public.write_audit();
+"""
+    let (defs, _, refs) = extract_sql(src, lex(src, .Sql))
+    assert(v32_has_def(defs, "audit_users", .Trigger))
+    assert(v32_has_ref(refs, "public.users"))
+    assert(v32_has_ref(refs, "public.write_audit"))
+}
+
+test "sql v32 function end_line survives inner semicolons" {
+    let src = """
+CREATE FUNCTION do_work() RETURNS void AS $$$$
+BEGIN
+    PERFORM CASE WHEN 1 = 1 THEN 1 ELSE 0 END;
+    PERFORM 1;
+END
+$$$$;
+"""
+    let (defs, _, _) = extract_sql(src, lex(src, .Sql))
+    let .Some(fi) = v32_find_def(defs, "do_work") else { assert(false); return }
+    assert(defs[fi].start_line == 1)
+    assert(defs[fi].end_line == 6)
+}
+
+test "sql v32 non-dollar-quoted trigger and top-level BEGIN track CASE END" {
+    let trig_src = """
+CREATE TRIGGER audit_case
+AFTER INSERT ON orders
+BEGIN
+    SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END;
+    INSERT INTO audit VALUES (1);
+END;
+"""
+    let (tdefs, _, trefs) = extract_sql(trig_src, lex(trig_src, .Sql))
+    let .Some(ti) = v32_find_def(tdefs, "audit_case") else { assert(false); return }
+    assert(tdefs[ti].start_line == 1)
+    assert(tdefs[ti].end_line == 6)
+    let has_audit_scoped = false
+    for rf in trefs {
+        if (rf.name == "audit" && rf.enclosing == "audit_case") {
+            has_audit_scoped = true
+        }
+    }
+    assert(has_audit_scoped)
+
+    let block_src = """
+WITH scoped_cte AS (SELECT 1)
+BEGIN
+    SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END;
+    SELECT * FROM scoped_cte;
+END;
+SELECT * FROM scoped_cte;
+"""
+    let (_, _, brefs) = extract_sql(block_src, lex(block_src, .Sql))
+    let cte_ref_lines: Vec<u64> = []
+    for rf in brefs {
+        if (rf.name == "scoped_cte") {
+            cte_ref_lines.push(rf.line)
+        }
+    }
+    assert(cte_ref_lines.len() == 1 && cte_ref_lines[0] == 6)
+}
+
+test "sql v32 transaction BEGIN forms do not stick begin_depth" {
+    let src = """
+WITH tx_cte AS (SELECT 1)
+BEGIN IMMEDIATE;
+SELECT * FROM tx_cte;
+SELECT * FROM users;
+WITH tx_cte2 AS (SELECT 1)
+BEGIN DEFERRED;
+SELECT * FROM tx_cte2;
+SELECT * FROM orders;
+WITH tx_cte3 AS (SELECT 1)
+BEGIN NOT DEFERRABLE;
+SELECT * FROM tx_cte3;
+"""
+    let (_, _, refs) = extract_sql(src, lex(src, .Sql))
+    assert(v32_has_ref(refs, "tx_cte"))
+    assert(v32_has_ref(refs, "users"))
+    assert(v32_has_ref(refs, "tx_cte2"))
+    assert(v32_has_ref(refs, "orders"))
+    assert(v32_has_ref(refs, "tx_cte3"))
+}
+
+test "sql v32 dollar-quoted BEGIN and CASE literals do not pollute depth" {
+    let src = """
+WITH c1 AS (SELECT 1)
+SELECT $$$$ BEGIN $$$$;
+SELECT $$$$ CASE $$$$;
+SELECT $$$$BEGIN$$$$;
+SELECT $$$$CASE$$$$;
+SELECT * FROM c1;
+SELECT * FROM users;
+CREATE TRIGGER t_after_lit
+AFTER INSERT ON orders
+BEGIN
+    SELECT * FROM items;
+    INSERT INTO audit VALUES (1);
+END;
+WITH c2 AS (SELECT 1)
+SELECT * FROM items;
+SELECT * FROM c2;
+"""
+    let (defs, _, refs) = extract_sql(src, lex(src, .Sql))
+    assert(v32_has_ref(refs, "c1"))
+    assert(v32_has_ref(refs, "users"))
+    let .Some(ti) = v32_find_def(defs, "t_after_lit") else { assert(false); return }
+    assert(defs[ti].end_line == 13)
+    assert(v32_has_ref(refs, "c2"))
+}
+
+test "sql v32 ignores nested block comments and commented includes" {
+    let src = """
+/* outer /* inner */ CREATE TABLE fake (id int); */
+/*
+\\ir missing_in_comment.sql
+*/
+SELECT $$$$
+\\ir missing_in_dollar.sql
+$$$$;
+CREATE TABLE real_tbl (id int);
+"""
+    let (defs, imps, _) = extract_sql(src, lex(src, .Sql))
+    assert(!v32_has_def(defs, "fake", .Table))
+    assert(v32_has_def(defs, "real_tbl", .Table))
+    assert(imps.is_empty())
+}
+
+test "sql v32 schema-qualified local_defs, no bare fallback, and migration ordering" {
+    let f_app = FileFacts {
+        path: "db/app.sql",
+        lang: .Sql,
+        mtime_ns: 0,
+        size: 0,
+        loc: 2,
+        sloc: 2,
+        defs: [make_def("app.users", .Table, true, 1)],
+        imports: [],
+        refs: [RefSite { name: "auth.users", qualifier: "auth", line: 2, enclosing: "" }],
+    }
+    let f_auth = FileFacts {
+        path: "db/auth.sql",
+        lang: .Sql,
+        mtime_ns: 0,
+        size: 0,
+        loc: 1,
+        sloc: 1,
+        defs: [make_def("auth.users", .Table, true, 1)],
+        imports: [],
+        refs: [],
+    }
+    let f_bad_qual = FileFacts {
+        path: "db/bad.sql",
+        lang: .Sql,
+        mtime_ns: 0,
+        size: 0,
+        loc: 1,
+        sloc: 1,
+        defs: [],
+        imports: [],
+        refs: [RefSite { name: "billing.users", qualifier: "billing", line: 1, enclosing: "" }],
+    }
+    let files_q = [f_app, f_auth, f_bad_qual]
+    let edges_q: Vec<ResolvedEdge> = []
+    let (_, _) = add_sql_ref_edges(files_q, mut edges_q)
+    // app.sql referencing auth.users MUST resolve to auth.sql despite local app.users
+    assert(v32_has_edge(edges_q, 0, 1))
+    // bad.sql referencing billing.users MUST NOT fall back to bare users
+    assert(!v32_has_edge(edges_q, 2, 0))
+    assert(!v32_has_edge(edges_q, 2, 1))
+
+    // Migration ordering: 003_seed.sql connects to nearest preceding 002_recreate.sql
+    let m1 = FileFacts {
+        path: "migrations/001_init.sql",
+        lang: .Sql,
+        mtime_ns: 0,
+        size: 0,
+        loc: 1,
+        sloc: 1,
+        defs: [make_def("items", .Table, true, 1)],
+        imports: [],
+        refs: [],
+    }
+    let m2 = FileFacts {
+        path: "migrations/002_recreate.sql",
+        lang: .Sql,
+        mtime_ns: 0,
+        size: 0,
+        loc: 1,
+        sloc: 1,
+        defs: [make_def("items", .Table, true, 1)],
+        imports: [],
+        refs: [],
+    }
+    let m3 = FileFacts {
+        path: "migrations/003_seed.sql",
+        lang: .Sql,
+        mtime_ns: 0,
+        size: 0,
+        loc: 1,
+        sloc: 1,
+        defs: [],
+        imports: [],
+        refs: [RefSite { name: "items", qualifier: "", line: 1, enclosing: "" }],
+    }
+    let files_m = [m1, m2, m3]
+    let edges_m: Vec<ResolvedEdge> = []
+    let (added_m, _) = add_sql_ref_edges(files_m, mut edges_m)
+    assert(added_m == 1)
+    assert(v32_has_edge(edges_m, 2, 1))
+}
+
+// ============================================================================
+// Markdown v3.2 regression tests
+// ============================================================================
+
+test "md v32 indented code blocks, links in headings, and footnotes" {
+    let src = """
+    [fake](./nope.md)
+    # not a heading
+    ```
+not fenced
+## [API](./api.md) and [[note]]
+[^1]: This is a footnote with [real](./foot.md).
+"""
+    let (defs, imps, _) = extract_markdown(src)
+    assert(!v32_has_def(defs, "not a heading", .Heading))
+    assert(!v32_has_import(imps, "./nope.md"))
+    assert(v32_has_import(imps, "./api.md"))
+    assert(v32_has_import(imps, "note"))
+    assert(!v32_has_import(imps, "This"))
+    assert(v32_has_import(imps, "./foot.md"))
+}
+
+test "md v32 unresolved internal status and existing non-code asset check" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-md-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        v32_write_file("$root/docs/config.json", "{}")?
+        let p_guide = "$root/docs/guide.md"
+        let files = [
+            make_facts(p_guide, .Markdown, move [], move []),
+        ]
+        let file_by_path: Map<str, u64> = Map.new()
+        file_by_path.insert(p_guide.clone(), 0)
+        let ts_res = build_ts_resolver(root, files, file_by_path)
+        let md_res = build_md_resolver(root, files)
+
+        // Missing root-relative doc link -> UnresolvedInternal
+        let r_root = resolve_md_import(md_res, ts_res, p_guide, make_imp("/docs/missing", move [], false, false, 1))
+        assert(r_root.status == .UnresolvedInternal)
+
+        // Missing bare relative link / wikilink -> UnresolvedInternal
+        let r_bare = resolve_md_import(md_res, ts_res, p_guide, make_imp("missing_note", move [], false, false, 2))
+        assert(r_bare.status == .UnresolvedInternal)
+
+        // Existing non-code asset -> External
+        let r_asset = resolve_md_import(md_res, ts_res, p_guide, make_imp("./config.json", move [], false, false, 3))
+        assert(r_asset.status == .External)
+    }
+}

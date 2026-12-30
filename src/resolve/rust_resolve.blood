@@ -114,10 +114,23 @@ priv fn rust_glob_match(pattern: str, name: str) -> bool {
     true
 }
 
+priv fn rust_is_toml_key(line: str, key: str) -> bool {
+    if (!line.starts_with(key)) {
+        return false
+    }
+    let klen = key.len()
+    if (line.len() <= klen) {
+        return false
+    }
+    let b = line.byte(klen)
+    b == 61 || b == 32 || b == 9
+}
+
 priv fn parse_cargo_crate(toml_path: str, crate_dir: str) -> Option<RustCrate> needs { std.sys.Fs } {
     let .Some(text) = rust_read_text_opt(toml_path) else { return .None }
     let section = ""
     let name = ""
+    let lib_name = ""
     let lib_path = ""
     let bin_path = ""
     let test_files: Vec<str> = []
@@ -130,25 +143,31 @@ priv fn parse_cargo_crate(toml_path: str, crate_dir: str) -> Option<RustCrate> n
             section = line.clone()
             continue
         }
-        if (section == "[package]" && line.starts_with("name")) {
+        if (section == "[package]" && rust_is_toml_key(line, "name")) {
             if (line.contains("=")) {
                 if (extract_toml_string(line) is .Some(v)) {
                     name = v
                 }
             }
-        } else if (section == "[lib]" && line.starts_with("path")) {
+        } else if (section == "[lib]" && rust_is_toml_key(line, "name")) {
+            if (line.contains("=")) {
+                if (extract_toml_string(line) is .Some(v)) {
+                    lib_name = v
+                }
+            }
+        } else if (section == "[lib]" && rust_is_toml_key(line, "path")) {
             if (line.contains("=")) {
                 if (extract_toml_string(line) is .Some(v)) {
                     lib_path = v
                 }
             }
-        } else if (section == "[[bin]]" && line.starts_with("path") && bin_path.is_empty()) {
+        } else if (section == "[[bin]]" && rust_is_toml_key(line, "path") && bin_path.is_empty()) {
             if (line.contains("=")) {
                 if (extract_toml_string(line) is .Some(v)) {
                     bin_path = v
                 }
             }
-        } else if (section == "[[test]]" && line.starts_with("path")) {
+        } else if (section == "[[test]]" && rust_is_toml_key(line, "path")) {
             if (line.contains("=")) {
                 if (extract_toml_string(line) is .Some(v)) {
                     test_files.push(join_norm(crate_dir, v))
@@ -159,7 +178,11 @@ priv fn parse_cargo_crate(toml_path: str, crate_dir: str) -> Option<RustCrate> n
     if (name.is_empty()) {
         return .None
     }
-    let mod_name = name.replace("-", "_")
+    let mod_name = if (!lib_name.is_empty()) {
+        lib_name.replace("-", "_")
+    } else {
+        name.replace("-", "_")
+    }
     let src_dir = join_norm(crate_dir, "src")
     let lib_file = if (!lib_path.is_empty()) {
         join_norm(crate_dir, lib_path)
@@ -270,16 +293,29 @@ pub fn build_rust_resolver(root: str, file_by_path: Map<str, u64>, files: [FileF
     }
 }
 
+priv fn rust_path_in_dir(p: str, dir: str) -> bool {
+    if (dir == "." || dir.is_empty()) {
+        return !p.starts_with("/")
+    }
+    let prefix = if (dir.ends_with("/")) { dir.clone() } else { "${dir}/" }
+    p.starts_with(prefix)
+}
+
 priv fn find_crate_for_file(res: RustResolver, file_path: str) -> Option<u64> {
     let best_idx: u64 = 0
     let best_len: u64 = 0
     let found = false
     for i in 0..res.crates.len() {
         let c = res.crates[i]
-        let prefix = if (c.dir.ends_with("/")) { c.dir.clone() } else { "${c.dir}/" }
-        if (file_path.starts_with(prefix) && c.dir.len() >= best_len) {
+        let is_match = if (c.dir == "." || c.dir.is_empty()) {
+            true
+        } else {
+            rust_path_in_dir(file_path, c.dir) || file_path == c.dir
+        }
+        let score = if (c.dir == "." || c.dir.is_empty()) { 0 } else { c.dir.len() }
+        if (is_match && (!found || score >= best_len)) {
             best_idx = i
-            best_len = c.dir.len()
+            best_len = score
             found = true
         }
     }
@@ -379,19 +415,28 @@ priv fn resolve_rust_parent_file(res: RustResolver, cur_dir: str) -> Option<u64>
 priv fn crate_target_root_for_file(crate_info: RustCrate, norm_from: str) -> (str, str) {
     for tf in crate_info.test_files {
         let tdir = dir_of(tf)
-        let prefix = if (tdir.ends_with("/")) { tdir.clone() } else { "$tdir/" }
-        if (norm_from == tf || norm_from.starts_with(prefix)) {
+        if (norm_from == tf || rust_path_in_dir(norm_from, tdir)) {
             return (tdir, tf.clone())
         }
     }
+    // Classify binary roots (bin_file, src/main.rs, src/bin/*.rs) BEFORE lib_dir prefix check.
+    let bin_dir = dir_of(crate_info.bin_file)
+    if (norm_from == crate_info.bin_file) {
+        return (bin_dir, crate_info.bin_file.clone())
+    }
+    let src_bin_dir = join_norm(crate_info.src_dir, "bin")
+    if (rust_path_in_dir(norm_from, src_bin_dir)) {
+        return (dir_of(norm_from), norm_from.clone())
+    }
+    let main_rs = join_norm(crate_info.src_dir, "main.rs")
+    if (norm_from == main_rs) {
+        return (crate_info.src_dir.clone(), main_rs)
+    }
     let lib_dir = dir_of(crate_info.lib_file)
-    let lib_prefix = if (lib_dir.ends_with("/")) { lib_dir.clone() } else { "$lib_dir/" }
-    if (norm_from == crate_info.lib_file || norm_from.starts_with(lib_prefix)) {
+    if (norm_from == crate_info.lib_file || rust_path_in_dir(norm_from, lib_dir)) {
         return (lib_dir, crate_info.lib_file.clone())
     }
-    let bin_dir = dir_of(crate_info.bin_file)
-    let bin_prefix = if (bin_dir.ends_with("/")) { bin_dir.clone() } else { "$bin_dir/" }
-    if (norm_from == crate_info.bin_file || norm_from.starts_with(bin_prefix)) {
+    if (rust_path_in_dir(norm_from, bin_dir)) {
         return (bin_dir, crate_info.bin_file.clone())
     }
     (crate_info.src_dir.clone(), crate_info.lib_file.clone())
@@ -440,20 +485,30 @@ pub fn resolve_rust_import(res: RustResolver, from_file: str, raw_spec: str) -> 
         if (resolve_rust_segments(res.file_by_path, crate_info.src_dir, rest) is .Some(idx)) {
             return ResolveOutcome { status: .Resolved, target_idx: idx }
         }
-        if (res.file_by_path.lookup(target_root) is .Some(idx)) {
-            return ResolveOutcome { status: .Resolved, target_idx: idx }
-        }
-        if (res.file_by_path.lookup(crate_info.lib_file) is .Some(idx)) {
-            return ResolveOutcome { status: .Resolved, target_idx: idx }
-        }
-        if (res.file_by_path.lookup(crate_info.bin_file) is .Some(idx)) {
-            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        if (rest.len() == 1) {
+            if (res.file_by_path.lookup(target_root) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+            if (res.file_by_path.lookup(crate_info.lib_file) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+            if (res.file_by_path.lookup(crate_info.bin_file) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
         }
         return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
     }
     if (head == "self") {
         let base = rust_mod_dir_of(norm_from)
         let rest = parts.slice(1, parts.len())
+        if (rest.len() == 1 && rest[0] == "*") {
+            if (res.file_by_path.lookup(norm_from) is .Some(from_idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: from_idx }
+            }
+            if (resolve_rust_parent_file(res, base) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+        }
         if (resolve_rust_segments(res.file_by_path, base, rest) is .Some(idx)) {
             return ResolveOutcome { status: .Resolved, target_idx: idx }
         }
@@ -506,6 +561,9 @@ pub fn resolve_rust_import(res: RustResolver, from_file: str, raw_spec: str) -> 
             let rest = parts.slice(1, parts.len())
             if (resolve_rust_segments(res.file_by_path, crate_info.src_dir, rest) is .Some(idx)) {
                 return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+            if (rest.len() > 1) {
+                return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
             }
         }
         if (res.file_by_path.lookup(crate_info.lib_file) is .Some(idx)) {

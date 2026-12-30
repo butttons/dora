@@ -78,7 +78,11 @@ priv fn rs_adjust_super_use(path: str, mod_depth: u64) -> Option<str> {
         k += 1
     }
     if (k <= mod_depth) {
-        return .None
+        let rest = parts.slice(k, parts.len())
+        if (rest.is_empty()) {
+            return .Some("self")
+        }
+        return .Some("self::${std.text.join(rest, "::")}")
     }
     let trimmed = parts.slice(mod_depth, parts.len())
     .Some(std.text.join(trimmed, "::"))
@@ -99,6 +103,23 @@ priv fn rs_use_item_names(path: str) -> Vec<str> {
 priv fn rs_strip_quotes(raw: str) -> str {
     if (raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"")) {
         return raw[1..raw.len() - 1].clone()
+    }
+    if (raw.len() >= 3 && raw.byte(0) == 114) {
+        let p: u64 = 1
+        let hashes: u64 = 0
+        while (p < raw.len() && raw.byte(p) == 35) {
+            hashes += 1
+            p += 1
+        }
+        if (p < raw.len() && raw.byte(p) == 34) {
+            let inner_start = p + 1
+            if (raw.len() >= inner_start + 1 + hashes) {
+                let inner_end = raw.len() - 1 - hashes
+                if (inner_end >= inner_start) {
+                    return raw[inner_start..inner_end].clone()
+                }
+            }
+        }
     }
     raw.clone()
 }
@@ -147,6 +168,7 @@ pub fn extract_rust(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry
     let brace_depth: u64 = 0
     let scope_names: Vec<str> = []
     let scope_depths: Vec<u64> = []
+    let scope_is_mod: Vec<bool> = []
     let inline_mod_depths: Vec<u64> = []
     let pending_mod_path = ""
     let pending_macro_export = false
@@ -168,6 +190,7 @@ pub fn extract_rust(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry
             while (!scope_depths.is_empty() && brace_depth < scope_depths[scope_depths.len() - 1]) {
                 scope_depths.pop() catch { NotFound => break }
                 scope_names.pop() catch { NotFound => break }
+                scope_is_mod.pop() catch { NotFound => break }
             }
             while (!inline_mod_depths.is_empty() && brace_depth < inline_mod_depths[inline_mod_depths.len() - 1]) {
                 inline_mod_depths.pop() catch { NotFound => break }
@@ -204,14 +227,21 @@ pub fn extract_rust(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry
         if (t.kind == .Ident && tok_is(src, t, "macro_rules") && i + 2 < n && toks[i + 1].kind == .Bang && toks[i + 2].kind == .Ident) {
             let mname = tok_text(src, toks[i + 2])
             let end_line = start_line
+            let next_i = i + 3
             if (i + 3 < n) {
                 let d = toks[i + 3].kind
                 if (d == .LBrace) {
-                    end_line = toks[match_delim(toks, i + 3, .LBrace, .RBrace) ?? (n - 1)].line
+                    let close = match_delim(toks, i + 3, .LBrace, .RBrace) ?? (n - 1)
+                    end_line = toks[close].line
+                    next_i = close + 1
                 } else if (d == .LParen) {
-                    end_line = toks[match_delim(toks, i + 3, .LParen, .RParen) ?? (n - 1)].line
+                    let close = match_delim(toks, i + 3, .LParen, .RParen) ?? (n - 1)
+                    end_line = toks[close].line
+                    next_i = close + 1
                 } else if (d == .LBracket) {
-                    end_line = toks[match_delim(toks, i + 3, .LBracket, .RBracket) ?? (n - 1)].line
+                    let close = match_delim(toks, i + 3, .LBracket, .RBracket) ?? (n - 1)
+                    end_line = toks[close].line
+                    next_i = close + 1
                 }
             }
             defs.push(SymbolDef {
@@ -227,7 +257,7 @@ pub fn extract_rust(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry
             })
             pending_mod_path = ""
             pending_macro_export = false
-            i += 3
+            i = next_i
             continue
         }
 
@@ -268,6 +298,7 @@ pub fn extract_rust(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry
                 end_line = toks[close].line
                 scope_names.push(mname.clone())
                 scope_depths.push(brace_depth + 1)
+                scope_is_mod.push(true)
                 inline_mod_depths.push(brace_depth + 1)
             } else if (p + 2 < n && toks[p + 2].kind == .Semi) {
                 let spec_target = if (!pending_mod_path.is_empty()) {
@@ -341,9 +372,10 @@ pub fn extract_rust(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry
                 end_line = toks[close].line
                 comp = rs_complexity(src, toks, k, close)
             }
+            let in_method_scope = !scope_is_mod.is_empty() && !scope_is_mod[scope_is_mod.len() - 1]
             defs.push(SymbolDef {
                 name: fname,
-                kind: if (cur_enclosing.is_empty()) { .Function } else { .Method },
+                kind: if (in_method_scope) { .Method } else { .Function },
                 exported: is_pub,
                 start_line: start_line,
                 end_line: end_line,
@@ -379,6 +411,11 @@ pub fn extract_rust(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry
                 let end_line = start_line
                 if (k < n && toks[k].kind == .LBrace) {
                     end_line = toks[match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)].line
+                    if (sk == .Trait) {
+                        scope_names.push(name.clone())
+                        scope_depths.push(brace_depth + 1)
+                        scope_is_mod.push(false)
+                    }
                 }
                 defs.push(SymbolDef {
                     name: name,
@@ -440,6 +477,7 @@ pub fn extract_rust(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry
                 end_line = toks[match_delim(toks, head_end, .LBrace, .RBrace) ?? (n - 1)].line
                 scope_names.push(impl_name.clone())
                 scope_depths.push(brace_depth + 1)
+                scope_is_mod.push(false)
             }
             defs.push(SymbolDef {
                 name: impl_name,
@@ -458,13 +496,18 @@ pub fn extract_rust(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry
             continue
         }
 
-        if (t.kind == .Ident && i + 1 < n && toks[i + 1].kind == .LParen && !rs_is_control_kw(src, t)) {
-            refs.push(RefSite {
-                name: tok_text(src, t),
-                qualifier: rs_qualifier_before(src, toks, i),
-                line: t.line,
-                enclosing: cur_enclosing,
-            })
+        if (t.kind == .Ident && !rs_is_control_kw(src, t)) {
+            let is_call = i + 1 < n && toks[i + 1].kind == .LParen
+            let is_macro = i + 2 < n && toks[i + 1].kind == .Bang &&
+                (toks[i + 2].kind == .LParen || toks[i + 2].kind == .LBracket || toks[i + 2].kind == .LBrace)
+            if (is_call || is_macro) {
+                refs.push(RefSite {
+                    name: tok_text(src, t),
+                    qualifier: rs_qualifier_before(src, toks, i),
+                    line: t.line,
+                    enclosing: cur_enclosing,
+                })
+            }
         }
 
         i += 1

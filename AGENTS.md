@@ -1,6 +1,6 @@
 # AGENTS.md
 
-dora v3 is a standalone codebase graph & query CLI written in Blood (`blood 0.0.19+`).
+dora v3 is a standalone codebase graph & query CLI written in Blood (`blood 0.0.26+`).
 
 ## Layout
 
@@ -36,6 +36,6 @@ src/
 
 ## Conventions
 
-- Follow Blood `0.0.19` idioms: `//` comments only, explicit `mut`/`move`, `pub`/`priv` visibility, `.Some`/`.None`/`.Ok`/`.Err`.
+- Follow Blood `0.0.26` idioms: `//` comments only, explicit `mut`/`move`, `pub`/`priv` visibility, `.Some`/`.None`/`.Ok`/`.Err`.
 - No emojis. Errors to stderr as `{"error":"..."}` with exit code `1`.
 - Never commit, push, or merge without explicit user approval.

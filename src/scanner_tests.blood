@@ -606,7 +606,7 @@ const dashed = "---not-a-fence";
     let .Some(props) = find_def(facts.defs, "Props") else { assert(false); return }
     assert(props.start_line == 3)
     assert(props.end_line == 5)
-    assert(props.exported)
+    assert(!props.exported)
     assert(has_def(facts.defs, "prerender", .Const))
     assert(has_import(facts.imports, "./data"))
     assert(has_import(facts.imports, "../scripts/entry"))

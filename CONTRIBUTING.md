@@ -2,7 +2,7 @@
 
 ## Development setup
 
-Requires [Blood](https://github.com/anomalyco/blood) `0.0.19+`.
+Requires [Blood](https://github.com/anomalyco/blood) `0.0.26+`.
 
 ```sh
 git clone https://github.com/butttons/dora.git

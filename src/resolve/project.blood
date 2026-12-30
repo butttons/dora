@@ -26,6 +26,29 @@ pub struct ResolvedProject {
     pub workspace_packages: Vec<str>,
 }
 
+priv fn is_kotlin_local_spec(kt_res: KotlinResolver, spec: str) -> bool {
+    let trimmed = spec.trim()
+    if (trimmed.is_empty()) {
+        return false
+    }
+    let clean = if (trimmed.ends_with(".*")) {
+        trimmed[0..trimmed.len() - 2].clone()
+    } else {
+        trimmed.clone()
+    }
+    if (kt_res.local_pkg_prefixes.contains(clean)) {
+        return true
+    }
+    let parts = clean.split(".")
+    if (parts.len() >= 2 && kt_res.local_pkg_prefixes.contains("${parts[0]}.${parts[1]}")) {
+        return true
+    }
+    if (parts.len() >= 1 && kt_res.local_pkg_prefixes.contains(parts[0])) {
+        return true
+    }
+    false
+}
+
 priv fn clone_strs(items: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for s in items {
@@ -137,7 +160,16 @@ pub fn resolve_project(root: str, files: [FileFacts]) -> ResolvedProject needs {
                     }
                     let matches = resolve_kotlin_import_with_refs(kt_res, files, i, im.specifier, im.is_star, kt_ref_names)
                     if (matches.is_empty()) {
-                        external_count += 1
+                        if (is_kotlin_local_spec(kt_res, im.specifier)) {
+                            internal_total += 1
+                            unresolved_internal.push(UnresolvedImport {
+                                file: f.path.clone(),
+                                specifier: im.specifier.clone(),
+                                line: im.line,
+                            })
+                        } else {
+                            external_count += 1
+                        }
                     } else {
                         internal_total += 1
                         internal_resolved += 1
@@ -163,7 +195,7 @@ pub fn resolve_project(root: str, files: [FileFacts]) -> ResolvedProject needs {
             }
             if (lang == .Python) {
                 if (py_res_opt is .Some(py_res)) {
-                    let is_init_reexport = (f.path.ends_with("/__init__.py") || f.path == "__init__.py") && im.specifier.starts_with(".")
+                    let is_init_reexport = f.path.ends_with("/__init__.py") || f.path == "__init__.py"
                     let outcomes = resolve_py_imports(py_res, abs_p, im.specifier, im.names)
                     for outcome in outcomes {
                         match (outcome.status) {
@@ -232,6 +264,48 @@ pub fn resolve_project(root: str, files: [FileFacts]) -> ResolvedProject needs {
                 }
                 continue
             }
+            if (lang == .Go) {
+                if (go_res_opt is .Some(go_res)) {
+                    let outcomes = resolve_go_imports(go_res, im.specifier)
+                    let any_resolved = false
+                    let any_unresolved = false
+                    for outcome in outcomes {
+                        match (outcome.status) {
+                            .Resolved => {
+                                any_resolved = true
+                                edges.push(ResolvedEdge {
+                                    from_idx: i,
+                                    to_idx: outcome.target_idx,
+                                    specifier: im.specifier.clone(),
+                                    names: clone_strs(im.names),
+                                    is_reexport: im.is_reexport,
+                                    is_star: im.is_star,
+                                    is_mod_decl: im.is_mod_decl,
+                                    line: im.line,
+                                })
+                            },
+                            .UnresolvedInternal => {
+                                any_unresolved = true
+                            },
+                            .External => {},
+                        }
+                    }
+                    if (any_resolved) {
+                        internal_total += 1
+                        internal_resolved += 1
+                    } else if (any_unresolved) {
+                        internal_total += 1
+                        unresolved_internal.push(UnresolvedImport {
+                            file: f.path.clone(),
+                            specifier: im.specifier.clone(),
+                            line: im.line,
+                        })
+                    } else {
+                        external_count += 1
+                    }
+                }
+                continue
+            }
             let outcome = if (is_js_family(lang)) {
                 match (ts_res_opt) {
                     .Some(ts_res) => resolve_ts_import(ts_res, abs_p, im.specifier),
@@ -240,11 +314,6 @@ pub fn resolve_project(root: str, files: [FileFacts]) -> ResolvedProject needs {
             } else if (lang == .Rust) {
                 match (rust_res_opt) {
                     .Some(rust_res) => resolve_rust_import(rust_res, abs_p, im.specifier),
-                    .None => ResolveOutcome { status: .External, target_idx: 0 },
-                }
-            } else if (lang == .Go) {
-                match (go_res_opt) {
-                    .Some(go_res) => resolve_go_import(go_res, im.specifier),
                     .None => ResolveOutcome { status: .External, target_idx: 0 },
                 }
             } else if (lang == .Blood) {
@@ -269,16 +338,18 @@ pub fn resolve_project(root: str, files: [FileFacts]) -> ResolvedProject needs {
                 .Resolved => {
                     internal_total += 1
                     internal_resolved += 1
-                    edges.push(ResolvedEdge {
-                        from_idx: i,
-                        to_idx: outcome.target_idx,
-                        specifier: im.specifier.clone(),
-                        names: clone_strs(im.names),
-                        is_reexport: im.is_reexport,
-                        is_star: im.is_star,
-                        is_mod_decl: im.is_mod_decl,
-                        line: im.line,
-                    })
+                    if (!(lang == .Rust && outcome.target_idx == i && im.specifier == "self::*")) {
+                        edges.push(ResolvedEdge {
+                            from_idx: i,
+                            to_idx: outcome.target_idx,
+                            specifier: im.specifier.clone(),
+                            names: clone_strs(im.names),
+                            is_reexport: im.is_reexport,
+                            is_star: im.is_star,
+                            is_mod_decl: im.is_mod_decl,
+                            line: im.line,
+                        })
+                    }
                 },
                 .UnresolvedInternal => {
                     internal_total += 1
@@ -293,6 +364,46 @@ pub fn resolve_project(root: str, files: [FileFacts]) -> ResolvedProject needs {
                 },
             }
         }
+    }
+
+    if (go_res_opt is .Some(go_res)) {
+        let seen_go: Set<str> = Set.new()
+        for e in edges {
+            let _ = seen_go.insert("${e.from_idx}:${e.to_idx}")
+        }
+        for i in 0..files.len() {
+            if (files[i].lang != .Go) {
+                continue
+            }
+            let targets = go_intra_package_targets(go_res, i)
+            for to_idx in targets {
+                let key = "$i:$to_idx"
+                if (seen_go.insert(key)) {
+                    edges.push(ResolvedEdge {
+                        from_idx: i,
+                        to_idx: to_idx,
+                        specifier: "",
+                        names: [],
+                        is_reexport: false,
+                        is_star: false,
+                        is_mod_decl: false,
+                        line: 1,
+                    })
+                }
+            }
+        }
+    }
+
+    if (swift_res_opt is .Some(swift_res)) {
+        let (sw_tot, sw_res) = add_swift_ref_edges(swift_res, files, abs_paths, mut edges)
+        internal_total += sw_tot
+        internal_resolved += sw_res
+    }
+
+    if (kt_res_opt is .Some(kt_res)) {
+        let (kt_tot, kt_res) = add_kotlin_ref_edges(kt_res, files, mut edges)
+        internal_total += kt_tot
+        internal_resolved += kt_res
     }
 
     if (blood_res_opt is .Some(blood_res)) {

@@ -125,17 +125,214 @@ priv fn push_sql_ref(mut refs: Vec<RefSite>, name: str, qualifier: str, line: u6
     })
 }
 
-priv fn extract_sql_includes(src: str, mut imports: Vec<ImportEntry>) {
+priv fn sql_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if (b >= 65 && b <= 90) {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => s.clone(),
+    }
+}
+
+priv fn sql_match_dollar_tag(src: str, pos: u64, n: u64) -> Option<str> {
+    if (pos >= n || src.byte(pos) != 36) {
+        return .None
+    }
+    let j = pos + 1
+    while (j < n) {
+        let b = src.byte(j)
+        if (b == 36) {
+            return .Some(src[pos..(j + 1)].clone())
+        }
+        let is_ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || (j > pos + 1 && b >= 48 && b <= 57)
+        if (!is_ok) {
+            return .None
+        }
+        j += 1
+    }
+    .None
+}
+
+// Returns (all_skip_ranges, nested_comment_ranges) over byte offsets in src.
+// all_skip_ranges includes line comments, nested block comments, single-quoted strings, and dollar-quoted bodies.
+// nested_comment_ranges includes only nested /* /* */ */ block comments so tokens inside them can be filtered.
+priv fn sql_scan_skip_ranges(src: str) -> (Vec<(u64, u64)>, Vec<(u64, u64)>) {
+    let n = src.len()
+    let all_ranges: Vec<(u64, u64)> = []
+    let comment_ranges: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while (i < n) {
+        let b = src.byte(i)
+        // Line comment: -- ... \n
+        if (b == 45 && i + 1 < n && src.byte(i + 1) == 45) {
+            let start = i
+            i += 2
+            while (i < n && src.byte(i) != 10) {
+                i += 1
+            }
+            all_ranges.push((start, i))
+            continue
+        }
+        // Nested block comment: /* ... */
+        if (b == 47 && i + 1 < n && src.byte(i + 1) == 42) {
+            let start = i
+            i += 2
+            let depth: u64 = 1
+            while (i < n && depth > 0) {
+                let cb = src.byte(i)
+                if (cb == 47 && i + 1 < n && src.byte(i + 1) == 42) {
+                    depth += 1
+                    i += 2
+                } else if (cb == 42 && i + 1 < n && src.byte(i + 1) == 47) {
+                    depth -= 1
+                    i += 2
+                } else {
+                    i += 1
+                }
+            }
+            all_ranges.push((start, i))
+            comment_ranges.push((start, i))
+            continue
+        }
+        // Single-quoted string: '...' with '' escape
+        if (b == 39) {
+            let start = i
+            i += 1
+            while (i < n) {
+                if (src.byte(i) == 39) {
+                    if (i + 1 < n && src.byte(i + 1) == 39) {
+                        i += 2
+                        continue
+                    }
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            all_ranges.push((start, i))
+            continue
+        }
+        // Dollar-quoted body: $$...$$ or $tag$...$tag$
+        if (b == 36) {
+            if (sql_match_dollar_tag(src, i, n) is .Some(tag)) {
+                let start = i
+                let tlen = tag.len()
+                i += tlen
+                while (i + tlen <= n) {
+                    let matched = true
+                    for ti in 0..tlen {
+                        if (src.byte(i + ti) != tag.byte(ti)) {
+                            matched = false
+                            break
+                        }
+                    }
+                    if (matched) {
+                        i += tlen
+                        break
+                    }
+                    i += 1
+                }
+                all_ranges.push((start, i))
+                continue
+            }
+        }
+        i += 1
+    }
+    (all_ranges, comment_ranges)
+}
+
+priv fn sql_pos_in_ranges(ranges: [(u64, u64)], pos: u64, mut cursor: u64) -> bool {
+    let len = ranges.len()
+    while (cursor < len && ranges[cursor].1 <= pos) {
+        cursor += 1
+    }
+    cursor < len && ranges[cursor].0 <= pos && pos < ranges[cursor].1
+}
+
+priv fn sql_is_from_keyword_fn(src: str, tok: Token) -> bool {
+    tok.kind == .Ident && (
+        tok_is_ci(src, tok, "EXTRACT") ||
+        tok_is_ci(src, tok, "TRIM") ||
+        tok_is_ci(src, tok, "BTRIM") ||
+        tok_is_ci(src, tok, "LTRIM") ||
+        tok_is_ci(src, tok, "RTRIM") ||
+        tok_is_ci(src, tok, "SUBSTRING") ||
+        tok_is_ci(src, tok, "OVERLAY") ||
+        tok_is_ci(src, tok, "POSITION")
+    )
+}
+
+priv fn sql_is_from_list_terminator(src: str, tok: Token) -> bool {
+    if (tok.kind == .Semi || tok.kind == .RParen) {
+        return true
+    }
+    if (tok.kind != .Ident) {
+        return false
+    }
+    tok_is_ci(src, tok, "WHERE") ||
+    tok_is_ci(src, tok, "JOIN") ||
+    tok_is_ci(src, tok, "LEFT") ||
+    tok_is_ci(src, tok, "RIGHT") ||
+    tok_is_ci(src, tok, "INNER") ||
+    tok_is_ci(src, tok, "OUTER") ||
+    tok_is_ci(src, tok, "CROSS") ||
+    tok_is_ci(src, tok, "FULL") ||
+    tok_is_ci(src, tok, "NATURAL") ||
+    tok_is_ci(src, tok, "GROUP") ||
+    tok_is_ci(src, tok, "ORDER") ||
+    tok_is_ci(src, tok, "HAVING") ||
+    tok_is_ci(src, tok, "LIMIT") ||
+    tok_is_ci(src, tok, "OFFSET") ||
+    tok_is_ci(src, tok, "UNION") ||
+    tok_is_ci(src, tok, "INTERSECT") ||
+    tok_is_ci(src, tok, "EXCEPT") ||
+    tok_is_ci(src, tok, "SET") ||
+    tok_is_ci(src, tok, "VALUES") ||
+    tok_is_ci(src, tok, "ON") ||
+    tok_is_ci(src, tok, "USING") ||
+    tok_is_ci(src, tok, "FOR") ||
+    tok_is_ci(src, tok, "RETURNING") ||
+    tok_is_ci(src, tok, "WINDOW") ||
+    tok_is_ci(src, tok, "FETCH") ||
+    tok_is_ci(src, tok, "SELECT") ||
+    tok_is_ci(src, tok, "INSERT") ||
+    tok_is_ci(src, tok, "UPDATE") ||
+    tok_is_ci(src, tok, "DELETE")
+}
+
+priv fn push_sql_ref_checked(
+    mut refs: Vec<RefSite>,
+    cte_names: Set<str>,
+    name: str,
+    qualifier: str,
+    line: u64,
+    enclosing: str,
+) {
+    if (qualifier.is_empty() && cte_names.contains(sql_lower(name))) {
+        return
+    }
+    push_sql_ref(mut refs, name, qualifier, line, enclosing)
+}
+
+priv fn extract_sql_includes(src: str, skip_ranges: [(u64, u64)], mut imports: Vec<ImportEntry>) {
     let n = src.len()
     let i: u64 = 0
     let line_no: u64 = 1
+    let rcursor: u64 = 0
     while (i < n) {
         let p = i
         while (p < n && (src.byte(p) == 32 || src.byte(p) == 9 || src.byte(p) == 13)) {
             p += 1
         }
-        // Check for \i or \ir psql include meta-command
-        if (p + 2 < n && src.byte(p) == 92 && src.byte(p + 1) == 105) {
+        // Check for \i or \ir psql include meta-command outside comments/strings/dollar-quotes
+        if (p + 2 < n && src.byte(p) == 92 && src.byte(p + 1) == 105 && !sql_pos_in_ranges(skip_ranges, p, mut rcursor)) {
             let cmd_end = p + 2
             if (cmd_end < n && src.byte(cmd_end) == 114) {
                 cmd_end += 1
@@ -214,26 +411,151 @@ priv fn skip_sql_only_if_exists(src: str, toks: [Token], start_idx: u64) -> u64 
     p
 }
 
-pub fn extract_sql(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
+priv fn is_sql_tx_begin(src: str, toks: [Token], idx: u64) -> bool {
     let n = toks.len()
+    if (idx + 1 >= n) {
+        return true
+    }
+    let next = toks[idx + 1]
+    next.kind == .Semi ||
+    tok_is_ci(src, next, "TRANSACTION") ||
+    tok_is_ci(src, next, "WORK") ||
+    tok_is_ci(src, next, "ISOLATION") ||
+    tok_is_ci(src, next, "READ") ||
+    tok_is_ci(src, next, "IMMEDIATE") ||
+    tok_is_ci(src, next, "EXCLUSIVE") ||
+    tok_is_ci(src, next, "DEFERRED") ||
+    tok_is_ci(src, next, "DEFERRABLE") ||
+    tok_is_ci(src, next, "NOT")
+}
+
+pub fn extract_sql(src: str, raw_toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
     let defs: Vec<SymbolDef> = []
     let imports: Vec<ImportEntry> = []
     let refs: Vec<RefSite> = []
 
-    extract_sql_includes(src, mut imports)
+    let (skip_ranges, comment_ranges) = sql_scan_skip_ranges(src)
+    extract_sql_includes(src, skip_ranges, mut imports)
+
+    // Filter tokens that fall inside nested block comments (/* /* */ */)
+    let toks: Vec<Token> = Vec.with_capacity(raw_toks.len())
+    let ccursor: u64 = 0
+    for rt in raw_toks {
+        if (!sql_pos_in_ranges(comment_ranges, rt.start, mut ccursor)) {
+            toks.push(rt)
+        }
+    }
+    let n = toks.len()
 
     let i: u64 = 0
     let pending_ddl_on = false
+    let in_create_trigger = false
     let current_enclosing = ""
+    let cte_names: Set<str> = Set.new()
+    let from_fn_stack: Vec<bool> = []
+    let begin_depth: u64 = 0
+    let case_depth: u64 = 0
+    let skip_cursor: u64 = 0
 
     while (i < n) {
         let t = toks[i]
+        let in_skip = sql_pos_in_ranges(skip_ranges, t.start, mut skip_cursor)
 
-        if (t.kind == .Semi) {
-            pending_ddl_on = false
-            current_enclosing = ""
+        // Track PL/pgSQL BEGIN/END block depth, excluding dollar-quoted literals, transaction BEGIN, and IF/LOOP/CASE END
+        if (!in_skip) {
+            if (t.kind == .Ident && tok_is_ci(src, t, "BEGIN")) {
+                if (!is_sql_tx_begin(src, toks, i)) {
+                    begin_depth += 1
+                }
+            } else if (t.kind == .Ident && tok_is_ci(src, t, "CASE")) {
+                case_depth += 1
+            } else if (t.kind == .Ident && tok_is_ci(src, t, "END")) {
+                if (i + 1 < n && (tok_is_ci(src, toks[i + 1], "IF") || tok_is_ci(src, toks[i + 1], "LOOP"))) {
+                    // END IF / END LOOP do not close a BEGIN block
+                } else if (i + 1 < n && tok_is_ci(src, toks[i + 1], "CASE")) {
+                    if (case_depth > 0) {
+                        case_depth -= 1
+                    }
+                } else if (case_depth > 0) {
+                    case_depth -= 1
+                } else if (begin_depth > 0) {
+                    begin_depth -= 1
+                }
+            }
+        }
+
+        if (t.kind == .LParen) {
+            let is_from_fn = i > 0 && sql_is_from_keyword_fn(src, toks[i - 1])
+            from_fn_stack.push(is_from_fn)
             i += 1
             continue
+        }
+        if (t.kind == .RParen) {
+            let _ = from_fn_stack.pop() catch { NotFound => false }
+            i += 1
+            continue
+        }
+
+        if (t.kind == .Semi) {
+            if (!in_skip && begin_depth == 0) {
+                pending_ddl_on = false
+                in_create_trigger = false
+                current_enclosing = ""
+                cte_names = Set.new()
+            }
+            i += 1
+            continue
+        }
+
+        // WITH [RECURSIVE] cte [(cols)] AS [NOT] [MATERIALIZED] (...) [, ...]
+        if (tok_is_ci(src, t, "WITH") && i + 1 < n) {
+            let p = i + 1
+            if (p < n && tok_is_ci(src, toks[p], "RECURSIVE")) {
+                p += 1
+            }
+            let any_cte = false
+            while (p < n && is_sql_ident_tok(toks[p])) {
+                let cname = sql_tok_name(src, toks[p])
+                let q = p + 1
+                if (q < n && toks[q].kind == .LParen) {
+                    if (match_delim(toks, q, .LParen, .RParen) is .Some(cp)) {
+                        q = cp + 1
+                    } else {
+                        break
+                    }
+                }
+                if (q >= n || !tok_is_ci(src, toks[q], "AS")) {
+                    break
+                }
+                q += 1
+                if (q < n && tok_is_ci(src, toks[q], "NOT")) {
+                    q += 1
+                }
+                if (q < n && tok_is_ci(src, toks[q], "MATERIALIZED")) {
+                    q += 1
+                }
+                if (q >= n || toks[q].kind != .LParen) {
+                    break
+                }
+                if (match_delim(toks, q, .LParen, .RParen) is .Some(body_end)) {
+                    if (!cname.is_empty()) {
+                        let _ = cte_names.insert(sql_lower(cname))
+                        any_cte = true
+                    }
+                    p = body_end + 1
+                    if (p < n && toks[p].kind == .Comma) {
+                        p += 1
+                        continue
+                    }
+                    break
+                } else {
+                    break
+                }
+            }
+            if (any_cte) {
+                i += 1
+                continue
+            }
         }
 
         if (tok_is_ci(src, t, "CREATE")) {
@@ -246,7 +568,8 @@ pub fn extract_sql(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>
                 p += 1
             }
             if (p < n) {
-                let is_idx_or_trig = false
+                let is_idx = false
+                let is_trig = false
                 let is_fn_or_proc = false
                 let sk_opt: Option<SymbolKind> = if (tok_is_ci(src, toks[p], "MATERIALIZED") && p + 1 < n && tok_is_ci(src, toks[p + 1], "VIEW")) {
                     p += 1
@@ -256,10 +579,10 @@ pub fn extract_sql(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>
                 } else if (tok_is_ci(src, toks[p], "VIEW")) {
                     .Some(.View)
                 } else if (tok_is_ci(src, toks[p], "INDEX")) {
-                    is_idx_or_trig = true
+                    is_idx = true
                     .Some(.Index)
                 } else if (tok_is_ci(src, toks[p], "TRIGGER")) {
-                    is_idx_or_trig = true
+                    is_trig = true
                     .Some(.Trigger)
                 } else if (tok_is_ci(src, toks[p], "FUNCTION") || tok_is_ci(src, toks[p], "PROCEDURE")) {
                     is_fn_or_proc = true
@@ -273,7 +596,7 @@ pub fn extract_sql(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>
                 }
                 if (sk_opt is .Some(sk)) {
                     p += 1
-                    if (is_idx_or_trig && p < n && tok_is_ci(src, toks[p], "CONCURRENTLY")) {
+                    if ((is_idx || is_trig) && p < n && tok_is_ci(src, toks[p], "CONCURRENTLY")) {
                         p += 1
                     }
                     if (p + 2 < n && tok_is_ci(src, toks[p], "IF") && tok_is_ci(src, toks[p + 1], "NOT") && tok_is_ci(src, toks[p + 2], "EXISTS")) {
@@ -289,8 +612,69 @@ pub fn extract_sql(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>
                         }
                         let q = next_p
                         let end_line = start_line
-                        while (q < n && toks[q].kind != .Semi) {
-                            end_line = toks[q].line
+                        let scan_begin: u64 = 0
+                        let scan_case: u64 = 0
+                        let in_dq = false
+                        let dq_end: u64 = 0
+                        while (q < n) {
+                            let qt = toks[q]
+                            if (in_dq) {
+                                if (qt.start >= dq_end) {
+                                    in_dq = false
+                                } else {
+                                    end_line = qt.line
+                                    q += 1
+                                    continue
+                                }
+                            }
+                            if (src.byte(qt.start) == 36) {
+                                if (sql_match_dollar_tag(src, qt.start, src.len()) is .Some(tag)) {
+                                    let tlen = tag.len()
+                                    let search = qt.start + tlen
+                                    let slen = src.len()
+                                    while (search + tlen <= slen) {
+                                        let m = true
+                                        for ti in 0..tlen {
+                                            if (src.byte(search + ti) != tag.byte(ti)) {
+                                                m = false
+                                                break
+                                            }
+                                        }
+                                        if (m) {
+                                            dq_end = search + tlen
+                                            in_dq = true
+                                            break
+                                        }
+                                        search += 1
+                                    }
+                                    end_line = qt.line
+                                    q += 1
+                                    continue
+                                }
+                            }
+                            if (qt.kind == .Ident && tok_is_ci(src, qt, "BEGIN")) {
+                                if (!is_sql_tx_begin(src, toks, q)) {
+                                    scan_begin += 1
+                                }
+                            } else if (qt.kind == .Ident && tok_is_ci(src, qt, "CASE")) {
+                                scan_case += 1
+                            } else if (qt.kind == .Ident && tok_is_ci(src, qt, "END")) {
+                                if (q + 1 < n && (tok_is_ci(src, toks[q + 1], "IF") || tok_is_ci(src, toks[q + 1], "LOOP"))) {
+                                    // END IF / END LOOP do not close a BEGIN block
+                                } else if (q + 1 < n && tok_is_ci(src, toks[q + 1], "CASE")) {
+                                    if (scan_case > 0) {
+                                        scan_case -= 1
+                                    }
+                                } else if (scan_case > 0) {
+                                    scan_case -= 1
+                                } else if (scan_begin > 0) {
+                                    scan_begin -= 1
+                                }
+                            } else if (qt.kind == .Semi && scan_begin == 0) {
+                                end_line = qt.line
+                                break
+                            }
+                            end_line = qt.line
                             q += 1
                         }
                         defs.push(SymbolDef {
@@ -305,7 +689,8 @@ pub fn extract_sql(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>
                             param_count: param_count,
                         })
                         current_enclosing = name
-                        pending_ddl_on = is_idx_or_trig
+                        pending_ddl_on = is_idx || is_trig
+                        in_create_trigger = is_trig
                         i = next_p
                         continue
                     }
@@ -318,7 +703,7 @@ pub fn extract_sql(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>
             let p = skip_sql_only_if_exists(src, toks, i + 2)
             let (name, qual, next_p) = parse_sql_ident(src, toks, p)
             if (!name.is_empty() && next_p > p) {
-                push_sql_ref(mut refs, name, qual, toks[p].line, current_enclosing)
+                push_sql_ref_checked(mut refs, cte_names, name, qual, toks[p].line, current_enclosing)
                 i = next_p
                 continue
             }
@@ -329,23 +714,72 @@ pub fn extract_sql(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>
             let p = i + 1
             let (name, qual, next_p) = parse_sql_ident(src, toks, p)
             if (!name.is_empty() && next_p > p) {
-                push_sql_ref(mut refs, name, qual, toks[p].line, current_enclosing)
+                push_sql_ref_checked(mut refs, cte_names, name, qual, toks[p].line, current_enclosing)
                 i = next_p
                 continue
             }
         }
 
-        // FROM <name>
+        // FROM <name> [, <name> ...] (skip EXTRACT/TRIM/SUBSTRING(... FROM col))
         if (tok_is_ci(src, t, "FROM")) {
-            let p = i + 1
-            if (p < n && tok_is_ci(src, toks[p], "ONLY")) {
-                p += 1
-            }
-            if (p < n && toks[p].kind != .LParen) {
-                let (name, qual, next_p) = parse_sql_ident(src, toks, p)
-                if (!name.is_empty() && next_p > p) {
-                    push_sql_ref(mut refs, name, qual, toks[p].line, current_enclosing)
-                    i = next_p
+            let in_from_fn = !from_fn_stack.is_empty() && from_fn_stack[from_fn_stack.len() - 1]
+            if (!in_from_fn) {
+                let p = i + 1
+                let parsed_any = false
+                while (p < n) {
+                    if (tok_is_ci(src, toks[p], "ONLY")) {
+                        p += 1
+                    }
+                    if (p < n && toks[p].kind != .LParen && !sql_is_from_list_terminator(src, toks[p])) {
+                        let (name, qual, next_p) = parse_sql_ident(src, toks, p)
+                        if (!name.is_empty() && next_p > p) {
+                            push_sql_ref_checked(mut refs, cte_names, name, qual, toks[p].line, current_enclosing)
+                            parsed_any = true
+                            p = next_p
+                            // Skip table-valued function argument list: `generate_series(1, 10)`
+                            if (p < n && toks[p].kind == .LParen) {
+                                if (match_delim(toks, p, .LParen, .RParen) is .Some(cp)) {
+                                    p = cp + 1
+                                }
+                            }
+                            // Skip optional table alias: [AS] <alias>
+                            if (p < n && tok_is_ci(src, toks[p], "AS")) {
+                                p += 1
+                                if (p < n && is_sql_ident_tok(toks[p])) {
+                                    p += 1
+                                }
+                            } else if (p < n && is_sql_ident_tok(toks[p]) && !sql_is_from_list_terminator(src, toks[p])) {
+                                p += 1
+                            }
+                            if (p < n && toks[p].kind == .Comma) {
+                                p += 1
+                                continue
+                            }
+                            break
+                        }
+                    }
+                    // If a comma follows a subquery `(SELECT ...) alias, other_table`, skip to the comma
+                    if (p < n && toks[p].kind == .LParen) {
+                        if (match_delim(toks, p, .LParen, .RParen) is .Some(cp)) {
+                            let after_p = cp + 1
+                            if (after_p < n && tok_is_ci(src, toks[after_p], "AS")) {
+                                after_p += 1
+                                if (after_p < n && is_sql_ident_tok(toks[after_p])) {
+                                    after_p += 1
+                                }
+                            } else if (after_p < n && is_sql_ident_tok(toks[after_p]) && !sql_is_from_list_terminator(src, toks[after_p])) {
+                                after_p += 1
+                            }
+                            if (after_p < n && toks[after_p].kind == .Comma) {
+                                p = after_p + 1
+                                continue
+                            }
+                        }
+                    }
+                    break
+                }
+                if (parsed_any) {
+                    i += 1
                     continue
                 }
             }
@@ -360,7 +794,7 @@ pub fn extract_sql(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>
             if (p < n && toks[p].kind != .LParen) {
                 let (name, qual, next_p) = parse_sql_ident(src, toks, p)
                 if (!name.is_empty() && next_p > p) {
-                    push_sql_ref(mut refs, name, qual, toks[p].line, current_enclosing)
+                    push_sql_ref_checked(mut refs, cte_names, name, qual, toks[p].line, current_enclosing)
                     i = next_p
                     continue
                 }
@@ -372,16 +806,16 @@ pub fn extract_sql(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>
             let p = i + 2
             let (name, qual, next_p) = parse_sql_ident(src, toks, p)
             if (!name.is_empty() && next_p > p) {
-                push_sql_ref(mut refs, name, qual, toks[p].line, current_enclosing)
+                push_sql_ref_checked(mut refs, cte_names, name, qual, toks[p].line, current_enclosing)
                 i = next_p
                 continue
             }
         }
 
-        // UPDATE <name> (skip ON UPDATE, DO UPDATE, FOR UPDATE)
+        // UPDATE <name> (skip ON UPDATE, DO UPDATE, FOR UPDATE, and CREATE TRIGGER ... UPDATE ON <table>)
         if (tok_is_ci(src, t, "UPDATE")) {
-            let skip_upd = false
-            if (i > 0) {
+            let skip_upd = in_create_trigger && pending_ddl_on
+            if (!skip_upd && i > 0) {
                 let prev = toks[i - 1]
                 if (tok_is_ci(src, prev, "ON") || tok_is_ci(src, prev, "DO") || tok_is_ci(src, prev, "FOR")) {
                     skip_upd = true
@@ -394,10 +828,22 @@ pub fn extract_sql(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>
                 }
                 let (name, qual, next_p) = parse_sql_ident(src, toks, p)
                 if (!name.is_empty() && next_p > p) {
-                    push_sql_ref(mut refs, name, qual, toks[p].line, current_enclosing)
+                    push_sql_ref_checked(mut refs, cte_names, name, qual, toks[p].line, current_enclosing)
                     i = next_p
                     continue
                 }
+            }
+        }
+
+        // EXECUTE FUNCTION|PROCEDURE <name>
+        if (tok_is_ci(src, t, "EXECUTE") && i + 1 < n &&
+            (tok_is_ci(src, toks[i + 1], "FUNCTION") || tok_is_ci(src, toks[i + 1], "PROCEDURE"))) {
+            let p = i + 2
+            let (name, qual, next_p) = parse_sql_ident(src, toks, p)
+            if (!name.is_empty() && next_p > p) {
+                push_sql_ref_checked(mut refs, cte_names, name, qual, toks[p].line, current_enclosing)
+                i = next_p
+                continue
             }
         }
 
@@ -412,7 +858,7 @@ pub fn extract_sql(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>
             }
             let (name, qual, next_p) = parse_sql_ident(src, toks, p)
             if (!name.is_empty() && next_p > p) {
-                push_sql_ref(mut refs, name, qual, toks[p].line, current_enclosing)
+                push_sql_ref_checked(mut refs, cte_names, name, qual, toks[p].line, current_enclosing)
                 i = next_p
                 continue
             }
@@ -426,7 +872,7 @@ pub fn extract_sql(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>
             }
             let (name, qual, next_p) = parse_sql_ident(src, toks, p)
             if (!name.is_empty() && next_p > p) {
-                push_sql_ref(mut refs, name, qual, toks[p].line, current_enclosing)
+                push_sql_ref_checked(mut refs, cte_names, name, qual, toks[p].line, current_enclosing)
                 pending_ddl_on = false
                 i = next_p
                 continue

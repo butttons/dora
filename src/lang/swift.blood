@@ -18,6 +18,79 @@ priv fn swift_complexity(src: str, toks: [Token], start_idx: u64, end_idx: u64) 
     c
 }
 
+priv fn swift_is_decl_start_kw(src: str, tok: Token) -> bool {
+    tok.kind == .Ident && (
+        tok_is(src, tok, "func") ||
+        tok_is(src, tok, "var") ||
+        tok_is(src, tok, "let") ||
+        tok_is(src, tok, "init") ||
+        tok_is(src, tok, "deinit") ||
+        tok_is(src, tok, "subscript") ||
+        tok_is(src, tok, "associatedtype") ||
+        tok_is(src, tok, "typealias") ||
+        tok_is(src, tok, "struct") ||
+        tok_is(src, tok, "class") ||
+        tok_is(src, tok, "enum") ||
+        tok_is(src, tok, "protocol") ||
+        tok_is(src, tok, "extension") ||
+        tok_is(src, tok, "actor") ||
+        tok_is(src, tok, "static") ||
+        tok_is(src, tok, "public") ||
+        tok_is(src, tok, "private") ||
+        tok_is(src, tok, "internal") ||
+        tok_is(src, tok, "fileprivate") ||
+        tok_is(src, tok, "open") ||
+        tok_is(src, tok, "mutating") ||
+        tok_is(src, tok, "nonmutating") ||
+        tok_is(src, tok, "override") ||
+        tok_is(src, tok, "convenience") ||
+        tok_is(src, tok, "required")
+    )
+}
+
+priv fn swift_is_upper_ident(src: str, tok: Token) -> bool {
+    if (tok.kind != .Ident || tok.end <= tok.start) {
+        return false
+    }
+    let b = src.byte(tok.start)
+    b >= 65 && b <= 90
+}
+
+priv fn swift_is_stdlib_type(src: str, tok: Token) -> bool {
+    tok_is(src, tok, "Self") ||
+    tok_is(src, tok, "Any") ||
+    tok_is(src, tok, "AnyObject") ||
+    tok_is(src, tok, "Void") ||
+    tok_is(src, tok, "Never") ||
+    tok_is(src, tok, "Bool") ||
+    tok_is(src, tok, "Int") ||
+    tok_is(src, tok, "UInt") ||
+    tok_is(src, tok, "Int8") ||
+    tok_is(src, tok, "Int16") ||
+    tok_is(src, tok, "Int32") ||
+    tok_is(src, tok, "Int64") ||
+    tok_is(src, tok, "UInt8") ||
+    tok_is(src, tok, "UInt16") ||
+    tok_is(src, tok, "UInt32") ||
+    tok_is(src, tok, "UInt64") ||
+    tok_is(src, tok, "Float") ||
+    tok_is(src, tok, "Double") ||
+    tok_is(src, tok, "String") ||
+    tok_is(src, tok, "Character") ||
+    tok_is(src, tok, "Array") ||
+    tok_is(src, tok, "Dictionary") ||
+    tok_is(src, tok, "Set") ||
+    tok_is(src, tok, "Optional") ||
+    tok_is(src, tok, "Result") ||
+    tok_is(src, tok, "Error") ||
+    tok_is(src, tok, "Codable") ||
+    tok_is(src, tok, "Equatable") ||
+    tok_is(src, tok, "Hashable") ||
+    tok_is(src, tok, "Comparable") ||
+    tok_is(src, tok, "Identifiable") ||
+    tok_is(src, tok, "Sendable")
+}
+
 priv fn swift_is_import_kind(src: str, tok: Token) -> bool {
     tok.kind == .Ident && (
         tok_is(src, tok, "typealias") ||
@@ -136,13 +209,28 @@ pub fn extract_swift(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
         if (t.kind == .Ident && tok_is(src, t, "func") && i + 1 < n && toks[i + 1].kind == .Ident) {
             let name = tok_text(src, toks[i + 1])
             let pcount: u64 = 0
+            let got_params = false
             let k = i + 2
+            if (k < n && toks[k].kind == .LAngle) {
+                k = (match_delim(toks, k, .LAngle, .RAngle) ?? k) + 1
+            }
+            let sig_line = t.line
             while (k < n && toks[k].kind != .LBrace && toks[k].kind != .RBrace && toks[k].kind != .Semi && toks[k].line <= t.line + 40) {
+                if (toks[k].line > sig_line && got_params && swift_is_decl_start_kw(src, toks[k])) {
+                    break
+                }
                 if (toks[k].kind == .LParen) {
                     let close_p = match_delim(toks, k, .LParen, .RParen) ?? k
-                    pcount = count_params(toks, k, close_p)
+                    if (!got_params) {
+                        pcount = count_params(toks, k, close_p)
+                        got_params = true
+                    }
+                    sig_line = toks[close_p].line
                     k = close_p + 1
                 } else {
+                    if (toks[k].kind == .Ident && (tok_is(src, toks[k], "async") || tok_is(src, toks[k], "throws") || tok_is(src, toks[k], "rethrows"))) {
+                        sig_line = toks[k].line
+                    }
                     k += 1
                 }
             }
@@ -169,6 +257,10 @@ pub fn extract_swift(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
         }
 
         if (t.kind == .Ident && i + 1 < n && toks[i + 1].kind == .Ident) {
+            if (tok_is(src, t, "class") && (tok_is(src, toks[i + 1], "func") || tok_is(src, toks[i + 1], "var") || tok_is(src, toks[i + 1], "subscript"))) {
+                i += 1
+                continue
+            }
             let kind_opt: Option<SymbolKind> = if (tok_is(src, t, "class")) { .Some(.Class) }
                 else if (tok_is(src, t, "struct")) { .Some(.Struct) }
                 else if (tok_is(src, t, "enum")) { .Some(.Enum) }
@@ -204,7 +296,11 @@ pub fn extract_swift(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
                     complexity: 1,
                     param_count: 0,
                 })
-                i += 2
+                if (kind == .Extension) {
+                    i += 1
+                } else {
+                    i += 2
+                }
                 continue
             }
         }
@@ -212,6 +308,22 @@ pub fn extract_swift(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
         if (t.kind == .Ident && i + 1 < n && toks[i + 1].kind == .LParen) {
             if (!tok_is(src, t, "if") && !tok_is(src, t, "for") && !tok_is(src, t, "while") &&
                 !tok_is(src, t, "switch") && !tok_is(src, t, "guard") && !tok_is(src, t, "return")) {
+                let qual = if (i >= 2 && toks[i - 1].kind == .Dot && toks[i - 2].kind == .Ident) { tok_text(src, toks[i - 2]) } else { "" }
+                refs.push(RefSite {
+                    name: tok_text(src, t),
+                    qualifier: qual,
+                    line: t.line,
+                    enclosing: cur_enclosing,
+                })
+            }
+        } else if (swift_is_upper_ident(src, t) && !swift_is_stdlib_type(src, t)) {
+            let skip_type_ref = false
+            if (i > 0 && toks[i - 1].kind == .Ident) {
+                if (tok_is(src, toks[i - 1], "typealias") || tok_is(src, toks[i - 1], "associatedtype")) {
+                    skip_type_ref = true
+                }
+            }
+            if (!skip_type_ref) {
                 let qual = if (i >= 2 && toks[i - 1].kind == .Dot && toks[i - 2].kind == .Ident) { tok_text(src, toks[i - 2]) } else { "" }
                 refs.push(RefSite {
                     name: tok_text(src, t),

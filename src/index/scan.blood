@@ -19,6 +19,7 @@ priv fn is_manifest_name(rel: str) -> bool {
     base == "go.mod" ||
     base == "pyproject.toml" ||
     base == "package.blood" ||
+    base == "workspace.blood" ||
     base == "Package.swift" ||
     base == "settings.gradle" ||
     base == "settings.gradle.kts" ||
@@ -81,7 +82,7 @@ priv fn cmp_str(a: str, b: str) -> Ordering {
 }
 
 pub fn load_or_refresh(root: str, no_cache: bool) -> ScanSummary needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks } {
-    let opts = walk.Options.new([root.clone()])
+    let opts = walk.Options.new([std.path.OsPath.from_str(root)])
     let w = walk.Walk.new(opts)
     let discovered: Vec<DiscoveredFile> = []
     let manifest_entries: Vec<str> = []
@@ -91,27 +92,29 @@ pub fn load_or_refresh(root: str, no_cache: bool) -> ScanSummary needs { std.sys
                 if (entry.kind != .File) {
                     continue
                 }
-                if (should_skip_rel(entry.rel)) {
+                let path = entry.path.to_str() catch { std.Malformed { .. } => { continue } }
+                let rel = entry.rel.to_str() catch { std.Malformed { .. } => { continue } }
+                if (should_skip_rel(rel)) {
                     continue
                 }
-                if (is_manifest_name(entry.rel)) {
-                    let st = std.sys.Fs.stat(entry.path) catch {
+                if (is_manifest_name(rel)) {
+                    let st = std.sys.Fs.stat(path) catch {
                         std.sys.IoError { .. } => { continue },
                     }
                     let mtime_ns: u64 = if (st.modified.ns < 0) { 0 } else { st.modified.ns.to_u64() }
-                    manifest_entries.push("${entry.rel}:${mtime_ns}:${st.len}")
+                    manifest_entries.push("${rel}:${mtime_ns}:${st.len}")
                     continue
                 }
-                if (detect_lang(entry.rel) == .Unknown) {
+                if (detect_lang(rel) == .Unknown && !is_c_path(rel)) {
                     continue
                 }
-                let st = std.sys.Fs.stat(entry.path) catch {
+                let st = std.sys.Fs.stat(path) catch {
                     std.sys.IoError { .. } => { continue },
                 }
                 let mtime_ns: u64 = if (st.modified.ns < 0) { 0 } else { st.modified.ns.to_u64() }
                 discovered.push(DiscoveredFile {
-                    abs_path: entry.path,
-                    rel_path: entry.rel,
+                    abs_path: path,
+                    rel_path: rel,
                     mtime_ns: mtime_ns,
                     size: st.len,
                 })

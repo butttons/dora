@@ -1,0 +1,678 @@
+namespace dora
+
+test "blood service layer effect and modifier chain extraction" {
+    let src = """
+namespace demo.svc
+pub service Transport {
+    fn send(self, payload: str) -> u64
+    fn close(self)
+}
+pub extern service NativeBridge {
+    fn hash_bytes(ptr: u64, len: u64) -> u64 = "demo_hash_bytes"
+    fn verify_tag(a: u64, b: u64) -> bool = "demo_verify_tag"
+}
+pub shareable service StoreListener default StoreListener.Silent {
+    fn on_write(self, key: str)
+}
+pub effect Clock {
+    fn now_ms() -> u64
+}
+pub layer Transport.Live(host: str): Transport {
+    fn send(self, payload: str) -> u64 {
+        if (payload.is_empty()) { return 0 }
+        1
+    }
+    fn close(self) {}
+}
+pub fn after_all() -> u64 {
+    42
+}
+"""
+    let facts = extract_file("svc.blood", src, 0)
+    assert(has_def(facts.defs, "Transport", .Trait))
+    assert(has_def(facts.defs, "NativeBridge", .Trait))
+    assert(has_def(facts.defs, "StoreListener", .Trait))
+    assert(has_def(facts.defs, "Clock", .Trait))
+    assert(has_def(facts.defs, "Transport.Live", .Impl))
+    assert(has_def(facts.defs, "after_all", .Function))
+
+    // Nested methods must be .Method with proper enclosing, not flattened top-level .Function
+    let found_send_in_transport = false
+    let found_send_in_layer = false
+    let found_hash = false
+    let found_verify = false
+    let found_on_write = false
+    let found_now_ms = false
+    for d in facts.defs {
+        if (d.name == "send" && d.enclosing == "Transport") {
+            assert(d.kind == .Method)
+            assert(d.end_line == 3)
+            assert(d.complexity == 1)
+            found_send_in_transport = true
+        }
+        if (d.name == "send" && d.enclosing == "Transport.Live") {
+            assert(d.kind == .Method)
+            assert(d.complexity == 2)
+            found_send_in_layer = true
+        }
+        if (d.name == "hash_bytes") {
+            assert(d.kind == .Method)
+            assert(d.enclosing == "NativeBridge")
+            assert(d.end_line == 7)
+            assert(d.complexity == 1)
+            found_hash = true
+        }
+        if (d.name == "verify_tag") {
+            assert(d.kind == .Method)
+            assert(d.enclosing == "NativeBridge")
+            assert(d.end_line == 8)
+            assert(d.complexity == 1)
+            found_verify = true
+        }
+        if (d.name == "on_write") {
+            assert(d.kind == .Method)
+            assert(d.enclosing == "StoreListener")
+            found_on_write = true
+        }
+        if (d.name == "now_ms") {
+            assert(d.kind == .Method)
+            assert(d.enclosing == "Clock")
+            found_now_ms = true
+        }
+        // Negative: none of the trait/service/layer/effect methods may be flattened to top level
+        if (d.name == "send" || d.name == "close" || d.name == "hash_bytes" || d.name == "verify_tag" || d.name == "on_write" || d.name == "now_ms") {
+            assert(!d.enclosing.is_empty())
+            assert(d.kind == .Method)
+        }
+    }
+    assert(found_send_in_transport)
+    assert(found_send_in_layer)
+    assert(found_hash)
+    assert(found_verify)
+    assert(found_on_write)
+    assert(found_now_ms)
+}
+
+test "blood dotted methods bodyless trait fn and const type span bounds" {
+    let src = """
+namespace demo.dag
+pub const MAX_NODES: u64 = 64
+pub fn first_fn() -> u64 {
+    if (true) { 1 } else { 2 }
+}
+pub type NodeId = u64
+pub trait Runner {
+    fn go(self)
+}
+pub fn Compiler.compile(self, x: u64) -> u64 {
+    x + 1
+}
+pub fn Compiler.next_id(self) -> u64 {
+    1
+}
+"""
+    let facts = extract_file("dag.blood", src, 0)
+
+    // const/type must not walk into the next function's body
+    let .Some(c) = find_def(facts.defs, "MAX_NODES") else { assert(false); return }
+    assert(c.kind == .Const)
+    assert(c.start_line == 2)
+    assert(c.end_line == 2)
+
+    let .Some(t) = find_def(facts.defs, "NodeId") else { assert(false); return }
+    assert(t.kind == .TypeAlias)
+    assert(t.start_line == 6)
+    assert(t.end_line == 6)
+
+    // Bodyless trait method must not swallow subsequent functions
+    let .Some(go_def) = find_def(facts.defs, "go") else { assert(false); return }
+    assert(go_def.kind == .Method)
+    assert(go_def.enclosing == "Runner")
+    assert(go_def.end_line == 8)
+    assert(go_def.complexity == 1)
+
+    // Dotted method definitions must use member name and owner enclosing, with zero duplicates or self-refs
+    let compiler_fn_count: u64 = 0
+    for d in facts.defs {
+        if (d.name == "Compiler") {
+            compiler_fn_count += 1
+        }
+    }
+    assert(compiler_fn_count == 0)
+
+    let .Some(comp_m) = find_def(facts.defs, "compile") else { assert(false); return }
+    assert(comp_m.kind == .Method)
+    assert(comp_m.enclosing == "Compiler")
+    assert(comp_m.exported)
+    assert(comp_m.param_count == 2)
+
+    let .Some(next_m) = find_def(facts.defs, "next_id") else { assert(false); return }
+    assert(next_m.kind == .Method)
+    assert(next_m.enclosing == "Compiler")
+    assert(next_m.exported)
+
+    // Declaration of Compiler.compile must not be emitted as a self-reference
+    assert(!has_ref(facts.refs, "compile"))
+    assert(!has_ref(facts.refs, "next_id"))
+}
+
+test "blood generic calls qualified type refs and grouped star alias imports" {
+    let src = """
+namespace demo.app
+use pkg_alpha.*
+use pkg_beta.{Alpha, Beta as B}
+use pkg_gamma.mod as m
+pub fn run(raw: str, resp: net_pkg.HttpResponse) -> u64 {
+    let _ = parse<u64>(raw)
+    let _ = Vec.filled<u64>(8)
+    let _ = std.num.min<f32>(1.0, 2.0)
+    let _ = net_pkg.hmac_sha256(raw)
+    resp.status
+}
+"""
+    let facts = extract_file("app.blood", src, 0)
+
+    // Imports
+    let found_alpha = false
+    let found_beta = false
+    let found_gamma = false
+    for im in facts.imports {
+        if (im.specifier == "pkg_alpha") {
+            assert(im.is_star)
+            found_alpha = true
+        } else if (im.specifier == "pkg_beta") {
+            assert(!im.is_star)
+            assert(im.names.len() == 2)
+            assert(im.names[0] == "Alpha")
+            assert(im.names[1] == "Beta")
+            found_beta = true
+        } else if (im.specifier == "pkg_gamma.mod") {
+            assert(!im.is_star)
+            found_gamma = true
+        }
+    }
+    assert(found_alpha)
+    assert(found_beta)
+    assert(found_gamma)
+
+    // Negative: imported names inside `{...}` must not leak as body refs
+    assert(!has_ref(facts.refs, "Alpha"))
+    assert(!has_ref(facts.refs, "Beta"))
+    assert(!has_ref(facts.refs, "B"))
+
+    // Generic calls
+    assert(has_ref(facts.refs, "parse"))
+    assert(has_ref(facts.refs, "filled"))
+    assert(has_ref(facts.refs, "min"))
+
+    // Qualified call and qualified uppercase type ref
+    let found_q_fn = false
+    let found_q_type = false
+    for rf in facts.refs {
+        if (rf.name == "hmac_sha256" && rf.qualifier == "net_pkg") {
+            found_q_fn = true
+        }
+        if (rf.name == "HttpResponse" && rf.qualifier == "net_pkg") {
+            found_q_type = true
+        }
+    }
+    assert(found_q_fn)
+    assert(found_q_type)
+}
+
+test "blood workspace resolution cross-package qualified refs and unresolved internal" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-blood-ws-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+
+        ensure_write("$root/workspace.blood", """
+Workspace {
+    members: [
+        "net_pkg",
+        "pkgs/*",
+    ]
+}
+""")?
+        ensure_write("$root/net_pkg/package.blood", """
+Package {
+    name: "net_pkg"
+    version: "0.1.0"
+    ffi: Ffi {
+        common: Link {
+            c_sources: ["shim.c"]
+        }
+    }
+}
+""")?
+        ensure_write("$root/pkgs/store_pkg/package.blood", """
+Package {
+    name: "store_pkg"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "net_pkg", source: .Blood }
+    ]
+}
+""")?
+
+        let net_src = "pub struct HttpResponse { pub status: u64 }\npub fn hmac_sha256(s: str) -> u64 { s.len() }\n"
+        let store_src = "import std.sys.Fs\nuse store_pkg.missing\nuse ./also_missing\npub fn fetch(r: net_pkg.HttpResponse) -> u64 {\n    net_pkg.hmac_sha256(\"k\") + r.status\n}\n"
+        ensure_write("$root/net_pkg/ffi.blood", net_src)?
+        ensure_write("$root/pkgs/store_pkg/store.blood", store_src)?
+
+        let files: Vec<FileFacts> = [
+            extract_file("net_pkg/ffi.blood", net_src, 0),
+            extract_file("pkgs/store_pkg/store.blood", store_src, 0),
+        ]
+        let resolved = resolve_project(root, files)
+
+        // Both workspace member packages discovered (including glob)
+        assert(resolved.workspace_packages.len() == 2)
+
+        // std.sys.Fs is External; store_pkg.missing and ./also_missing are UnresolvedInternal
+        assert(resolved.external_count == 1)
+        assert(resolved.unresolved_internal.len() == 2)
+
+        // Cross-package qualified ref edge emitted from store.blood -> ffi.blood
+        let found_cross_edge = false
+        for e in resolved.edges {
+            if (e.from_idx == 1 && e.to_idx == 0) {
+                let has_hmac = false
+                let has_resp = false
+                for nm in e.names {
+                    if (nm == "hmac_sha256") { has_hmac = true }
+                    if (nm == "HttpResponse") { has_resp = true }
+                }
+                if (has_hmac && has_resp) {
+                    found_cross_edge = true
+                }
+            }
+        }
+        assert(found_cross_edge)
+    }
+}
+
+test "c shim extraction via registry extract_file" {
+    let c_src = """
+#include "shim.h"
+#include <stdint.h>
+#define SHIM_VERSION 3
+typedef struct {
+    int fd;
+} ShimCtx;
+static int helper_add(int a, int b) {
+    if (a < 0) { return b; }
+    return a + b;
+}
+int demo_hash_bytes(const char *buf, int len) {
+    return helper_add(len, SHIM_VERSION);
+}
+"""
+    let h_src = """
+#pragma once
+int demo_hash_bytes(const char *buf, int len);
+"""
+    let c_facts = extract_file("shim.c", c_src, 0)
+    let h_facts = extract_file("shim.h", h_src, 0)
+
+    assert(has_import(c_facts.imports, "shim.h"))
+    assert(!has_import(c_facts.imports, "stdint.h"))
+    assert(has_def(c_facts.defs, "SHIM_VERSION", .Const))
+    assert(has_def(c_facts.defs, "ShimCtx", .Struct))
+    assert(has_def(c_facts.defs, "helper_add", .Function))
+    assert(has_def(c_facts.defs, "demo_hash_bytes", .Function))
+
+    let .Some(hadd) = find_def(c_facts.defs, "helper_add") else { assert(false); return }
+    assert(!hadd.exported)
+    assert(hadd.param_count == 2)
+    assert(hadd.complexity == 2)
+
+    let .Some(dh) = find_def(c_facts.defs, "demo_hash_bytes") else { assert(false); return }
+    assert(dh.exported)
+    assert(dh.param_count == 2)
+
+    assert(has_ref(c_facts.refs, "helper_add"))
+    // Negative: C keywords must never become refs or defs
+    assert(!has_ref(c_facts.refs, "if"))
+    assert(!has_def(c_facts.defs, "if", .Function))
+
+    // Header prototype
+    let .Some(proto) = find_def(h_facts.defs, "demo_hash_bytes") else { assert(false); return }
+    assert(proto.kind == .Function)
+    assert(proto.exported)
+    assert(proto.param_count == 2)
+
+    // First-class .C Lang variant and macro ref
+    assert(c_facts.lang == .C)
+    assert(h_facts.lang == .C)
+    assert(lang_name(c_facts.lang) == "c")
+    assert(lang_name(h_facts.lang) == "c")
+    assert(has_ref(c_facts.refs, "SHIM_VERSION"))
+}
+
+test "c typedef function pointer extracts alias name not param type" {
+    let src = """
+typedef void (*cb)(int);
+typedef int (*cmp_fn)(const void *, const void *);
+"""
+    let facts = extract_file("cb.h", src, 0)
+    assert(facts.lang == .C)
+    assert(has_def(facts.defs, "cb", .TypeAlias))
+    assert(has_def(facts.defs, "cmp_fn", .TypeAlias))
+    assert(!has_def(facts.defs, "int", .TypeAlias))
+    assert(!has_def(facts.defs, "void", .TypeAlias))
+}
+
+test "blood layer needs header keeps method scope and emits header type refs" {
+    let src = """
+namespace demo.srv
+pub service StoreListener default StoreListener.Silent {
+    fn on_write(self, key: str)
+}
+pub layer Server.Live(cfg: Config) needs { Clock, Db } fails { IoError } {
+    fn serve(self) -> u64 {
+        1
+    }
+}
+"""
+    let facts = extract_file("srv.blood", src, 0)
+    let .Some(serve_m) = find_def(facts.defs, "serve") else { assert(false); return }
+    assert(serve_m.kind == .Method)
+    assert(serve_m.enclosing == "Server.Live")
+    let .Some(on_write_m) = find_def(facts.defs, "on_write") else { assert(false); return }
+    assert(on_write_m.kind == .Method)
+    assert(on_write_m.enclosing == "StoreListener")
+    // Header type/service refs emitted; self-refs skipped
+    assert(has_ref(facts.refs, "Config"))
+    assert(has_ref(facts.refs, "Clock"))
+    assert(has_ref(facts.refs, "Db"))
+    assert(!has_ref(facts.refs, "Silent"))
+    assert(!has_ref(facts.refs, "StoreListener"))
+    assert(!has_ref(facts.refs, "Server"))
+    assert(!has_ref(facts.refs, "Live"))
+}
+
+test "blood full dotted qualifier chain resolves namespace edges" {
+    let def_src = """
+namespace demo.app
+pub struct HttpResponse {
+    pub status: u64,
+}
+"""
+    let use_src = """
+namespace demo.client
+pub fn handle(r: demo.app.HttpResponse) -> u64 {
+    r.status
+}
+"""
+    let def_f = extract_file("app/resp.blood", def_src, 0)
+    let use_f = extract_file("client/main.blood", use_src, 0)
+
+    let found_full_qual = false
+    for rf in use_f.refs {
+        if (rf.name == "HttpResponse" && rf.qualifier == "demo.app") {
+            found_full_qual = true
+        }
+    }
+    assert(found_full_qual)
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-blood-qual-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+
+        let resolved = resolve_project(root, [def_f, use_f])
+        let found_edge = false
+        for e in resolved.edges {
+            if (e.from_idx == 1 && e.to_idx == 0 && e.specifier == "qual:demo.app") {
+                for nm in e.names {
+                    if (nm == "HttpResponse") {
+                        found_edge = true
+                    }
+                }
+            }
+        }
+        assert(found_edge)
+    }
+}
+
+test "blood workspace glob expands trailing segments after wildcard" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-blood-glob-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+
+        ensure_write("$root/workspace.blood", """
+Workspace {
+    members: [
+        "packages/*/services",
+    ]
+}
+""")?
+        ensure_write("$root/packages/alpha/services/package.blood", """
+Package {
+    name: "alpha_svc"
+    version: "0.1.0"
+}
+""")?
+        ensure_write("$root/packages/alpha/services/src/lib.blood", "pub fn ping() -> u64 { 1 }\n")?
+
+        let files: Vec<FileFacts> = [
+            extract_file("packages/alpha/services/src/lib.blood", "pub fn ping() -> u64 { 1 }\n", 0),
+        ]
+        let resolved = resolve_project(root, files)
+        assert(resolved.workspace_packages.len() == 1)
+        assert(resolved.workspace_packages[0] == "alpha_svc")
+    }
+}
+
+test "ref_is_exact matches dotted python blood and ts qualifiers" {
+    let py_mod = extract_file("pkg/mod.py", "def py_foo():\n    return 1\n", 0)
+    let py_use = extract_file("main.py", "import pkg.mod\n\ndef run():\n    return pkg.mod.py_foo() + mod.py_foo()\n", 1)
+    let bl_def = extract_file("app/resp.blood", "namespace demo.app\npub struct HttpResponse { pub status: u64 }\npub fn app_neg() -> u64 { 1 }\n", 2)
+    let bl_use = extract_file("client/main.blood", "namespace demo.client\npub fn handle(r: demo.app.HttpResponse) -> u64 { app.app_neg() + demo.app_neg() + r.status }\n", 3)
+    let ts_def = extract_file("utils.ts", "export function ts_bar() { return 1 }\nexport function ts_neg() { return 2 }\n", 4)
+    let ts_use = extract_file("index.ts", "import * as utils from \"./utils.ts\"\nexport const v = utils.ts_bar() + ts.ts_neg()\n", 5)
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-exact-qual-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        let files: Vec<FileFacts> = [py_mod, py_use, bl_def, bl_use, ts_def, ts_use]
+        let resolved = resolve_project(root, files)
+        resolved.edges.push(ResolvedEdge { from_idx: 5, to_idx: 4, specifier: "utils.ts", names: [], is_reexport: false, is_star: false, is_mod_decl: false, line: 1 })
+        let scan = ScanSummary { files: files, total_files: 6, cached: 0, reparsed: 6, cache_path: "", cache_hit: false, manifest_sig: "", is_dirty: false }
+        let g = build_code_graph(root, move scan, move resolved)
+        let py_refs = find_refs(g, "py_foo")
+        assert(py_refs.len() == 2 && py_refs[0].is_exact && py_refs[1].is_exact)
+        let bl_refs = find_refs(g, "HttpResponse")
+        assert(bl_refs.len() == 1 && bl_refs[0].is_exact)
+        let bl_neg = find_refs(g, "app_neg")
+        assert(bl_neg.len() == 2 && bl_neg[0].qualifier == "app" && bl_neg[1].qualifier == "demo" && !bl_neg[0].is_exact && !bl_neg[1].is_exact)
+        let ts_refs = find_refs(g, "ts_bar")
+        assert(ts_refs.len() == 1 && ts_refs[0].is_exact)
+        let ts_neg = find_refs(g, "ts_neg")
+        assert(ts_neg.len() == 1 && !ts_neg[0].is_exact)
+    }
+}
+
+test "blood pkg sub ns relative import and multiline deps name order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-blood-r2-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write("$root/package.blood", """
+Package {
+    deps: [
+        Dep {
+            name: "dep_a"
+            source: .Blood
+        }
+    ]
+    name: "real_pkg"
+    version: "0.1.0"
+}
+""")?
+        let a_src = "namespace sub\npub struct CustomType { pub v: u64 }\n"
+        let b_src = "use ./a\npub fn use_ct(x: real_pkg.sub.CustomType) -> u64 { x.v }\n"
+        ensure_write("$root/src/a.blood", a_src)?
+        ensure_write("$root/src/b.blood", b_src)?
+        let resolved = resolve_project(root, [
+            extract_file("src/a.blood", a_src, 0),
+            extract_file("src/b.blood", b_src, 1),
+        ])
+        assert(resolved.workspace_packages.len() == 1)
+        assert(resolved.workspace_packages[0] == "real_pkg")
+        assert(resolved.unresolved_internal.len() == 0)
+        let found_rel = false
+        let found_pkg_sub = false
+        for e in resolved.edges {
+            if (e.from_idx == 1 && e.to_idx == 0 && e.specifier == "./a") { found_rel = true }
+            if (e.from_idx == 1 && e.to_idx == 0 && e.specifier == "qual:real_pkg.sub") {
+                for nm in e.names {
+                    if (nm == "CustomType") { found_pkg_sub = true }
+                }
+            }
+        }
+        assert(found_rel)
+        assert(found_pkg_sub)
+    }
+}
+
+test "c parenthesized typedefs and macro refs at top level and struct enum" {
+    let src = """
+#define X 8
+#define MAX_LEN 64
+#define SIZE 16
+#define API
+typedef int (my_int);
+typedef unsigned long long (u64);
+typedef long double (ld);
+typedef int (*intptr);
+typedef int (*arr)[10];
+typedef void (*cb)(int);
+typedef int const fn_proto(size_t);
+typedef Foo const fn_proto2(Bar);
+typedef void fn_proto3(size_t);
+API int foo(void);
+int use_x(int a[SIZE]);
+static int g_buf[MAX_LEN];
+struct S { int a[X]; char b[MAX_LEN]; };
+enum E { K_ONE = 1, K_TWO = X };
+typedef struct { char data[MAX_LEN]; } Holder;
+"""
+    let facts = extract_file("macros.h", src, 0)
+    assert(has_def(facts.defs, "my_int", .TypeAlias) && has_def(facts.defs, "u64", .TypeAlias) && has_def(facts.defs, "ld", .TypeAlias))
+    assert(has_def(facts.defs, "intptr", .TypeAlias) && has_def(facts.defs, "arr", .TypeAlias) && has_def(facts.defs, "cb", .TypeAlias))
+    assert(has_def(facts.defs, "fn_proto", .TypeAlias) && has_def(facts.defs, "fn_proto2", .TypeAlias) && has_def(facts.defs, "fn_proto3", .TypeAlias) && has_def(facts.defs, "Holder", .Struct))
+    assert(find_def(facts.defs, "size_t").is_none() && find_def(facts.defs, "Bar").is_none())
+    assert(!has_def(facts.defs, "int", .TypeAlias) && !has_def(facts.defs, "void", .TypeAlias) && !has_def(facts.defs, "long", .TypeAlias) && !has_def(facts.defs, "double", .TypeAlias))
+    assert(has_def(facts.defs, "foo", .Function) && has_def(facts.defs, "use_x", .Function))
+    let x_refs: u64 = 0
+    let ml_refs: u64 = 0
+    for rf in facts.refs {
+        if (rf.name == "X") { x_refs += 1 }
+        if (rf.name == "MAX_LEN") { ml_refs += 1 }
+    }
+    assert(x_refs >= 2 && ml_refs >= 3)
+    assert(has_ref(facts.refs, "API") && has_ref(facts.refs, "SIZE"))
+    assert(!has_ref(facts.refs, "K_ONE") && !has_ref(facts.refs, "K_TWO"))
+}
+
+test "c typedef parenthesized declarator grammar rule" {
+    let src = """
+typedef Foo (my_foo)(int);
+typedef const Foo (bar);
+typedef struct S (my_s);
+typedef struct S fn_s(int);
+typedef unsigned long long (u64);
+typedef long double (ld);
+typedef int const fn_proto(size_t);
+typedef Foo const fn_proto2(Bar);
+typedef void fn_proto3(size_t);
+"""
+    let facts = extract_file("typedef_rule.h", src, 0)
+    assert(has_def(facts.defs, "my_foo", .TypeAlias))
+    assert(has_def(facts.defs, "bar", .TypeAlias))
+    assert(has_def(facts.defs, "my_s", .Struct))
+    assert(has_def(facts.defs, "fn_s", .Struct))
+    assert(has_def(facts.defs, "u64", .TypeAlias))
+    assert(has_def(facts.defs, "ld", .TypeAlias))
+    assert(has_def(facts.defs, "fn_proto", .TypeAlias))
+    assert(has_def(facts.defs, "fn_proto2", .TypeAlias))
+    assert(has_def(facts.defs, "fn_proto3", .TypeAlias))
+    assert(find_def(facts.defs, "Foo").is_none())
+    assert(find_def(facts.defs, "S").is_none())
+    assert(find_def(facts.defs, "size_t").is_none())
+    assert(find_def(facts.defs, "Bar").is_none())
+    assert(find_def(facts.defs, "long").is_none())
+    assert(find_def(facts.defs, "double").is_none())
+}
+
+test "c typedef parenthesized declarators after export macros and special types" {
+    let src = """
+typedef API_EXPORT unsigned long long (u64);
+typedef API_EXPORT struct S (my_s);
+typedef API_EXPORT int (my_int);
+typedef __int128 unsigned (u128);
+typedef __typeof__(x) *(Alias);
+typedef const Foo (bar);
+typedef Foo (my_foo)(int);
+typedef int const fn_proto(size_t);
+typedef Foo const fn_proto2(Bar);
+typedef void fn_proto3(size_t);
+typedef struct S fn_s(int);
+"""
+    let facts = extract_file("typedef_macro_rule.h", src, 0)
+    assert(has_def(facts.defs, "u64", .TypeAlias))
+    assert(has_def(facts.defs, "my_s", .Struct))
+    assert(has_def(facts.defs, "my_int", .TypeAlias))
+    assert(has_def(facts.defs, "u128", .TypeAlias))
+    assert(has_def(facts.defs, "Alias", .TypeAlias))
+    assert(has_def(facts.defs, "bar", .TypeAlias))
+    assert(has_def(facts.defs, "my_foo", .TypeAlias))
+    assert(has_def(facts.defs, "fn_proto", .TypeAlias))
+    assert(has_def(facts.defs, "fn_proto2", .TypeAlias))
+    assert(has_def(facts.defs, "fn_proto3", .TypeAlias))
+    assert(has_def(facts.defs, "fn_s", .Struct))
+    assert(find_def(facts.defs, "API_EXPORT").is_none())
+    assert(find_def(facts.defs, "__int128").is_none())
+    assert(find_def(facts.defs, "x").is_none())
+    assert(find_def(facts.defs, "size_t").is_none())
+    assert(find_def(facts.defs, "Bar").is_none())
+    assert(has_ref(facts.refs, "API_EXPORT"))
+}
+
+test "c typedef export macro qualifiers and 128-bit builtins" {
+    let src = """
+typedef API_EXPORT Foo (bar);
+typedef API_EXPORT int const (my_int);
+typedef unsigned __int128 (u128);
+typedef int const fn_proto(size_t);
+"""
+    let facts = extract_file("typedef_qual_macro.h", src, 0)
+    assert(has_def(facts.defs, "bar", .TypeAlias))
+    assert(has_def(facts.defs, "my_int", .TypeAlias))
+    assert(has_def(facts.defs, "u128", .TypeAlias))
+    assert(has_def(facts.defs, "fn_proto", .TypeAlias))
+    assert(find_def(facts.defs, "API_EXPORT").is_none())
+    assert(find_def(facts.defs, "Foo").is_none())
+    assert(find_def(facts.defs, "__int128").is_none())
+    assert(find_def(facts.defs, "size_t").is_none())
+}
+
+test "c typedef struct tag macro emits ref before body" {
+    let src = "typedef struct MY_TAG { int a; } MyS;\n"
+    let facts = extract_file("tag_macro.h", src, 0)
+    assert(has_def(facts.defs, "MyS", .Struct))
+    assert(has_ref(facts.refs, "MY_TAG"))
+}
+
+test "impact matches bare relative specs for deleted markdown and sql files" {
+    assert(spec_matches_deleted_path("docs/index.md", "guide/missing.md", "docs/guide/missing.md"))
+    assert(spec_matches_deleted_path("docs/index.md", "guide/missing#section", "docs/guide/missing.md"))
+    assert(spec_matches_deleted_path("docs/index.md", "guide/missing?v=1", "docs/guide/missing.md"))
+    assert(spec_matches_deleted_path("docs/index.md", "guide/", "docs/guide/index.md"))
+    assert(!spec_matches_deleted_path("docs/index.md", "guide/", "docs/guide.md"))
+    assert(spec_matches_deleted_path("sql/schema.sql", "sub/foo.sql", "sql/sub/foo.sql"))
+    assert(!spec_matches_deleted_path("docs/index.md", "/guide/missing.md", "docs/guide/missing.md"))
+}

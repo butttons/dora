@@ -1,6 +1,6 @@
 namespace dora
 
-priv const CACHE_VERSION: u32 = 4
+priv const CACHE_VERSION: u32 = 5
 
 @overflow(wrap)
 priv fn fnv1a_64(s: str) -> u64 {
@@ -60,6 +60,7 @@ priv fn lang_to_u8(lang: Lang) -> u8 {
         .Sql => 11,
         .Markdown => 12,
         .Unknown => 13,
+        .C => 14,
     }
 }
 
@@ -79,6 +80,7 @@ priv fn u8_to_lang(v: u8) -> Option<Lang> {
         11 => .Some(.Sql),
         12 => .Some(.Markdown),
         13 => .Some(.Unknown),
+        14 => .Some(.C),
         _ => .None,
     }
 }

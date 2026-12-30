@@ -14,7 +14,12 @@ pub fn detect_lang(path: str) -> Lang {
     if (path.ends_with(".astro")) { return .Astro }
     if (path.ends_with(".sql")) { return .Sql }
     if (path.ends_with(".md") || path.ends_with(".mdx")) { return .Markdown }
+    if (path.ends_with(".c") || path.ends_with(".h")) { return .C }
     .Unknown
+}
+
+pub fn is_c_path(path: str) -> bool {
+    path.ends_with(".c") || path.ends_with(".h")
 }
 
 pub fn extract_file(path: str, src: str, mtime_ns: u64) -> FileFacts {
@@ -36,6 +41,7 @@ pub fn extract_file(path: str, src: str, mtime_ns: u64) -> FileFacts {
         .Astro => extract_astro(src),
         .Sql => { let toks = lex(src, lang); extract_sql(src, toks) },
         .Markdown => extract_markdown(src),
+        .C => { let toks = lex(src, .Go); extract_c(src, toks) },
         .Unknown => {
             let ed: Vec<SymbolDef> = []
             let ei: Vec<ImportEntry> = []

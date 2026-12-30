@@ -1,0 +1,384 @@
+namespace dora
+
+test "rust v32 super use inside inline mod rewrites to self" {
+    let src = """
+mod tests {
+    use super::utils::Helper;
+    use super::*;
+    use super::super::other::Thing;
+    fn it_works() {}
+}
+"""
+    let facts = extract_file("src/lib.rs", src, 0)
+    let specs: Vec<str> = []
+    for im in facts.imports {
+        specs.push(im.specifier.clone())
+    }
+    assert(specs.contains("self::utils::Helper"))
+    assert(specs.contains("self::*"))
+    assert(specs.contains("super::other::Thing"))
+
+    provide { std.sys.Host } {
+        let file_by_path: Map<str, u64> = Map.new()
+        file_by_path.insert("src/lib.rs", 0)
+        let res = build_rust_resolver(".", file_by_path, [facts])
+        let out = resolve_rust_import(res, "src/lib.rs", "self::*")
+        assert(out.status == .Resolved)
+        assert(out.target_idx == 0)
+    }
+}
+
+test "rust v32 macro_rules body skipped and macro calls recorded as refs" {
+    let src = """
+macro_rules! make_fn {
+    ($$name:ident) => {
+        use crate::leak::Fake;
+        pub fn $$name() {}
+    };
+}
+pub fn caller() {
+    make_fn!(alpha);
+    pkg::emit![1, 2];
+    block! { 3 };
+}
+"""
+    let facts = extract_file("src/lib.rs", src, 0)
+    assert(has_def(facts.defs, "make_fn", .Function))
+    assert(has_def(facts.defs, "caller", .Function))
+    assert(!has_def(facts.defs, "alpha", .Function))
+    assert(facts.imports.is_empty())
+
+    let has_make = false
+    let has_emit = false
+    let has_block = false
+    for rf in facts.refs {
+        if (rf.name == "make_fn") { has_make = true }
+        if (rf.name == "emit" && rf.qualifier == "pkg") { has_emit = true }
+        if (rf.name == "block") { has_block = true }
+    }
+    assert(has_make)
+    assert(has_emit)
+    assert(has_block)
+}
+
+test "rust v32 raw string path attribute unquotes cleanly" {
+    let src = """
+#[path = r"alt/inner.rs"]
+mod inner;
+#[path = r#"alt/hash_mod.rs"#]
+mod hash_mod;
+"""
+    let facts = extract_file("src/lib.rs", src, 0)
+    let specs: Vec<str> = []
+    for im in facts.imports {
+        specs.push(im.specifier.clone())
+    }
+    assert(specs.contains("mod alt/inner.rs"))
+    assert(specs.contains("mod alt/hash_mod.rs"))
+}
+
+test "rust v32 mod vs impl vs trait scope kind" {
+    let src = """
+trait Runner {
+    fn run(&self);
+}
+struct Box;
+impl Runner for Box {
+    fn run(&self) {}
+}
+mod tests {
+    fn it_works() {}
+}
+"""
+    let facts = extract_file("src/lib.rs", src, 0)
+    let found_trait_m = false
+    let found_impl_m = false
+    let found_mod_fn = false
+    for d in facts.defs {
+        if (d.name == "run" && d.enclosing == "Runner") {
+            assert(d.kind == .Method)
+            found_trait_m = true
+        }
+        if (d.name == "run" && d.enclosing == "Box") {
+            assert(d.kind == .Method)
+            found_impl_m = true
+        }
+        if (d.name == "it_works" && d.enclosing == "tests") {
+            assert(d.kind == .Function)
+            found_mod_fn = true
+        }
+    }
+    assert(found_trait_m)
+    assert(found_impl_m)
+    assert(found_mod_fn)
+}
+
+test "rust v32 resolver dot root lib name bin root and multi-seg unresolved" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-rs-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write(join_norm(root, "Cargo.toml"), "[package]\nname = \"my-pkg\"\n[lib]\nname = \"custom_lib\"\n")?
+        let lib_p = join_norm(root, "src/lib.rs")
+        let main_p = join_norm(root, "src/main.rs")
+        let bin_p = join_norm(root, "src/bin/tool.rs")
+        let util_p = join_norm(root, "src/util.rs")
+        ensure_write(lib_p, "pub fn ok() {}\n")?
+        ensure_write(main_p, "fn main() {}\n")?
+        ensure_write(bin_p, "fn main() {}\n")?
+        ensure_write(util_p, "pub struct H;\n")?
+
+        let files: Vec<FileFacts> = [
+            make_facts("src/lib.rs", .Rust, [], []),
+            make_facts("src/main.rs", .Rust, [], []),
+            make_facts("src/bin/tool.rs", .Rust, [], []),
+            make_facts("src/util.rs", .Rust, [], []),
+        ]
+        // Simulate --root . where file_by_path uses relative paths and c.dir is "."
+        let rel_map: Map<str, u64> = Map.new()
+        rel_map.insert("src/lib.rs", 0)
+        rel_map.insert("src/main.rs", 1)
+        rel_map.insert("src/bin/tool.rs", 2)
+        rel_map.insert("src/util.rs", 3)
+
+        let dot_crate = RustCrate {
+            name: "my-pkg",
+            mod_name: "custom_lib",
+            dir: ".",
+            src_dir: "src",
+            lib_file: "src/lib.rs",
+            bin_file: "src/main.rs",
+            test_files: [],
+        }
+        let by_mod: Map<str, u64> = Map.new()
+        by_mod.insert("custom_lib", 0)
+        let dot_res = RustResolver {
+            root: ".",
+            crates: [dot_crate],
+            crate_by_mod: by_mod,
+            file_by_path: rel_map,
+            local_defs: Map.new(),
+        }
+        // P0: find_crate_for_file matches when c.dir == "."
+        let r_util = resolve_rust_import(dot_res, "src/lib.rs", "crate::util::H")
+        assert(r_util.status == .Resolved && r_util.target_idx == 3)
+        // P1: unresolved multi-segment crate path -> UnresolvedInternal (not lib.rs)
+        let r_missing = resolve_rust_import(dot_res, "src/lib.rs", "crate::missing::Thing")
+        assert(r_missing.status == .UnresolvedInternal)
+        // P1: unresolved single-segment crate path -> still resolves to crate root
+        let r_single = resolve_rust_import(dot_res, "src/lib.rs", "crate::TopItem")
+        assert(r_single.status == .Resolved && r_single.target_idx == 0)
+        // P1: binary root src/main.rs classified before src/ lib prefix
+        let r_main_single = resolve_rust_import(dot_res, "src/main.rs", "crate::Local")
+        assert(r_main_single.status == .Resolved && r_main_single.target_idx == 1)
+        // P1: workspace crate keyed by [lib] name, multi-seg unresolved -> UnresolvedInternal
+        let r_ws_missing = resolve_rust_import(dot_res, "src/bin/tool.rs", "custom_lib::missing::Thing")
+        assert(r_ws_missing.status == .UnresolvedInternal)
+        let r_ws_single = resolve_rust_import(dot_res, "src/bin/tool.rs", "custom_lib::ok")
+        assert(r_ws_single.status == .Resolved && r_ws_single.target_idx == 0)
+
+        // Verify real parse_cargo_crate picks up [lib] name
+        let abs_map: Map<str, u64> = Map.new()
+        abs_map.insert(lib_p, 0)
+        abs_map.insert(main_p, 1)
+        abs_map.insert(bin_p, 2)
+        abs_map.insert(util_p, 3)
+        let built = build_rust_resolver(root, abs_map, files)
+        assert(built.crate_by_mod.contains("custom_lib"))
+    }
+}
+
+test "go v32 struct interface bodies and var const initializer refs" {
+    let src = """
+package sample
+
+type Reader interface {
+    io.Closer
+    Read(p []byte) (int, error)
+    Do(args ...Item)
+    DoMulti(a, b ...pkg.Item)
+}
+
+type Service struct {
+    Base
+    store *pkg.Store
+    name string
+}
+
+var defaultSvc = newService(pkg.MakeConfig())
+const maxCount = computeMax()
+"""
+    let facts = extract_file("service.go", src, 0)
+    assert(has_def(facts.defs, "Reader", .Interface))
+    assert(has_def(facts.defs, "Service", .Struct))
+    let has_iface_read = false
+    for d in facts.defs {
+        if (d.name == "Read" && d.enclosing == "Reader" && d.kind == .Method) {
+            has_iface_read = true
+        }
+    }
+    assert(has_iface_read)
+
+    let has_closer = false
+    let has_base = false
+    let has_store = false
+    let has_new_svc = false
+    let has_make_cfg = false
+    let has_compute_max = false
+    let has_item = false
+    let has_pkg_item = false
+    let has_bogus_variadic_param = false
+    for rf in facts.refs {
+        if (rf.name == "Closer" && rf.qualifier == "io") { has_closer = true }
+        if (rf.name == "Base") { has_base = true }
+        if (rf.name == "Store" && rf.qualifier == "pkg") { has_store = true }
+        if (rf.name == "newService") { has_new_svc = true }
+        if (rf.name == "MakeConfig" && rf.qualifier == "pkg") { has_make_cfg = true }
+        if (rf.name == "computeMax") { has_compute_max = true }
+        if (rf.name == "Item" && rf.qualifier == "" && rf.enclosing == "Do") { has_item = true }
+        if (rf.name == "Item" && rf.qualifier == "pkg" && rf.enclosing == "DoMulti") { has_pkg_item = true }
+        if ((rf.name == "args" && rf.enclosing == "Do") || ((rf.name == "a" || rf.name == "b") && rf.enclosing == "DoMulti")) {
+            has_bogus_variadic_param = true
+        }
+    }
+    assert(has_closer)
+    assert(has_base)
+    assert(has_store)
+    assert(has_new_svc)
+    assert(has_make_cfg)
+    assert(has_compute_max)
+    assert(has_item)
+    assert(has_pkg_item)
+    assert(!has_bogus_variadic_param)
+}
+
+test "go v32 multi-file package resolve build tags and go.work replace" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-go-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write(join_norm(root, "go.work"), "go 1.22\nuse ./app\nreplace example.com/shared => ./shared\n")?
+        ensure_write(join_norm(root, "app/go.mod"), "module example.com/app\n")?
+        ensure_write(join_norm(root, "app/main.go"), "package main\n")?
+        ensure_write(join_norm(root, "shared/go.mod"), "module example.com/shared\n")?
+        ensure_write(join_norm(root, "shared/ignored.go"), "//go:build ignore\npackage shared\n")?
+        ensure_write(join_norm(root, "shared/a.go"), "package shared\n")?
+        ensure_write(join_norm(root, "shared/b.go"), "package shared\n")?
+        ensure_write(join_norm(root, "shared/a_test.go"), "package shared\n")?
+
+        let files: Vec<FileFacts> = [
+            make_facts("app/main.go", .Go, [], []),
+            make_facts("shared/ignored.go", .Go, [], []),
+            make_facts("shared/a.go", .Go, [], []),
+            make_facts("shared/b.go", .Go, [], []),
+            make_facts("shared/a_test.go", .Go, [], []),
+        ]
+        let res = build_go_resolver(root, files)
+        let outcomes = resolve_go_imports(res, "example.com/shared")
+        assert(outcomes.len() == 2)
+        let targets: Vec<u64> = []
+        for o in outcomes {
+            assert(o.status == .Resolved)
+            targets.push(o.target_idx)
+        }
+        assert(targets.contains(2))
+        assert(targets.contains(3))
+        assert(!targets.contains(1))
+        assert(!targets.contains(4))
+
+        let intra = go_intra_package_targets(res, 2)
+        assert(intra.len() == 1 && intra[0] == 3)
+    }
+}
+
+test "python v32 stmt-start from, decorator gate and refs, semi stop, continuation" {
+    let src = """
+import os; x = helper()
+
+def gen(items):
+    yield from source()
+    raise ValueError() from err
+    return a @ b
+
+@mod.dec(make_arg())
+def handler(val):
+    total = (
+        val
+    )
+    return total
+
+def after():
+    return 1
+"""
+    let facts = extract_file("app.py", src, 0)
+    assert(facts.imports.len() == 1)
+    assert(facts.imports[0].specifier == "os")
+
+    let has_helper = false
+    let has_dec = false
+    let has_make_arg = false
+    for rf in facts.refs {
+        if (rf.name == "helper") { has_helper = true }
+        if (rf.name == "dec" && rf.qualifier == "mod") { has_dec = true }
+        if (rf.name == "make_arg") { has_make_arg = true }
+    }
+    assert(has_helper)
+    assert(has_dec)
+    assert(has_make_arg)
+
+    let found_after = false
+    for d in facts.defs {
+        if (d.name == "after") {
+            assert(d.enclosing == "")
+            found_after = true
+        }
+    }
+    assert(found_after)
+}
+
+test "python v32 nested pyproject discovery and no parent init fallback" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-py-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write(join_norm(root, "packages/foo/pyproject.toml"), "[tool.setuptools.packages.find]\nwhere = [\"src\"]\n")?
+        let init_p = join_norm(root, "packages/foo/src/mypkg/__init__.py")
+        let mod_p = join_norm(root, "packages/foo/src/mypkg/core.py")
+        ensure_write(init_p, "")?
+        ensure_write(mod_p, "def run(): pass\n")?
+
+        let map: Map<str, u64> = Map.new()
+        map.insert(init_p.clone(), 0)
+        map.insert(mod_p.clone(), 1)
+        let res = build_py_resolver(root, map, [init_p.clone(), mod_p.clone()])
+        let ok = resolve_py_import(res, mod_p, "mypkg.core")
+        assert(ok.status == .Resolved && ok.target_idx == 1)
+        let missing = resolve_py_import(res, mod_p, "mypkg.missing")
+        assert(missing.status == .UnresolvedInternal)
+        let ext = resolve_py_import(res, mod_p, "external_lib.sub")
+        assert(ext.status == .External)
+    }
+}
+
+test "python v32 single-segment PEP 420 namespace package" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-py-ns-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        let sub_p = join_norm(root, "src/myns/sub.py")
+        ensure_write(sub_p, "VALUE = 1\n")?
+
+        let map: Map<str, u64> = Map.new()
+        map.insert(sub_p.clone(), 0)
+        let res = build_py_resolver(root, map, [sub_p.clone()])
+
+        let missing = resolve_py_imports(res, sub_p, "myns", ["missing"])
+        assert(missing.len() == 1 && missing[0].status == .UnresolvedInternal)
+        let bare = resolve_py_import(res, sub_p, "myns")
+        assert(bare.status == .UnresolvedInternal)
+        let ok = resolve_py_imports(res, sub_p, "myns", ["sub"])
+        assert(ok.len() == 1 && ok[0].status == .Resolved && ok[0].target_idx == 0)
+        let ext = resolve_py_imports(res, sub_p, "external_pkg", ["missing"])
+        assert(ext.len() == 1 && ext[0].status == .External)
+    }
+}

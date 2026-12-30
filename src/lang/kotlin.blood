@@ -30,6 +30,50 @@ priv fn kt_is_modifier(src: str, tok: Token) -> bool {
     )
 }
 
+priv fn kt_is_upper_ident(src: str, tok: Token) -> bool {
+    if (tok.kind != .Ident || tok.end <= tok.start) {
+        return false
+    }
+    let b = src.byte(tok.start)
+    b >= 65 && b <= 90
+}
+
+priv fn kt_is_stdlib_type(src: str, tok: Token) -> bool {
+    tok_is(src, tok, "String") ||
+    tok_is(src, tok, "Int") ||
+    tok_is(src, tok, "Long") ||
+    tok_is(src, tok, "Short") ||
+    tok_is(src, tok, "Byte") ||
+    tok_is(src, tok, "Double") ||
+    tok_is(src, tok, "Float") ||
+    tok_is(src, tok, "Boolean") ||
+    tok_is(src, tok, "Char") ||
+    tok_is(src, tok, "Unit") ||
+    tok_is(src, tok, "Any") ||
+    tok_is(src, tok, "Nothing") ||
+    tok_is(src, tok, "List") ||
+    tok_is(src, tok, "MutableList") ||
+    tok_is(src, tok, "Set") ||
+    tok_is(src, tok, "MutableSet") ||
+    tok_is(src, tok, "Map") ||
+    tok_is(src, tok, "MutableMap") ||
+    tok_is(src, tok, "Array") ||
+    tok_is(src, tok, "Pair") ||
+    tok_is(src, tok, "Triple") ||
+    tok_is(src, tok, "Sequence") ||
+    tok_is(src, tok, "Iterable") ||
+    tok_is(src, tok, "Collection") ||
+    tok_is(src, tok, "Comparable") ||
+    tok_is(src, tok, "Throwable") ||
+    tok_is(src, tok, "Exception") ||
+    tok_is(src, tok, "Error") ||
+    tok_is(src, tok, "Result") ||
+    tok_is(src, tok, "Suppress") ||
+    tok_is(src, tok, "JvmStatic") ||
+    tok_is(src, tok, "Override") ||
+    tok_is(src, tok, "Deprecated")
+}
+
 priv fn kt_is_private(src: str, toks: [Token], idx: u64) -> bool {
     if (idx == 0) {
         return false
@@ -254,6 +298,47 @@ pub fn extract_kotlin(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
         }
 
         let after_member = i > 0 && (toks[i - 1].kind == .ColonColon || toks[i - 1].kind == .Dot)
+        if (!after_member && t.kind == .Ident && tok_is(src, t, "companion") &&
+            i + 1 < n && toks[i + 1].kind == .Ident && tok_is(src, toks[i + 1], "object")) {
+            let has_name = i + 2 < n && toks[i + 2].kind == .Ident
+            let name = if (has_name) { tok_text(src, toks[i + 2]) } else { "Companion" }
+            let k = if (has_name) { i + 3 } else { i + 2 }
+            let scoped_name = if (cur_enclosing.is_empty()) {
+                name.clone()
+            } else {
+                "${cur_enclosing}.${name}"
+            }
+            while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi && toks[k].line <= t.line + 3) {
+                if (toks[k].kind == .LParen) {
+                    k = (match_delim(toks, k, .LParen, .RParen) ?? k) + 1
+                    continue
+                }
+                if (toks[k].kind == .LAngle) {
+                    k = (match_delim(toks, k, .LAngle, .RAngle) ?? k) + 1
+                    continue
+                }
+                k += 1
+            }
+            let end_line = t.line
+            if (k < n && toks[k].kind == .LBrace) {
+                end_line = toks[match_delim(toks, k, .LBrace, .RBrace) ?? (n - 1)].line
+                scope_names.push(scoped_name)
+                scope_depths.push(brace_depth + 1)
+            }
+            defs.push(SymbolDef {
+                name: name,
+                kind: .Object,
+                exported: !is_private,
+                start_line: t.line,
+                end_line: end_line,
+                signature: line_slice_at(src, t.start),
+                enclosing: cur_enclosing,
+                complexity: 1,
+                param_count: 0,
+            })
+            i = if (has_name) { i + 3 } else { i + 2 }
+            continue
+        }
         if (!after_member && t.kind == .Ident && tok_is(src, t, "object") && i + 1 < n && toks[i + 1].kind == .Colon) {
             let k = i + 2
             while (k < n && toks[k].kind != .LBrace && toks[k].kind != .Semi && toks[k].line <= t.line + 3) {
@@ -332,6 +417,20 @@ pub fn extract_kotlin(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
         if (t.kind == .Ident && i + 1 < n && toks[i + 1].kind == .LParen) {
             if (!tok_is(src, t, "if") && !tok_is(src, t, "for") && !tok_is(src, t, "while") &&
                 !tok_is(src, t, "when") && !tok_is(src, t, "return") && !tok_is(src, t, "catch")) {
+                let qual = if (i >= 2 && toks[i - 1].kind == .Dot && toks[i - 2].kind == .Ident) { tok_text(src, toks[i - 2]) } else { "" }
+                refs.push(RefSite {
+                    name: tok_text(src, t),
+                    qualifier: qual,
+                    line: t.line,
+                    enclosing: cur_enclosing,
+                })
+            }
+        } else if (kt_is_upper_ident(src, t) && !kt_is_stdlib_type(src, t)) {
+            let skip_type_ref = false
+            if (i > 0 && toks[i - 1].kind == .Ident && tok_is(src, toks[i - 1], "typealias")) {
+                skip_type_ref = true
+            }
+            if (!skip_type_ref) {
                 let qual = if (i >= 2 && toks[i - 1].kind == .Dot && toks[i - 2].kind == .Ident) { tok_text(src, toks[i - 2]) } else { "" }
                 refs.push(RefSite {
                     name: tok_text(src, t),

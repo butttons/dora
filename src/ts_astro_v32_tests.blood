@@ -1,0 +1,727 @@
+namespace dora
+
+priv fn v32ta_has_def(defs: [SymbolDef], name: str, kind: SymbolKind) -> bool {
+    for d in defs {
+        if (d.name == name && d.kind == kind) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn v32ta_find_def(defs: [SymbolDef], name: str) -> Option<SymbolDef> {
+    for d in defs {
+        if (d.name == name) {
+            return .Some(SymbolDef {
+                name: d.name.clone(),
+                kind: d.kind,
+                exported: d.exported,
+                start_line: d.start_line,
+                end_line: d.end_line,
+                signature: d.signature.clone(),
+                enclosing: d.enclosing.clone(),
+                complexity: d.complexity,
+                param_count: d.param_count,
+            })
+        }
+    }
+    .None
+}
+
+priv fn v32ta_has_ref(refs: [RefSite], name: str) -> bool {
+    for r in refs {
+        if (r.name == name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn v32_has_name(names: [str], target: str) -> bool {
+    for nm in names {
+        if (nm == target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn v32_make_facts(path: str, lang: Lang, move imports: Vec<ImportEntry>, move defs: Vec<SymbolDef>) -> FileFacts {
+    FileFacts {
+        path: path.clone(),
+        lang: lang,
+        mtime_ns: 0,
+        size: 0,
+        loc: 1,
+        sloc: 1,
+        defs: defs,
+        imports: imports,
+        refs: [],
+    }
+}
+
+priv fn v32_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir_of(path))?
+    std.sys.write_text(path, content)?
+}
+
+test "v32 ts alias imports and reexports keep both original and alias" {
+    let src = """
+import { alpha as beta } from './a';
+export { gamma as delta } from './b';
+"""
+    let facts = extract_file("aliases.ts", src, 0)
+    assert(facts.imports.len() == 2)
+    assert(v32_has_name(facts.imports[0].names, "alpha"))
+    assert(v32_has_name(facts.imports[0].names, "beta"))
+    assert(facts.imports[1].is_reexport)
+    assert(v32_has_name(facts.imports[1].names, "gamma"))
+    assert(v32_has_name(facts.imports[1].names, "delta"))
+}
+
+test "v32 ts refs cover jsx, types, generics, optional calls, templates, and values" {
+    let src = """
+import { Card } from './Card';
+import type { User } from './types';
+import { genericFn, optFn, sql, helper } from './lib';
+
+export function render(u: User) {
+  genericFn<User>();
+  optFn?.();
+  const q = sql`SELECT 1`;
+  const refVal = helper;
+  return <Card user={u} q={q} val={refVal} />;
+}
+"""
+    let facts = extract_file("App.tsx", src, 0)
+    assert(v32ta_has_ref(facts.refs, "Card"))
+    assert(v32ta_has_ref(facts.refs, "User"))
+    assert(v32ta_has_ref(facts.refs, "genericFn"))
+    assert(v32ta_has_ref(facts.refs, "optFn"))
+    assert(v32ta_has_ref(facts.refs, "sql"))
+    assert(v32ta_has_ref(facts.refs, "helper"))
+}
+
+test "v32 ts const enum parsed as Enum not const named enum" {
+    let src = """
+export const enum Mode {
+  Fast = 1,
+  Slow = 2,
+}
+const enum InternalFlag {
+  Off = 0,
+  On = 1,
+}
+export function afterEnum(): number {
+  return Mode.Fast;
+}
+"""
+    let facts = extract_file("enums.ts", src, 0)
+    assert(v32ta_has_def(facts.defs, "Mode", .Enum))
+    assert(v32ta_has_def(facts.defs, "InternalFlag", .Enum))
+    assert(!v32ta_has_def(facts.defs, "enum", .Const))
+    let .Some(mode_def) = v32ta_find_def(facts.defs, "Mode") else { assert(false); return }
+    assert(mode_def.exported)
+    assert(v32ta_has_def(facts.defs, "afterEnum", .Function))
+}
+
+test "v32 ts local reexports, default expressions, and destructuring" {
+    let src = """
+import { foo } from './a';
+export { foo };
+export { foo as bar };
+const { title, description: desc = "x" } = props;
+export const [first, second] = pair;
+export default () => 42;
+"""
+    let facts = extract_file("barrel.tsx", src, 0)
+    let saw_reexport_foo = false
+    let saw_reexport_bar = false
+    for im in facts.imports {
+        if (im.is_reexport && im.specifier == "./a" && v32_has_name(im.names, "foo")) {
+            saw_reexport_foo = true
+            if (v32_has_name(im.names, "bar")) {
+                saw_reexport_bar = true
+            }
+        }
+    }
+    assert(saw_reexport_foo)
+    assert(saw_reexport_bar)
+    assert(v32ta_has_def(facts.defs, "title", .Const))
+    assert(v32ta_has_def(facts.defs, "desc", .Const))
+    assert(!v32ta_has_def(facts.defs, "description", .Const))
+    assert(v32ta_has_def(facts.defs, "first", .Const))
+    assert(v32ta_has_def(facts.defs, "second", .Const))
+    assert(v32ta_has_def(facts.defs, "default", .ArrowFn))
+}
+
+test "v32 ts default wrapped component" {
+    let src = """
+import { memo } from 'react';
+export default memo(function Widget() { return null; });
+"""
+    let facts = extract_file("Widget.tsx", src, 0)
+    assert(v32ta_has_def(facts.defs, "default", .Component))
+}
+
+test "v32 ts decorators, object return types, and wrapped arrows" {
+    let src = """
+class Controller {
+  @Get('/items')
+  listItems() {
+    return 1;
+  }
+  field = helper();
+  next() {
+    return 2;
+  }
+}
+
+export function build(): { a: number; b: string } {
+  if (true) {
+    return { a: 1, b: "ok" };
+  }
+  return { a: 0, b: "no" };
+}
+
+export const wrapped = ((x: number) => x + 1) satisfies (n: number) => number;
+"""
+    let facts = extract_file("service.ts", src, 0)
+    assert(!v32ta_has_def(facts.defs, "Get", .Method))
+    assert(v32ta_has_def(facts.defs, "listItems", .Method))
+    assert(!v32ta_has_def(facts.defs, "helper", .Method))
+    assert(v32ta_has_def(facts.defs, "next", .Method))
+    let .Some(build_def) = v32ta_find_def(facts.defs, "build") else { assert(false); return }
+    assert(build_def.end_line == 17)
+    assert(build_def.complexity == 2)
+    let .Some(wrapped_def) = v32ta_find_def(facts.defs, "wrapped") else { assert(false); return }
+    assert(wrapped_def.kind == .ArrowFn)
+    assert(wrapped_def.param_count == 1)
+}
+
+test "v32 ts require imports and interpolated dynamic imports" {
+    let src = """
+const { readFile } = require('./fs-util');
+const mod = require('./legacy');
+async function load(id: string) {
+  const ok = await import('./static-chunk');
+  const dyn = await import(`./chunks/$${id}.ts`);
+  return [ok, dyn, readFile, mod];
+}
+"""
+    let facts = extract_file("cjs.ts", src, 0)
+    assert(facts.imports.len() == 3)
+    let fs_count: u64 = 0
+    let legacy_count: u64 = 0
+    let static_count: u64 = 0
+    let dyn_count: u64 = 0
+    for im in facts.imports {
+        if (im.specifier == "./fs-util") {
+            fs_count += 1
+            assert(im.names.len() == 1 && im.names[0] == "readFile")
+        } else if (im.specifier == "./legacy") {
+            legacy_count += 1
+            assert(im.names.len() == 1 && im.names[0] == "mod")
+        } else if (im.specifier == "./static-chunk") {
+            static_count += 1
+            assert(im.names.len() == 0)
+        } else if (im.specifier.contains("$${id}")) {
+            dyn_count += 1
+        }
+    }
+    assert(fs_count == 1)
+    assert(legacy_count == 1)
+    assert(static_count == 1)
+    assert(dyn_count == 0)
+}
+
+test "v32 astro fence ignores --- inside template literals, script defs kept, template expr refs, Props unexported" {
+    let src = """
+---
+import { fmt } from './fmt';
+export interface Props {
+  title: string;
+}
+const doc = `---
+name: sample
+---`;
+export function afterFence() {
+  return doc;
+}
+---
+<p>{fmt(title)}</p>
+<script>
+  function setMenuOpen(open: boolean) {
+    return open;
+  }
+</script>
+"""
+    let facts = extract_file("Page.astro", src, 0)
+    assert(v32ta_has_def(facts.defs, "afterFence", .Function))
+    assert(v32ta_has_def(facts.defs, "setMenuOpen", .Function))
+    assert(v32ta_has_ref(facts.refs, "fmt"))
+    let .Some(props_def) = v32ta_find_def(facts.defs, "Props") else { assert(false); return }
+    assert(!props_def.exported)
+}
+
+test "v32 ts_resolve package extends, cycles, jsconfig, root-relative, #imports, .js->.ts, sql/md indexed, excludes, export order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-v32-res")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+
+        // Workspace with negated glob
+        v32_write("$root/pnpm-workspace.yaml", "packages:\n  - \"packages/*\"\n  - \"!packages/legacy\"\n")?
+        v32_write("$root/packages/ui/package.json", """
+{
+  "name": "@demo/ui",
+  "exports": {
+    ".": {
+      "default": "./src/default.ts",
+      "import": "./src/import.ts"
+    }
+  }
+}
+""")?
+        v32_write("$root/packages/legacy/package.json", "{\"name\":\"@demo/legacy\"}")?
+
+        // Root package.json #imports
+        v32_write("$root/package.json", """
+{
+  "imports": {
+    "#utils/*": "./src/utils/*"
+  }
+}
+""")?
+
+        // Package-based tsconfig extends + cyclic extends safety
+        v32_write("$root/node_modules/fake-cfg/tsconfig.base.json", "{\"compilerOptions\":{\"paths\":{\"@pkg/*\":[\"../../src/*\"]}}}")?
+        v32_write("$root/tsconfig.json", """
+{
+  "extends": ["fake-cfg/tsconfig.base.json", "./tsconfig.json"],
+  "compilerOptions": {
+    "paths": {
+      "@app/*": ["./src/*"]
+    }
+  }
+}
+""")?
+        v32_write("$root/apps/web/jsconfig.json", "{\"compilerOptions\":{\"paths\":{\"@web/*\":[\"./*\"]}}}")?
+
+        let f_app = "$root/src/app.ts"
+        let f_def = "$root/packages/ui/src/default.ts"
+        let f_imp = "$root/packages/ui/src/import.ts"
+        let f_leg = "$root/packages/legacy/src/index.ts"
+        let f_util = "$root/src/utils/math.ts"
+        let f_foo_ts = "$root/src/foo.ts"
+        let f_foo_js = "$root/src/foo.js"
+        let f_sql = "$root/db/schema.sql"
+        let f_web = "$root/apps/web/page.js"
+        let f_web_lib = "$root/apps/web/lib.js"
+        let f_root_rel = "$root/scripts/init.js"
+        let f_cjs_dir = "$root/src/cjsdir/index.cjs"
+        let f_doc = "$root/docs/guide.md"
+
+        let files = [
+            v32_make_facts(f_app, .Ts, move [], move []),
+            v32_make_facts(f_def, .Ts, move [], move []),
+            v32_make_facts(f_imp, .Ts, move [], move []),
+            v32_make_facts(f_leg, .Ts, move [], move []),
+            v32_make_facts(f_util, .Ts, move [], move []),
+            v32_make_facts(f_foo_ts, .Ts, move [], move []),
+            v32_make_facts(f_foo_js, .Js, move [], move []),
+            v32_make_facts(f_sql, .Sql, move [], move []),
+            v32_make_facts("apps/web/page.js", .Js, move [], move []),
+            v32_make_facts(f_web_lib, .Js, move [], move []),
+            v32_make_facts(f_root_rel, .Js, move [], move []),
+            v32_make_facts(f_cjs_dir, .Js, move [], move []),
+            v32_make_facts(f_doc, .Markdown, move [], move []),
+        ]
+        let file_by_path: Map<str, u64> = Map.new()
+        for idx in 0..files.len() {
+            file_by_path.insert(norm_path(files[idx].path), idx)
+        }
+        let res = build_ts_resolver(root, files, file_by_path)
+
+        // Negated workspace glob excludes @demo/legacy
+        assert(res.pkg_by_name.lookup("@demo/ui").is_some())
+        assert(res.pkg_by_name.lookup("@demo/legacy").is_none())
+
+        // Export condition order respects JSON declaration order (`default` before `import`)
+        let ui_out = resolve_ts_import(res, f_app, "@demo/ui")
+        assert(ui_out.status == .Resolved && ui_out.target_idx == 1)
+
+        // Node `#` subpath imports resolve through package.json `imports`
+        assert(strip_query_hash("#utils/math") == "#utils/math")
+        let hash_out = resolve_ts_import(res, f_app, "#utils/math")
+        assert(hash_out.status == .Resolved && hash_out.target_idx == 4)
+
+        // `.js` prefers `.ts` source over `.js` when both exist
+        let js_out = resolve_ts_import(res, f_app, "./foo.js")
+        assert(js_out.status == .Resolved && js_out.target_idx == 5)
+
+        // Indexed `.sql` and `.md` files resolve instead of being treated as non-code assets
+        let sql_out = resolve_ts_import(res, f_app, "../db/schema.sql")
+        assert(sql_out.status == .Resolved && sql_out.target_idx == 7)
+        let md_out = resolve_ts_import(res, f_app, "../docs/guide.md")
+        assert(md_out.status == .Resolved && md_out.target_idx == 12)
+
+        // Unresolved `#` subpath import is classified as UnresolvedInternal
+        let missing_hash = resolve_ts_import(res, f_app, "#missing/mod")
+        assert(missing_hash.status == .UnresolvedInternal)
+
+        // Root-relative `/scripts/init.js` resolves against repo root
+        let rr_out = resolve_ts_import(res, f_app, "/scripts/init.js")
+        assert(rr_out.status == .Resolved && rr_out.target_idx == 10)
+
+        // Directory import resolves `/index.cjs`
+        let cjs_out = resolve_ts_import(res, f_app, "./cjsdir")
+        assert(cjs_out.status == .Resolved && cjs_out.target_idx == 11)
+
+        // Nested `jsconfig.json` discovered even when FileFacts path is relative
+        let web_out = resolve_ts_import(res, f_web, "@web/lib")
+        assert(web_out.status == .Resolved && web_out.target_idx == 9)
+
+        // Package-based extends inherited `@pkg/*` path alias
+        let pkg_out = resolve_ts_import(res, f_app, "@pkg/foo")
+        assert(pkg_out.status == .Resolved && pkg_out.target_idx == 5)
+    }
+}
+
+test "v32 round1 ts/astro/resolve regressions" {
+    // 1. Nested braces/semicolons inside generic angle brackets (Promise<{ ok: boolean; err?: string }>)
+    // 2. Conditional return type with object branches (`T extends U ? { a: 1 } : { b: 2 }`)
+    // 5. Class generator methods (`*items()`, `async *stream()`)
+    // 6. Single-letter uppercase generic params skipped unless called; decl names skipped
+    // 7. Computed property key in object destructuring (`{ [key]: value }`)
+    let src = """
+export function fetchRes<T, U>(x: T): Promise<{ ok: boolean; err?: string }> {
+  return x as Promise<{ ok: boolean; err?: string }>;
+}
+export function pickType<T, U>(): T extends U ? { a: 1 } : { b: 2 } {
+  if (true) {
+    return { a: 1 } as any;
+  }
+  return { b: 2 } as any;
+}
+class Gen {
+  *items() {
+    yield 1;
+  }
+  async *stream() {
+    yield 2;
+  }
+}
+export function useGeneric<T>(F: () => T) {
+  return F();
+}
+const { [dynKey]: mappedVal } = obj;
+"""
+    let facts = extract_file("r1.ts", src, 0)
+    let .Some(fr) = v32ta_find_def(facts.defs, "fetchRes") else { assert(false); return }
+    assert(fr.end_line == 3)
+    let .Some(pt) = v32ta_find_def(facts.defs, "pickType") else { assert(false); return }
+    assert(pt.end_line == 9)
+    assert(pt.complexity == 2)
+    assert(v32ta_has_def(facts.defs, "items", .Method))
+    assert(v32ta_has_def(facts.defs, "stream", .Method))
+    assert(!v32ta_has_ref(facts.refs, "fetchRes"))
+    assert(!v32ta_has_ref(facts.refs, "T"))
+    assert(!v32ta_has_ref(facts.refs, "U"))
+    assert(v32ta_has_ref(facts.refs, "F"))
+    assert(!v32ta_has_def(facts.defs, "dynKey", .Const))
+    assert(v32ta_has_def(facts.defs, "mappedVal", .Const))
+
+    // 3. EOF arrow functions do not panic
+    let _ = extract_file("eof1.ts", "export default () =>", 0)
+    let _ = extract_file("eof2.ts", "const f = () =>", 0)
+    let _ = extract_file("eof3.ts", "export const g = (x: number): string =>", 0)
+
+    // 10. Astro skips `{...}` inside quoted HTML/component attributes, still parses unquoted `attr={...}`
+    let astro_src = """
+---
+const realRef = 1;
+---
+<div x-data="{ isOpen: !isOpen }" data-val={realRef}></div>
+<Card title='{ fakeProp }' user={realRef} />
+"""
+    let afacts = extract_file("Alpine.astro", astro_src, 0)
+    assert(!v32ta_has_ref(afacts.refs, "isOpen"))
+    assert(!v32ta_has_ref(afacts.refs, "fakeProp"))
+    assert(v32ta_has_ref(afacts.refs, "realRef"))
+    assert(v32ta_has_ref(afacts.refs, "Card"))
+
+    // 8. Diamond tsconfig extends: both sibling branches inherit shared base
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-v32-diamond")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        v32_write("$root/tsconfig.base.json", "{\"compilerOptions\":{\"baseUrl\":\"./src\",\"paths\":{\"@base/*\":[\"./*\"]}}}")?
+        v32_write("$root/tsconfig.a.json", "{\"extends\":\"./tsconfig.base.json\",\"compilerOptions\":{\"paths\":{\"@a/*\":[\"./a/*\"]}}}")?
+        v32_write("$root/tsconfig.b.json", "{\"extends\":\"./tsconfig.base.json\",\"compilerOptions\":{\"paths\":{\"@b/*\":[\"./b/*\"]}}}")?
+        v32_write("$root/tsconfig.json", "{\"extends\":[\"./tsconfig.a.json\",\"./tsconfig.b.json\"]}")?
+        let cfg = parse_tsconfig_chain("$root/tsconfig.json", 0)
+        assert(!cfg.base_url.is_empty())
+        let base_count: u64 = 0
+        for p in cfg.paths {
+            if (p.pattern == "@base/*") {
+                base_count += 1
+            }
+        }
+        assert(base_count >= 2)
+    }
+}
+
+test "v32 round2 ts regressions" {
+    // 1. Conditional object return type starting with `{a:1} extends ...`
+    // 2. Ternary `:` after a real function body must not be treated as a return type
+    let ret_src = """
+export function condObj<T>(): { a: 1 } extends T ? { b: 2 } : { c: 3 } {
+  if (true) {
+    return { b: 2 } as any;
+  }
+  return { c: 3 } as any;
+}
+const maybeFn = cond ? function inner(): number {
+  return 1;
+} : null;
+"""
+    let rfacts = extract_file("r2_ret.ts", ret_src, 0)
+    let .Some(co) = v32ta_find_def(rfacts.defs, "condObj") else { assert(false); return }
+    assert(co.end_line == 6)
+    assert(co.complexity == 2)
+    let .Some(infn) = v32ta_find_def(rfacts.defs, "inner") else { assert(false); return }
+    assert(infn.end_line == 9)
+
+    // 3. Multiline typed expression-bodied arrows (local, exported, default)
+    let arrow_src = """
+const localArrow = (
+  x: number,
+):
+  | "a"
+  | "b" => x > 0 ? "a" : "b";
+
+export const exportArrow = (
+  y: number,
+):
+  | "c"
+  | "d" =>
+  y > 0 ? "c" : "d";
+
+export default (
+  z: number,
+):
+  | "e"
+  | "f" => z > 0 ? "e" : "f";
+"""
+    let afacts = extract_file("r2_arrow.ts", arrow_src, 0)
+    let .Some(la) = v32ta_find_def(afacts.defs, "localArrow") else { assert(false); return }
+    assert(la.kind == .ArrowFn)
+    assert(la.end_line == 5)
+    let .Some(ea) = v32ta_find_def(afacts.defs, "exportArrow") else { assert(false); return }
+    assert(ea.kind == .ArrowFn)
+    assert(ea.end_line == 12)
+    let .Some(da) = v32ta_find_def(afacts.defs, "default") else { assert(false); return }
+    assert(da.kind == .ArrowFn)
+    assert(da.end_line == 18)
+
+    // 4. Single-letter uppercase refs: member access, JSX, and type annotations
+    let ref_member = extract_file("r2_ref_m.ts", "import * as A from './a';\nA.foo();\n", 0)
+    assert(v32ta_has_ref(ref_member.refs, "A"))
+    let ref_jsx = extract_file("r2_ref_j.tsx", "import { A } from './a';\nexport const view = () => <A/>;\n", 0)
+    assert(v32ta_has_ref(ref_jsx.refs, "A"))
+    let ref_type = extract_file("r2_ref_t.ts", "import type { A } from './a';\nexport const x: A = null as any;\n", 0)
+    assert(v32ta_has_ref(ref_type.refs, "A"))
+    let ref_local_type = extract_file("r2_ref_lt.ts", "import type { A } from './a';\nconst x: A = null as any;\n", 0)
+    assert(v32ta_has_ref(ref_local_type.refs, "A"))
+    let ref_arrow_type = extract_file("r2_ref_at.ts", "import type { A } from './a';\nexport const fn: A = () => {};\n", 0)
+    assert(v32ta_has_ref(ref_arrow_type.refs, "A"))
+
+    // 5. Decorated class generator methods (`@dec\n*foo() {}` and `@dec()\n*bar() {}`)
+    let dec_src = """
+class DecoratedGen {
+  @dec
+  *foo() {
+    yield 1;
+  }
+  @dec()
+  *bar() {
+    yield 2;
+  }
+  @dec() *baz() {
+    yield 3;
+  }
+}
+"""
+    let dfacts = extract_file("r2_dec.ts", dec_src, 0)
+    assert(!v32ta_has_def(dfacts.defs, "dec", .Method))
+    assert(v32ta_has_def(dfacts.defs, "foo", .Method))
+    assert(v32ta_has_def(dfacts.defs, "bar", .Method))
+    assert(v32ta_has_def(dfacts.defs, "baz", .Method))
+}
+
+test "v32 round3 single-letter uppercase refs and multiline generic type aliases" {
+    // Conditional type with infer
+    let unwrap_facts = extract_file("r3_unwrap.ts", "type Unwrap<T> = T extends Array<infer U> ? U : T;\n", 0)
+    assert(!v32ta_has_ref(unwrap_facts.refs, "T"))
+    assert(!v32ta_has_ref(unwrap_facts.refs, "U"))
+
+    // Infer used in false branch after colon
+    let flip_facts = extract_file("r3_flip.ts", "type Flip<T> = T extends Array<infer U> ? never : U;\n", 0)
+    assert(!v32ta_has_ref(flip_facts.refs, "T"))
+    assert(!v32ta_has_ref(flip_facts.refs, "U"))
+
+    // Function type with generic params
+    let mapper_facts = extract_file("r3_mapper.ts", "type Mapper = <T>(x: T) => T;\n", 0)
+    assert(!v32ta_has_ref(mapper_facts.refs, "T"))
+
+    // Anonymous generic function expression
+    let anon_facts = extract_file("r3_anon.ts", "const f = function<T>(x: T): T { return x; };\n", 0)
+    assert(!v32ta_has_ref(anon_facts.refs, "T"))
+
+    // Generic object method and abstract class method
+    let obj_method_facts = extract_file("r3_obj.ts", "const obj = { map<T>(x: T): T { return x; } };\n", 0)
+    assert(!v32ta_has_ref(obj_method_facts.refs, "T"))
+    let abs_method_facts = extract_file("r3_abs.ts", "abstract class Base { abstract run<T>(x: T): T; }\n", 0)
+    assert(!v32ta_has_ref(abs_method_facts.refs, "T"))
+
+    // Bindings: default param, catch param, destructured param
+    let def_param_facts = extract_file("r3_defp.ts", "function f(A = 1) { return A; }\n", 0)
+    assert(!v32ta_has_ref(def_param_facts.refs, "A"))
+    let catch_facts = extract_file("r3_catch.ts", "try {} catch (A) {}\n", 0)
+    assert(!v32ta_has_ref(catch_facts.refs, "A"))
+    let destruct_facts = extract_file("r3_destruct.ts", "function f({ A }: Props) { return A; }\n", 0)
+    assert(!v32ta_has_ref(destruct_facts.refs, "A"))
+
+    // Multiline generic type aliases keep T in scope until closing semicolon
+    let box_facts = extract_file("r3_box.ts", "type Box<T> = Promise<\n  T\n>;\n", 0)
+    assert(!v32ta_has_ref(box_facts.refs, "T"))
+    let handler_facts = extract_file("r3_handler.ts", "type Handler<T> = (\n x: T\n)\n => Promise<T>;\n", 0)
+    assert(!v32ta_has_ref(handler_facts.refs, "T"))
+
+    // Positive assertions: clear reference contexts still emit A / F refs
+    let pos_member = extract_file("r3_pos_m.ts", "import * as A from './a';\nA.foo();\n", 0)
+    assert(v32ta_has_ref(pos_member.refs, "A"))
+    let pos_jsx = extract_file("r3_pos_j.tsx", "import { A } from './a';\nexport const view = () => <A/>;\n", 0)
+    assert(v32ta_has_ref(pos_jsx.refs, "A"))
+    let pos_call = extract_file("r3_pos_c.ts", "import { F } from './f';\nF();\n", 0)
+    assert(v32ta_has_ref(pos_call.refs, "F"))
+    let pos_type = extract_file("r3_pos_t.ts", "import type { A } from './a';\nconst x: A = null as any;\n", 0)
+    assert(v32ta_has_ref(pos_type.refs, "A"))
+}
+
+test "v32 round4 ts generic calls, arrow lt scope, abstract semi tparams, infer params" {
+    // 1. Generic calls/constructors and `new A` emit refs for A
+    let call_gen = extract_file("r4_call_gen.ts", "A<B>();\n", 0)
+    assert(v32ta_has_ref(call_gen.refs, "A"))
+    let new_gen = extract_file("r4_new_gen.ts", "const x = new A<B>();\n", 0)
+    assert(v32ta_has_ref(new_gen.refs, "A"))
+    let new_bare = extract_file("r4_new_bare.ts", "const x = new A;\n", 0)
+    assert(v32ta_has_ref(new_bare.refs, "A"))
+
+    // 2. Unmatched `<` in an expression-bodied generic arrow must not extend the T scope past `;`
+    let arrow_lt = extract_file("r4_arrow_lt.ts", "const f = <T>(x: T) => x < 1;\nconst y: T = z;\n", 0)
+    let t_ref_lines: Vec<u64> = []
+    for r in arrow_lt.refs {
+        if (r.name == "T") {
+            t_ref_lines.push(r.line)
+        }
+    }
+    assert(t_ref_lines.len() == 1)
+    assert(t_ref_lines[0] == 2)
+
+    // 3. Generic abstract/interface methods ending in `;` keep T in scope
+    let abs_semi = extract_file("r4_abs_semi.ts", "abstract class Base { abstract run<T>(x: T); }\ninterface I { run<T>(x: T); }\n", 0)
+    assert(!v32ta_has_ref(abs_semi.refs, "T"))
+
+    // 4. `infer U` in generic method and arrow return types is a tparam, not a ref
+    let infer_method = extract_file("r4_infer_method.ts", "class M {\n  map<T>(x: T): T extends infer U ? never : U {\n    return x as any;\n  }\n}\n", 0)
+    assert(!v32ta_has_ref(infer_method.refs, "T"))
+    assert(!v32ta_has_ref(infer_method.refs, "U"))
+    let infer_arrow = extract_file("r4_infer_arrow.ts", "const mapArrow = <T>(x: T): T extends infer U ? never : U => x as any;\n", 0)
+    assert(!v32ta_has_ref(infer_arrow.refs, "T"))
+    assert(!v32ta_has_ref(infer_arrow.refs, "U"))
+}
+
+test "v32 round5 ts generic call refs, class method infer mask, and multiline arrow return type" {
+    // 1. Bare generic calls/constructors and typed calls emit refs for callee and type args
+    let call_gen = extract_file("r5_call_gen.ts", "A<B>();\n", 0)
+    assert(v32ta_has_ref(call_gen.refs, "A"))
+    assert(v32ta_has_ref(call_gen.refs, "B"))
+    let new_gen = extract_file("r5_new_gen.ts", "const x = new A<B>();\n", 0)
+    assert(v32ta_has_ref(new_gen.refs, "A"))
+    assert(v32ta_has_ref(new_gen.refs, "B"))
+    let typed_call = extract_file("r5_typed_call.ts", "foo<T>(x);\n", 0)
+    assert(v32ta_has_ref(typed_call.refs, "foo"))
+    assert(v32ta_has_ref(typed_call.refs, "T"))
+    let abs_semi = extract_file("r5_abs_semi.ts", "abstract class Base { abstract run<T>(x: T); }\ninterface I { run<T>(x: T); }\n", 0)
+    assert(!v32ta_has_ref(abs_semi.refs, "T"))
+
+    // 2. Class method `infer U` in return type is a tparam across the method body
+    let infer_method = extract_file("r5_infer_method.ts", "class M { map<T>(x: T): T extends infer U ? U : T { let y: U; return y as any; } }\n", 0)
+    assert(!v32ta_has_ref(infer_method.refs, "U"))
+    assert(!v32ta_has_ref(infer_method.refs, "T"))
+
+    // 3. Multiline arrow return type in interface method tracks angle depth past `=>`
+    let iface_arrow = extract_file("r5_iface_arrow.ts", "interface I { run<T>(x: T): () => Promise<\n T\n> | T; }\n", 0)
+    assert(!v32ta_has_ref(iface_arrow.refs, "T"))
+    let arrow_lt = extract_file("r5_arrow_lt.ts", "const f = <T>(x: T) => x < 1;\nconst y: T = z;\n", 0)
+    let t_ref_lines: Vec<u64> = []
+    for r in arrow_lt.refs {
+        if (r.name == "T") {
+            t_ref_lines.push(r.line)
+        }
+    }
+    assert(t_ref_lines.len() == 1)
+    assert(t_ref_lines[0] == 2)
+}
+
+test "v32 round6 exact member-body generic tparams and arrow angle tracking" {
+    // 1. Expression-bodied generic arrow stops at ASI newline; T on line 2 is a ref
+    let arrow_lt = extract_file("r6_arrow_lt.ts", "const f = <T>(x: T) => x < 1\nconst y: T = z;\n", 0)
+    let t_ref_lines: Vec<u64> = []
+    for r in arrow_lt.refs {
+        if (r.name == "T") {
+            t_ref_lines.push(r.line)
+        }
+    }
+    assert(t_ref_lines.len() == 1)
+    assert(t_ref_lines[0] == 2)
+
+    // 2. Class/interface member-level generic methods without param types suppress T
+    let iface_semi = extract_file("r6_iface_semi.ts", "interface I { run<T>(); }\n", 0)
+    assert(!v32ta_has_ref(iface_semi.refs, "T"))
+    let class_semi = extract_file("r6_class_semi.ts", "class C { run<T>(); }\n", 0)
+    assert(!v32ta_has_ref(class_semi.refs, "T"))
+
+    // 3. Generic calls inside function/method bodies still emit T refs
+    let fn_call = extract_file("r6_fn_call.ts", "function f() { foo<T>({ a: 1 }); }\n", 0)
+    assert(v32ta_has_ref(fn_call.refs, "T"))
+    let method_call = extract_file("r6_method_call.ts", "class C { m() { foo<T>({ a: 1 }); } }\n", 0)
+    assert(v32ta_has_ref(method_call.refs, "T"))
+
+    // 4. Interface method return type tracks angles across newline
+    let iface_arrow = extract_file("r6_iface_arrow.ts", "interface I { run<T>(x: T): () => Promise<\n T\n> | T; }\n", 0)
+    assert(!v32ta_has_ref(iface_arrow.refs, "T"))
+}
+
+test "v32 round7 field initializer generic call, object-type generic method, and colon arrow angle scope" {
+    // 1. Field initializer generic call is not a method signature; T is a ref
+    let field_init = extract_file("r7_field_init.ts", "class C { x = foo<T>(); }\n", 0)
+    assert(v32ta_has_ref(field_init.refs, "T"))
+
+    // 2. Object-type generic method with typed params keeps T out of refs
+    let type_handler = extract_file("r7_type_handler.ts", "type Handler = { run<T>(x: T); };\n", 0)
+    assert(!v32ta_has_ref(type_handler.refs, "T"))
+
+    // 3. Value arrow with colon return type stops angle tracking at `=>`; T on line 2 is a ref
+    let arrow_colon = extract_file("r7_arrow_colon.ts", "const f = <T>(x: T): T => x < 1\nconst y: T = z;\n", 0)
+    let t_ref_lines: Vec<u64> = []
+    for r in arrow_colon.refs {
+        if (r.name == "T") {
+            t_ref_lines.push(r.line)
+        }
+    }
+    assert(t_ref_lines.len() == 1)
+    assert(t_ref_lines[0] == 2)
+}
