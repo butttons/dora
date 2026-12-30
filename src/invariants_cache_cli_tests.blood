@@ -1,22 +1,39 @@
 namespace dora
 
-priv fn sort_strs(mut xs: Vec<str>) {
-    xs.sort_by { a, b => cmp_text(a, b) }
-}
-
-priv fn sorted_edge_paths(g: CodeGraph, idxs: [u64]) -> Vec<str> {
-    let out: Vec<str> = Vec.with_capacity(idxs.len())
-    for idx in idxs {
-        out.push(g.files[idx].path.clone())
+priv fn assert_dir_empty(dir_path: str) needs { std.sys.Fs } {
+    if (!(std.sys.Fs.exists(dir_path) catch { std.sys.IoError { .. } => false })) { return }
+    let w = walk.Walk.new(walk.Options.new([std.path.OsPath.from_str(dir_path)]))
+    loop {
+        match (w.next()) {
+            .Some(entry) => assert(entry.kind != .File),
+            .None => break,
+        }
     }
-    sort_strs(mut out)
-    out
 }
 
 priv fn assert_graph_parity(a: CodeGraph, b: CodeGraph) {
     assert(a.files.len() == b.files.len())
     assert(a.resolved.edges.len() == b.resolved.edges.len())
     assert(a.resolved.unresolved_internal.len() == b.resolved.unresolved_internal.len())
+    assert(a.resolved.internal_total == b.resolved.internal_total)
+    assert(a.resolved.internal_resolved == b.resolved.internal_resolved)
+    assert(a.resolved.external_count == b.resolved.external_count)
+
+    for i in 0..a.resolved.edges.len() {
+        let ea = a.resolved.edges[i]
+        let eb = b.resolved.edges[i]
+        assert(ea.from_idx == eb.from_idx)
+        assert(ea.to_idx == eb.to_idx)
+        assert(ea.specifier == eb.specifier)
+        assert(ea.names.len() == eb.names.len())
+        for j in 0..ea.names.len() {
+            assert(ea.names[j] == eb.names[j])
+        }
+        assert(ea.is_reexport == eb.is_reexport)
+        assert(ea.is_star == eb.is_star)
+        assert(ea.is_mod_decl == eb.is_mod_decl)
+        assert(ea.line == eb.line)
+    }
 
     for i in 0..a.files.len() {
         let fa = a.files[i]
@@ -33,14 +50,21 @@ priv fn assert_graph_parity(a: CodeGraph, b: CodeGraph) {
             assert(fa.defs[j].exported == fb.defs[j].exported)
             assert(fa.defs[j].start_line == fb.defs[j].start_line)
             assert(fa.defs[j].end_line == fb.defs[j].end_line)
+            assert(fa.defs[j].signature == fb.defs[j].signature)
+            assert(fa.defs[j].enclosing == fb.defs[j].enclosing)
             assert(fa.defs[j].complexity == fb.defs[j].complexity)
             assert(fa.defs[j].param_count == fb.defs[j].param_count)
         }
         for j in 0..fa.imports.len() {
             assert(fa.imports[j].specifier == fb.imports[j].specifier)
             assert(fa.imports[j].names.len() == fb.imports[j].names.len())
+            for k in 0..fa.imports[j].names.len() {
+                assert(fa.imports[j].names[k] == fb.imports[j].names[k])
+            }
             assert(fa.imports[j].is_reexport == fb.imports[j].is_reexport)
             assert(fa.imports[j].is_star == fb.imports[j].is_star)
+            assert(fa.imports[j].is_type_only == fb.imports[j].is_type_only)
+            assert(fa.imports[j].is_mod_decl == fb.imports[j].is_mod_decl)
             assert(fa.imports[j].line == fb.imports[j].line)
         }
         for j in 0..fa.refs.len() {
@@ -50,27 +74,22 @@ priv fn assert_graph_parity(a: CodeGraph, b: CodeGraph) {
             assert(fa.refs[j].enclosing == fb.refs[j].enclosing)
         }
 
-        let a_deps = sorted_edge_paths(a, a.out_edges[i])
-        let b_deps = sorted_edge_paths(b, b.out_edges[i])
-        assert(a_deps.len() == b_deps.len())
-        for j in 0..a_deps.len() {
-            assert(a_deps[j] == b_deps[j])
+        // Exact adjacency order preserved (no sorting away ordering differences).
+        assert(a.out_edges[i].len() == b.out_edges[i].len())
+        for j in 0..a.out_edges[i].len() {
+            assert(a.files[a.out_edges[i][j]].path == b.files[b.out_edges[i][j]].path)
         }
-
-        let a_rdeps = sorted_edge_paths(a, a.in_edges[i])
-        let b_rdeps = sorted_edge_paths(b, b.in_edges[i])
-        assert(a_rdeps.len() == b_rdeps.len())
-        for j in 0..a_rdeps.len() {
-            assert(a_rdeps[j] == b_rdeps[j])
+        assert(a.in_edges[i].len() == b.in_edges[i].len())
+        for j in 0..a.in_edges[i].len() {
+            assert(a.files[a.in_edges[i][j]].path == b.files[b.in_edges[i][j]].path)
         }
     }
+    assert(format_map_json(query_map(a)) == format_map_json(query_map(b)))
+    assert(format_health_json(query_health(a, .Unresolved)) == format_health_json(query_health(b, .Unresolved)))
 }
 
 priv fn assert_no_tmp_files(dir_path: str) needs { std.sys.Fs } {
-    let exists = std.sys.Fs.exists(dir_path) catch { std.sys.IoError { .. } => false }
-    if (!exists) {
-        return
-    }
+    if (!(std.sys.Fs.exists(dir_path) catch { std.sys.IoError { .. } => false })) { return }
     let w = walk.Walk.new(walk.Options.new([std.path.OsPath.from_str(dir_path)]))
     loop {
         match (w.next()) {
@@ -84,21 +103,14 @@ priv fn assert_no_tmp_files(dir_path: str) needs { std.sys.Fs } {
 }
 
 priv fn json_parse_strict(raw: str) -> std.json.Value {
-    std.json.Value.parse(raw) catch {
-        std.json.Bad { .. } => {
-            assert(false)
-            std.json.Value.Null
-        },
-    }
+    std.json.Value.parse(raw) catch { std.json.Bad { .. } => { assert(false); std.json.Value.Null } }
 }
 
 priv fn json_obj_get(val: std.json.Value, key: str) -> Option<std.json.Value> {
     match (val) {
         .Object { keys, values } => {
             for i in 0..keys.len() {
-                if (keys[i] == key) {
-                    return .Some(values[i].clone())
-                }
+                if (keys[i] == key) { return .Some(values[i].clone()) }
             }
             .None
         },
@@ -109,20 +121,14 @@ priv fn json_obj_get(val: std.json.Value, key: str) -> Option<std.json.Value> {
 priv fn json_expect_str(val: std.json.Value, key: str) -> str {
     match (json_obj_get(val, key)) {
         .Some(.Str { value }) => value,
-        _ => {
-            assert(false)
-            ""
-        },
+        _ => { assert(false); "" },
     }
 }
 
 priv fn json_expect_num_text(val: std.json.Value, key: str) -> str {
     match (json_obj_get(val, key)) {
         .Some(.Number { value }) => value.text,
-        _ => {
-            assert(false)
-            ""
-        },
+        _ => { assert(false); "" },
     }
 }
 
@@ -210,7 +216,7 @@ test "test_cac_01_cold_warm_incremental_parity" {
             assert(fresh_graph.reparsed == 4)
             assert_graph_parity(warm_graph, fresh_graph)
             assert_no_tmp_files(std.path.join(warm_cache.path(), "dora"))
-            assert_no_tmp_files(std.path.join(cold_cache.path(), "dora"))
+            assert_dir_empty(cold_cache.path())
         }
     }
 }
@@ -271,23 +277,31 @@ test "test_cac_02_truncation_bitflip_and_tmp_hygiene" {
                 assert(decode_cache(mutated).is_none())
             }
 
-            // Bit-flipped payloads across the whole file: zero panics.
+            // Bit-flipped payloads across the whole file: CRC32C MUST reject every flip.
             let step = if (valid_bin.len() > 32) { valid_bin.len() / 16 } else { 1 }
             let off: u64 = 12
             while (off < valid_bin.len()) {
                 let flipped = valid_bin.clone()
                 flipped[off] = flipped[off] ^ 0xFF
-                let _ = decode_cache(flipped)
+                assert(decode_cache(flipped).is_none())
                 off += step
             }
 
-            // Corrupt resolved cache truncation & header flips.
+            // Corrupt resolved cache truncation, header flips, and payload bit-flips.
             assert(decode_resolved(valid_res[0..0], "sig").is_none())
             assert(decode_resolved(valid_res[0..4], "sig").is_none())
             assert(decode_resolved(valid_res[0..(valid_res.len() / 2)], "sig").is_none())
             let bad_res = valid_res.clone()
             bad_res[0] = bad_res[0] ^ 0x01
             assert(decode_resolved(bad_res, "sig").is_none())
+            let r_step = if (valid_res.len() > 16) { valid_res.len() / 8 } else { 1 }
+            let r_off: u64 = 8
+            while (r_off < valid_res.len()) {
+                let r_flip = valid_res.clone()
+                r_flip[r_off] = r_flip[r_off] ^ 0xFF
+                assert(decode_resolved(r_flip, "sig").is_none())
+                r_off += r_step
+            }
 
             // Write truncated cache + corrupted resolved cache, verify clean self-heal.
             std.sys.Fs.write_atomic(bin_path, valid_bin[0..(valid_bin.len() / 2)])?
@@ -457,9 +471,13 @@ test "test_cli_01_json_escaping_torture" {
         },
         _ => assert(false),
     }
+
+    let err_msg = "bad\"cmd\\test\n\t\r"
+    let v_err = json_parse_strict(format_error_json(err_msg))
+    assert(json_expect_str(v_err, "error") == err_msg)
 }
 
-priv fn assert_mcp_error(mut server: jsonrpc.Server<McpHandler>, req: str, expected_code: i32) {
+priv fn assert_mcp_error(mut server: jsonrpc.Server<McpHandler>, req: str, expected_id: Option<str>, expected_code: i32) {
     let resp = server.handle_str(req)
     let .Some(raw) = resp else {
         assert(false)
@@ -467,6 +485,13 @@ priv fn assert_mcp_error(mut server: jsonrpc.Server<McpHandler>, req: str, expec
     }
     let v = json_parse_strict(raw)
     assert(json_expect_str(v, "jsonrpc") == "2.0")
+    match (expected_id) {
+        .Some(id_txt) => assert(json_expect_num_text(v, "id") == id_txt),
+        .None => match (json_obj_get(v, "id")) {
+            .Some(.Null) | .None => {},
+            _ => assert(false),
+        },
+    }
     match (json_obj_get(v, "error")) {
         .Some(err_obj) => {
             let code_txt = json_expect_num_text(err_obj, "code")
@@ -506,7 +531,19 @@ test "test_cli_02_mcp_jsonrpc_contract" {
     match (json_obj_get(v_list, "result")) {
         .Some(res) => {
             match (json_obj_get(res, "tools")) {
-                .Some(.List { items }) => assert(items.len() == 7),
+                .Some(.List { items }) => {
+                    let expected_tools: Vec<str> = ["map", "ls", "inspect", "refs", "impact", "path", "health"]
+                    assert(items.len() == expected_tools.len())
+                    for nm in expected_tools {
+                        let found = false
+                        for idx in 0..items.len() {
+                            if (json_expect_str(items[idx], "name") == nm) {
+                                found = true
+                            }
+                        }
+                        assert(found)
+                    }
+                },
                 _ => assert(false),
             }
         },
@@ -537,18 +574,19 @@ test "test_cli_02_mcp_jsonrpc_contract" {
     assert(server.handle_str(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none())
 
     // -32602 missing / invalid params
-    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":10,"method":"tools/call"}"#, jsonrpc.ERR_INVALID_PARAMS)
-    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{}}"#, jsonrpc.ERR_INVALID_PARAMS)
-    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"inspect","arguments":{}}}"#, jsonrpc.ERR_INVALID_PARAMS)
-    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"refs","arguments":{}}}"#, jsonrpc.ERR_INVALID_PARAMS)
-    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"impact","arguments":{"diff":true}}}"#, jsonrpc.ERR_INVALID_PARAMS)
-    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"path","arguments":{"from":"a"}}}"#, jsonrpc.ERR_INVALID_PARAMS)
-    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"health","arguments":{"mode":"bogus"}}}"#, jsonrpc.ERR_INVALID_PARAMS)
-    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"map","arguments":{"limit":"nope"}}}"#, jsonrpc.ERR_INVALID_PARAMS)
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":10,"method":"tools/call"}"#, .Some("10"), jsonrpc.ERR_INVALID_PARAMS)
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{}}"#, .Some("11"), jsonrpc.ERR_INVALID_PARAMS)
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"inspect","arguments":{}}}"#, .Some("12"), jsonrpc.ERR_INVALID_PARAMS)
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"refs","arguments":{}}}"#, .Some("13"), jsonrpc.ERR_INVALID_PARAMS)
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"impact","arguments":{"diff":true}}}"#, .Some("14"), jsonrpc.ERR_INVALID_PARAMS)
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"path","arguments":{"from":"a"}}}"#, .Some("15"), jsonrpc.ERR_INVALID_PARAMS)
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"health","arguments":{"mode":"bogus"}}}"#, .Some("16"), jsonrpc.ERR_INVALID_PARAMS)
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"map","arguments":{"limit":"nope"}}}"#, .Some("17"), jsonrpc.ERR_INVALID_PARAMS)
 
-    // -32601 unknown method
-    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":20,"method":"does/not_exist"}"#, jsonrpc.ERR_METHOD_NOT_FOUND)
+    // -32601 unknown tool & unknown method
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"no_such_tool","arguments":{}}}"#, .Some("19"), jsonrpc.ERR_METHOD_NOT_FOUND)
+    assert_mcp_error(mut server, r#"{"jsonrpc":"2.0","id":20,"method":"does/not_exist"}"#, .Some("20"), jsonrpc.ERR_METHOD_NOT_FOUND)
 
     // -32700 malformed JSON
-    assert_mcp_error(mut server, r#"{not valid json"#, jsonrpc.ERR_PARSE_ERROR)
+    assert_mcp_error(mut server, r#"{not valid json"#, .None, jsonrpc.ERR_PARSE_ERROR)
 }

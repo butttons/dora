@@ -66,11 +66,13 @@ priv fn resolve_c_import(norm_root: str, file_by_path: Map<str, u64>, abs_p: str
     if (file_by_path.lookup(rel_cand) is .Some(idx)) {
         return ResolveOutcome { status: .Resolved, target_idx: idx }
     }
-    if (!norm_root.is_empty() && norm_root != ".") {
-        let root_cand = join_norm(norm_root, clean)
-        if (file_by_path.lookup(root_cand) is .Some(idx)) {
-            return ResolveOutcome { status: .Resolved, target_idx: idx }
-        }
+    let root_cand = if (norm_root.is_empty() || norm_root == ".") {
+        strip_leading_dot_slash(norm_path(clean))
+    } else {
+        join_norm(norm_root, clean)
+    }
+    if (file_by_path.lookup(root_cand) is .Some(idx)) {
+        return ResolveOutcome { status: .Resolved, target_idx: idx }
     }
     ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
 }

@@ -1,6 +1,30 @@
 namespace dora
 
-priv const CACHE_VERSION: u32 = 5
+priv const CACHE_VERSION: u32 = 6
+
+priv fn append_crc32c(move b: std.bytes.Bytes) -> Vec<u8> {
+    let out = std.bytes.Bytes.into_vec(move b)
+    let c = std.hash.crc32c(out)
+    out.push((c & 0xFF).to_u8())
+    out.push(((c >> 8) & 0xFF).to_u8())
+    out.push(((c >> 16) & 0xFF).to_u8())
+    out.push(((c >> 24) & 0xFF).to_u8())
+    out
+}
+
+priv fn has_valid_crc32c(bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if (n < 4) {
+        return false
+    }
+    let payload = bytes[0..(n - 4)]
+    let expected =
+        bytes[n - 4].to_u32() |
+        (bytes[n - 3].to_u32() << 8) |
+        (bytes[n - 2].to_u32() << 16) |
+        (bytes[n - 1].to_u32() << 24)
+    std.hash.crc32c(payload) == expected
+}
 
 @overflow(wrap)
 priv fn fnv1a_64(s: str) -> u64 {
@@ -210,11 +234,14 @@ pub fn encode_cache(files: [FileFacts]) -> Vec<u8> {
             put_str(mut b, rf.enclosing)
         }
     }
-    std.bytes.Bytes.into_vec(move b)
+    append_crc32c(move b)
 }
 
 pub fn decode_cache(bytes: [u8]) -> Option<Vec<FileFacts>> {
-    let r = std.bytes.Reader.new(bytes)
+    if (!has_valid_crc32c(bytes)) {
+        return .None
+    }
+    let r = std.bytes.Reader.new(bytes[0..(bytes.len() - 4)])
     let magic = r.take(4)?
     if (magic.len() != 4 || magic[0] != 68 || magic[1] != 79 || magic[2] != 82 || magic[3] != 65) {
         return .None
@@ -388,11 +415,14 @@ pub fn encode_resolved(manifest_sig: str, res: ResolvedProject) -> Vec<u8> {
         put_str(mut b, u.specifier)
         b.push_u64_le(u.line)
     }
-    std.bytes.Bytes.into_vec(move b)
+    append_crc32c(move b)
 }
 
 pub fn decode_resolved(bytes: [u8], expected_sig: str) -> Option<ResolvedProject> {
-    let r = std.bytes.Reader.new(bytes)
+    if (!has_valid_crc32c(bytes)) {
+        return .None
+    }
+    let r = std.bytes.Reader.new(bytes[0..(bytes.len() - 4)])
     let magic = r.take(4)?
     if (magic.len() != 4 || magic[0] != 68 || magic[1] != 82 || magic[2] != 69 || magic[3] != 83) {
         return .None

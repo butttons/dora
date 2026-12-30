@@ -123,7 +123,11 @@ pub fn load_or_refresh(root: str, no_cache: bool) -> ScanSummary needs { std.sys
         }
     }
 
-    let cache_path_opt: Option<str> = try { cache_path_for(root)? }
+    let cache_path_opt: Option<str> = if (no_cache) {
+        .None
+    } else {
+        try { cache_path_for(root)? }
+    }
     let cache_path = cache_path_opt ?? ""
     let loaded: Option<Vec<FileFacts>> = if (no_cache || cache_path.is_empty()) {
         .None
@@ -219,7 +223,7 @@ pub fn load_or_refresh(root: str, no_cache: bool) -> ScanSummary needs { std.sys
     }
     merged.sort_by { a, b => cmp_str(a.path, b.path) }
 
-    let need_save = !cache_hit || reparsed_count > 0 || had_deleted
+    let need_save = !no_cache && (!cache_hit || reparsed_count > 0 || had_deleted)
     if (need_save && !cache_path.is_empty()) {
         let _ = try { save_cache(cache_path, merged)? }
     }
