@@ -17,6 +17,10 @@ pub fn detect_lang(path: str) -> Lang {
     .Unknown
 }
 
+pub fn is_c_path(path: str) -> bool {
+    path.ends_with(".c") || path.ends_with(".h")
+}
+
 pub fn extract_file(path: str, src: str, mtime_ns: u64) -> FileFacts {
     let lang = detect_lang(path)
     let loc = count_lines(src)
@@ -37,10 +41,15 @@ pub fn extract_file(path: str, src: str, mtime_ns: u64) -> FileFacts {
         .Sql => { let toks = lex(src, lang); extract_sql(src, toks) },
         .Markdown => extract_markdown(src),
         .Unknown => {
-            let ed: Vec<SymbolDef> = []
-            let ei: Vec<ImportEntry> = []
-            let er: Vec<RefSite> = []
-            (ed, ei, er)
+            if (is_c_path(path)) {
+                let toks = lex(src, .Go)
+                extract_c(src, toks)
+            } else {
+                let ed: Vec<SymbolDef> = []
+                let ei: Vec<ImportEntry> = []
+                let er: Vec<RefSite> = []
+                (ed, ei, er)
+            }
         },
     }
     FileFacts {

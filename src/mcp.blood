@@ -15,11 +15,19 @@ pub struct McpHandler {
     pub graph: CodeGraph,
 }
 
-priv fn mcp_parse_health_mode(raw: str) -> HealthMode {
-    if (raw == "cycles") { .Cycles }
-    else if (raw == "dead") { .Dead }
-    else if (raw == "smells") { .Smells }
-    else { .Unresolved }
+priv fn mcp_parse_health_mode(raw: str) -> Option<HealthMode> {
+    if (raw == "cycles") { .Some(.Cycles) }
+    else if (raw == "dead") { .Some(.Dead) }
+    else if (raw == "smells") { .Some(.Smells) }
+    else if (raw == "unresolved") { .Some(.Unresolved) }
+    else { .None }
+}
+
+priv fn mcp_bad_param(msg: str) -> jsonrpc.RpcError {
+    jsonrpc.RpcError {
+        code: jsonrpc.ERR_INVALID_PARAMS,
+        message: msg.clone(),
+    }
 }
 
 priv fn mcp_dispatch_tool(g: CodeGraph, name: str, args_cur: Option<std.json.Cursor>) -> str fails { jsonrpc.RpcError } {
@@ -31,54 +39,83 @@ priv fn mcp_dispatch_tool(g: CodeGraph, name: str, args_cur: Option<std.json.Cur
     let to_t = ""
     let mode_s = "unresolved"
     let is_diff = false
+    let base_ref = ""
 
     if (args_cur is .Some(ac)) {
-        let lim_opt = ac.opt_u64("limit") catch { std.json.Bad { .. } => .None }
+        let lim_opt = ac.opt_u64("limit") catch {
+            std.json.Bad { .. } => fail mcp_bad_param("invalid type for 'limit': expected non-negative integer"),
+        }
         if lim_opt is .Some(v) {
             limit = v
         }
-        let dep_opt = ac.opt_u64("depth") catch { std.json.Bad { .. } => .None }
+        let dep_opt = ac.opt_u64("depth") catch {
+            std.json.Bad { .. } => fail mcp_bad_param("invalid type for 'depth': expected non-negative integer"),
+        }
         if dep_opt is .Some(v) {
             depth = v
         }
-        let tgt_opt = ac.opt_str("target") catch { std.json.Bad { .. } => .None }
+        let tgt_opt = ac.opt_str("target") catch {
+            std.json.Bad { .. } => fail mcp_bad_param("invalid type for 'target': expected string"),
+        }
         if tgt_opt is .Some(v) {
             target = v
         }
+        let sym_opt = ac.opt_str("symbol") catch {
+            std.json.Bad { .. } => fail mcp_bad_param("invalid type for 'symbol': expected string"),
+        }
         if (target.is_empty()) {
-            let sym_opt = ac.opt_str("symbol") catch { std.json.Bad { .. } => .None }
             if sym_opt is .Some(v) {
                 target = v
             }
         }
+        let f_opt = ac.opt_str("file") catch {
+            std.json.Bad { .. } => fail mcp_bad_param("invalid type for 'file': expected string"),
+        }
         if (target.is_empty()) {
-            let f_opt = ac.opt_str("file") catch { std.json.Bad { .. } => .None }
             if f_opt is .Some(v) {
                 target = v
             }
         }
-        let dir_opt = ac.opt_str("dir") catch { std.json.Bad { .. } => .None }
-        let path_opt = ac.opt_str("path") catch { std.json.Bad { .. } => .None }
+        let dir_opt = ac.opt_str("dir") catch {
+            std.json.Bad { .. } => fail mcp_bad_param("invalid type for 'dir': expected string"),
+        }
+        let path_opt = ac.opt_str("path") catch {
+            std.json.Bad { .. } => fail mcp_bad_param("invalid type for 'path': expected string"),
+        }
         if dir_opt is .Some(v) {
             dir = v
         } else if path_opt is .Some(v) {
             dir = v
         }
-        let from_opt = ac.opt_str("from") catch { std.json.Bad { .. } => .None }
+        let from_opt = ac.opt_str("from") catch {
+            std.json.Bad { .. } => fail mcp_bad_param("invalid type for 'from': expected string"),
+        }
         if from_opt is .Some(v) {
             from_t = v
         }
-        let to_opt = ac.opt_str("to") catch { std.json.Bad { .. } => .None }
+        let to_opt = ac.opt_str("to") catch {
+            std.json.Bad { .. } => fail mcp_bad_param("invalid type for 'to': expected string"),
+        }
         if to_opt is .Some(v) {
             to_t = v
         }
-        let mode_opt = ac.opt_str("mode") catch { std.json.Bad { .. } => .None }
+        let mode_opt = ac.opt_str("mode") catch {
+            std.json.Bad { .. } => fail mcp_bad_param("invalid type for 'mode': expected string"),
+        }
         if mode_opt is .Some(v) {
             mode_s = v
         }
-        let diff_opt = ac.opt_bool("diff") catch { std.json.Bad { .. } => .None }
+        let diff_opt = ac.opt_bool("diff") catch {
+            std.json.Bad { .. } => fail mcp_bad_param("invalid type for 'diff': expected boolean"),
+        }
         if diff_opt is .Some(v) {
             is_diff = v
+        }
+        let base_opt = ac.opt_str("base") catch {
+            std.json.Bad { .. } => fail mcp_bad_param("invalid type for 'base': expected string"),
+        }
+        if base_opt is .Some(v) {
+            base_ref = v
         }
     }
 
@@ -89,22 +126,38 @@ priv fn mcp_dispatch_tool(g: CodeGraph, name: str, args_cur: Option<std.json.Cur
         return format_ls_text(query_ls(g, dir), limit)
     }
     if (name == "inspect") {
+        if (target.is_empty()) {
+            fail mcp_bad_param("missing required argument: 'target'")
+        }
         return format_inspect_text(query_inspect(g, target), limit)
     }
     if (name == "refs") {
+        if (target.is_empty()) {
+            fail mcp_bad_param("missing required argument: 'symbol'")
+        }
         return format_refs_text(query_refs(g, target), limit)
     }
     if (name == "impact") {
-        if (is_diff) {
-            return format_impact_text(query_impact(g, target, depth), limit)
+        if (is_diff || !base_ref.is_empty()) {
+            fail mcp_bad_param("diff/base modes are not supported over MCP stdio; use CLI dora impact --diff or --base")
+        }
+        if (target.is_empty()) {
+            fail mcp_bad_param("missing required argument: 'target'")
         }
         return format_impact_text(query_impact(g, target, depth), limit)
     }
     if (name == "path") {
+        if (from_t.is_empty() || to_t.is_empty()) {
+            fail mcp_bad_param("missing required arguments: 'from' and 'to'")
+        }
         return format_path_text(query_path(g, from_t, to_t))
     }
     if (name == "health") {
-        return format_health_text(query_health(g, mcp_parse_health_mode(mode_s)), limit)
+        let mode = match (mcp_parse_health_mode(mode_s)) {
+            .Some(m) => m,
+            .None => fail mcp_bad_param("invalid health mode: '$mode_s' (expected cycles|dead|smells|unresolved)"),
+        }
+        return format_health_text(query_health(g, mode), limit)
     }
     fail jsonrpc.RpcError {
         code: jsonrpc.ERR_METHOD_NOT_FOUND,
@@ -123,7 +176,7 @@ impl jsonrpc.Handler for McpHandler {
             },
         }
         if (method == "initialize") {
-            let init_json = r#"{"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"dora","version":"3.1.0"}}"#
+            let init_json = r#"{"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"dora","version":"3.2.0"}}"#
             out.raw(init_json) catch {
                 jsonrpc.Error { .. } => fail jsonrpc.RpcError {
                     code: jsonrpc.ERR_INTERNAL_ERROR,
@@ -162,7 +215,7 @@ impl jsonrpc.Handler for McpHandler {
                 }
             }
             let args_cur = cur.opt_field("arguments") catch {
-                std.json.Bad { .. } => .None,
+                std.json.Bad { .. } => fail mcp_bad_param("invalid 'arguments' field"),
             }
             let text = mcp_dispatch_tool(h.graph, name, args_cur)?
             let res = McpToolResult {
@@ -188,22 +241,23 @@ impl jsonrpc.Handler for McpHandler {
 
 pub fn run_mcp_stdio(move g: CodeGraph) -> u8 needs { std.sys.Stdio } {
     let server = jsonrpc.Server.new<McpHandler>(McpHandler { graph: g })
-    let raw_in = std.bytes.Bytes.new()
-    try {
-        while (std.sys.Stdio.read_in(mut raw_in)? > 0) {}
-    } catch {
-        std.sys.IoError { .. } => {
-            std.sys.Stdio.eprintln("{\"error\":\"stdin read failed\"}")
-            return 1
-        },
-    }
-    let text = raw_in.to_str() catch {
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("{\"error\":\"stdin invalid utf-8\"}")
-            return 1
-        },
-    }
-    for line in text.lines() {
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    loop {
+        let line_opt = reader.next_line() catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("{\"error\":\"stdin read failed\"}")
+                return 1
+            },
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("{\"error\":\"stdin invalid utf-8\"}")
+                return 1
+            },
+            std.io.TooLong { .. } => {
+                std.sys.Stdio.eprintln("{\"error\":\"stdin line too long\"}")
+                return 1
+            },
+        }
+        let .Some(line) = line_opt else { break }
         let trimmed = line.trim()
         if (trimmed.is_empty()) {
             continue

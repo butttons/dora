@@ -66,7 +66,7 @@ pub fn query_health(g: CodeGraph, mode: HealthMode) -> HealthResult {
     let resolution_pct = if (internal_total > 0) {
         (internal_resolved.to_f64() * 100.0) / internal_total.to_f64()
     } else {
-        100.0
+        0.0
     }
 
     let cycles: Vec<CycleEntry> = []
@@ -81,8 +81,15 @@ pub fn query_health(g: CodeGraph, mode: HealthMode) -> HealthResult {
             for i in 0..n {
                 let _: Option<graph.NodeId> = try { cycle_graph.add_node(i)? }
             }
+            let seen_self: Set<u64> = Set.new()
             for e in g.resolved.edges {
-                if (e.is_mod_decl || e.from_idx >= n || e.to_idx >= n || e.from_idx == e.to_idx) {
+                if (e.is_mod_decl || e.from_idx >= n || e.to_idx >= n) {
+                    continue
+                }
+                if (e.from_idx == e.to_idx) {
+                    if (seen_self.insert(e.from_idx)) {
+                        cycles.push(CycleEntry { files: [g.files[e.from_idx].path.clone()] })
+                    }
                     continue
                 }
                 let from_id = graph.NodeId.from_u32(e.from_idx.to_u32())

@@ -1,0 +1,248 @@
+namespace dora
+
+priv fn c_complexity(src: str, toks: [Token], start_idx: u64, end_idx: u64) -> u64 {
+    let c: u64 = 1
+    let i = start_idx
+    while (i <= end_idx && i < toks.len()) {
+        let t = toks[i]
+        if (t.kind == .Ident) {
+            if (tok_is(src, t, "if") || tok_is(src, t, "for") || tok_is(src, t, "while") ||
+                tok_is(src, t, "case") || tok_is(src, t, "switch")) {
+                c += 1
+            }
+        } else if (t.kind == .AmpAmp || t.kind == .PipePipe || t.kind == .Question) {
+            c += 1
+        }
+        i += 1
+    }
+    c
+}
+
+priv fn c_is_control_kw(src: str, tok: Token) -> bool {
+    tok_is(src, tok, "if") || tok_is(src, tok, "else") || tok_is(src, tok, "for") ||
+    tok_is(src, tok, "while") || tok_is(src, tok, "do") || tok_is(src, tok, "switch") ||
+    tok_is(src, tok, "case") || tok_is(src, tok, "default") || tok_is(src, tok, "return") ||
+    tok_is(src, tok, "break") || tok_is(src, tok, "continue") || tok_is(src, tok, "goto") ||
+    tok_is(src, tok, "sizeof") || tok_is(src, tok, "alignof") || tok_is(src, tok, "typeof") ||
+    tok_is(src, tok, "typedef") || tok_is(src, tok, "struct") || tok_is(src, tok, "enum") ||
+    tok_is(src, tok, "union") || tok_is(src, tok, "static") || tok_is(src, tok, "extern") ||
+    tok_is(src, tok, "inline") || tok_is(src, tok, "const") || tok_is(src, tok, "volatile") ||
+    tok_is(src, tok, "unsigned") || tok_is(src, tok, "signed") || tok_is(src, tok, "void")
+}
+
+priv fn c_is_type_decl_kw(src: str, tok: Token) -> bool {
+    tok_is(src, tok, "struct") || tok_is(src, tok, "enum") || tok_is(src, tok, "union")
+}
+
+priv fn c_is_func_prefix_kw(src: str, tok: Token) -> bool {
+    tok_is(src, tok, "static") || tok_is(src, tok, "inline") || tok_is(src, tok, "extern") ||
+    tok_is(src, tok, "const") || tok_is(src, tok, "volatile") || tok_is(src, tok, "restrict") ||
+    tok_is(src, tok, "unsigned") || tok_is(src, tok, "signed") || tok_is(src, tok, "void") ||
+    tok_is(src, tok, "struct") || tok_is(src, tok, "enum") || tok_is(src, tok, "union")
+}
+
+pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
+    let n = toks.len()
+    let defs: Vec<SymbolDef> = []
+    let imports: Vec<ImportEntry> = []
+    let refs: Vec<RefSite> = []
+    let brace_depth: u64 = 0
+    let cur_fn = ""
+    let fn_depth: u64 = 0
+    let i: u64 = 0
+
+    while (i < n) {
+        let t = toks[i]
+
+        // Preprocessor directives: #include "foo.h", #define NAME ...
+        if (t.kind == .Hash && i + 1 < n && toks[i + 1].line == t.line) {
+            let dir = toks[i + 1]
+            let line = t.line
+            if (tok_is(src, dir, "include") && i + 2 < n && toks[i + 2].line == line) {
+                let target = toks[i + 2]
+                if (target.kind == .Str) {
+                    let spec = unquote_str(src, target)
+                    if (!spec.is_empty()) {
+                        imports.push(ImportEntry {
+                            specifier: spec,
+                            names: [],
+                            is_reexport: false,
+                            is_star: false,
+                            is_type_only: false,
+                            is_mod_decl: false,
+                            line: line,
+                        })
+                    }
+                }
+            } else if (tok_is(src, dir, "define") && brace_depth == 0 && i + 2 < n && toks[i + 2].line == line && toks[i + 2].kind == .Ident) {
+                let mname = tok_text(src, toks[i + 2])
+                defs.push(SymbolDef {
+                    name: mname,
+                    kind: .Const,
+                    exported: true,
+                    start_line: line,
+                    end_line: line,
+                    signature: line_slice_at(src, t.start),
+                    enclosing: "",
+                    complexity: 1,
+                    param_count: 0,
+                })
+            }
+            let p = i + 1
+            while (p < n && toks[p].line == line) {
+                p += 1
+            }
+            i = p
+            continue
+        }
+
+        if (t.kind == .LBrace) {
+            brace_depth += 1
+            i += 1
+            continue
+        }
+        if (t.kind == .RBrace) {
+            if (brace_depth > 0) { brace_depth -= 1 }
+            if (brace_depth < fn_depth) {
+                cur_fn = ""
+                fn_depth = 0
+            }
+            i += 1
+            continue
+        }
+
+        // Top-level typedef: `typedef struct { ... } Name;` or `typedef int my_int;`
+        if (brace_depth == 0 && t.kind == .Ident && tok_is(src, t, "typedef")) {
+            let start_line = t.line
+            let start_pos = t.start
+            let is_struct = false
+            let is_enum = false
+            let k = i + 1
+            let last_ident = ""
+            while (k < n && toks[k].kind != .Semi) {
+                let tk = toks[k]
+                if (tk.kind == .Ident && tok_is(src, tk, "struct")) {
+                    is_struct = true
+                } else if (tk.kind == .Ident && tok_is(src, tk, "enum")) {
+                    is_enum = true
+                }
+                if (tk.kind == .LBrace) {
+                    k = (match_delim(toks, k, .LBrace, .RBrace) ?? k) + 1
+                    continue
+                }
+                if (tk.kind == .Ident) {
+                    last_ident = tok_text(src, tk)
+                }
+                k += 1
+            }
+            let end_line = if (k < n) { toks[k].line } else { start_line }
+            if (!last_ident.is_empty()) {
+                let kind = if (is_struct) { SymbolKind.Struct }
+                    else if (is_enum) { SymbolKind.Enum }
+                    else { SymbolKind.TypeAlias }
+                defs.push(SymbolDef {
+                    name: last_ident,
+                    kind: kind,
+                    exported: true,
+                    start_line: start_line,
+                    end_line: end_line,
+                    signature: line_slice_at(src, start_pos),
+                    enclosing: "",
+                    complexity: 1,
+                    param_count: 0,
+                })
+            }
+            i = if (k < n) { k + 1 } else { k }
+            continue
+        }
+
+        // Top-level struct/enum/union definition: `struct Foo { ... };`
+        if (brace_depth == 0 && t.kind == .Ident && c_is_type_decl_kw(src, t) && i + 2 < n &&
+            toks[i + 1].kind == .Ident && toks[i + 2].kind == .LBrace) {
+            let tname = tok_text(src, toks[i + 1])
+            let close = match_delim(toks, i + 2, .LBrace, .RBrace) ?? (n - 1)
+            let kind = if (tok_is(src, t, "enum")) { SymbolKind.Enum } else { SymbolKind.Struct }
+            defs.push(SymbolDef {
+                name: tname,
+                kind: kind,
+                exported: true,
+                start_line: t.line,
+                end_line: toks[close].line,
+                signature: line_slice_at(src, t.start),
+                enclosing: "",
+                complexity: 1,
+                param_count: 0,
+            })
+            i = close + 1
+            continue
+        }
+
+        // Top-level function definition or prototype: `[static|extern|inline] <ret> name(params) { ... } | ;`
+        if (brace_depth == 0 && t.kind == .Ident && (!c_is_control_kw(src, t) || c_is_func_prefix_kw(src, t))) {
+            let is_static = tok_is(src, t, "static")
+            let k = i + 1
+            while (k < n && toks[k].kind != .Semi && toks[k].kind != .LBrace && toks[k].kind != .Eq && toks[k].kind != .LParen && toks[k].kind != .Hash) {
+                if (toks[k].kind == .Ident && tok_is(src, toks[k], "static")) {
+                    is_static = true
+                }
+                k += 1
+            }
+            if (k < n && toks[k].kind == .LParen && k >= i + 2 && toks[k - 1].kind == .Ident && !c_is_control_kw(src, toks[k - 1])) {
+                let close_p = match_delim(toks, k, .LParen, .RParen) ?? k
+                let after_p = close_p + 1
+                if (after_p < n && (toks[after_p].kind == .LBrace || toks[after_p].kind == .Semi)) {
+                    let fn_tok = toks[k - 1]
+                    let fname = tok_text(src, fn_tok)
+                    let pcount = count_params(toks, k, close_p)
+                    if (toks[after_p].kind == .LBrace) {
+                        let close_b = match_delim(toks, after_p, .LBrace, .RBrace) ?? (n - 1)
+                        let comp = c_complexity(src, toks, after_p, close_b)
+                        defs.push(SymbolDef {
+                            name: fname.clone(),
+                            kind: .Function,
+                            exported: !is_static,
+                            start_line: t.line,
+                            end_line: toks[close_b].line,
+                            signature: line_slice_at(src, fn_tok.start),
+                            enclosing: "",
+                            complexity: comp,
+                            param_count: pcount,
+                        })
+                        cur_fn = fname
+                        fn_depth = brace_depth + 1
+                        i = after_p
+                        continue
+                    } else {
+                        defs.push(SymbolDef {
+                            name: fname,
+                            kind: .Function,
+                            exported: !is_static,
+                            start_line: t.line,
+                            end_line: toks[after_p].line,
+                            signature: line_slice_at(src, fn_tok.start),
+                            enclosing: "",
+                            complexity: 1,
+                            param_count: pcount,
+                        })
+                        i = after_p + 1
+                        continue
+                    }
+                }
+            }
+        }
+
+        // Call refs inside function bodies
+        if (brace_depth > 0 && t.kind == .Ident && i + 1 < n && toks[i + 1].kind == .LParen && !c_is_control_kw(src, t)) {
+            refs.push(RefSite {
+                name: tok_text(src, t),
+                qualifier: "",
+                line: t.line,
+                enclosing: cur_fn.clone(),
+            })
+        }
+
+        i += 1
+    }
+
+    (defs, imports, refs)
+}

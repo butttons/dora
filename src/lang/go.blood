@@ -51,6 +51,226 @@ priv fn go_receiver_type(src: str, toks: [Token], open_p: u64, close_p: u64) -> 
     last_ident
 }
 
+priv fn go_is_builtin_type(name: str) -> bool {
+    name == "bool" || name == "byte" || name == "complex64" || name == "complex128" ||
+    name == "error" || name == "float32" || name == "float64" || name == "int" ||
+    name == "int8" || name == "int16" || name == "int32" || name == "int64" ||
+    name == "rune" || name == "string" || name == "uint" || name == "uint8" ||
+    name == "uint16" || name == "uint32" || name == "uint64" || name == "uintptr" ||
+    name == "any" || name == "comparable" || name == "chan" || name == "map" ||
+    name == "struct" || name == "interface" || name == "func" || name == "nil" ||
+    name == "true" || name == "false" || name == "iota"
+}
+
+priv fn go_scan_type_refs(
+    src: str,
+    toks: [Token],
+    start_idx: u64,
+    end_idx: u64,
+    enclosing: str,
+    mut refs: Vec<RefSite>,
+) {
+    let i = start_idx
+    while (i < end_idx) {
+        let t = toks[i]
+        if (t.kind == .Ident && !go_is_builtin_type(tok_text(src, t)) && !go_is_control_kw(src, t)) {
+            let name = tok_text(src, t)
+            if (name != "_") {
+                if (i + 2 < end_idx && toks[i + 1].kind == .Dot && toks[i + 2].kind == .Ident) {
+                    refs.push(RefSite {
+                        name: tok_text(src, toks[i + 2]),
+                        qualifier: name,
+                        line: toks[i + 2].line,
+                        enclosing: enclosing.clone(),
+                    })
+                    i += 3
+                    continue
+                }
+                refs.push(RefSite {
+                    name: name,
+                    qualifier: "",
+                    line: t.line,
+                    enclosing: enclosing.clone(),
+                })
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn go_scan_struct_body(
+    src: str,
+    toks: [Token],
+    open_brace: u64,
+    close_brace: u64,
+    owner: str,
+    mut refs: Vec<RefSite>,
+) {
+    let i = open_brace + 1
+    while (i < close_brace) {
+        if (toks[i].kind == .Semi || toks[i].kind == .Str) {
+            i += 1
+            continue
+        }
+        let field_line = toks[i].line
+        let line_end = i
+        while (line_end < close_brace) {
+            let tk = toks[line_end]
+            if (tk.kind == .Semi) {
+                break
+            }
+            if (tk.kind == .LBrace) {
+                let c = match_delim(toks, line_end, .LBrace, .RBrace) ?? close_brace
+                line_end = c + 1
+                if (line_end < close_brace) {
+                    field_line = toks[line_end].line
+                }
+                continue
+            }
+            if (tk.line > field_line) {
+                break
+            }
+            line_end += 1
+        }
+        // Strip trailing struct tag string
+        let type_end = line_end
+        if (type_end > i && toks[type_end - 1].kind == .Str) {
+            type_end -= 1
+        }
+        let k = i
+        // Skip field names: `a, b Type` -> type starts after last comma/ident pair
+        let looks_embedded = false
+        if (k < type_end && (toks[k].kind == .Star || toks[k].kind == .LBracket)) {
+            looks_embedded = true
+        } else if (k + 1 == type_end && toks[k].kind == .Ident) {
+            looks_embedded = true
+        } else if (k + 2 < type_end && toks[k].kind == .Ident && toks[k + 1].kind == .Dot) {
+            looks_embedded = true
+        } else if (k + 1 < type_end && toks[k].kind == .Ident && toks[k + 1].kind == .LBracket) {
+            looks_embedded = true
+        }
+        if (!looks_embedded) {
+            while (k < type_end && toks[k].kind == .Ident) {
+                k += 1
+                if (k < type_end && toks[k].kind == .Comma) {
+                    k += 1
+                } else {
+                    break
+                }
+            }
+        }
+        // Handle nested struct/interface literals inside field type
+        let scan = k
+        while (scan < type_end) {
+            if (toks[scan].kind == .LBrace) {
+                let c = match_delim(toks, scan, .LBrace, .RBrace) ?? type_end
+                if (scan > k && tok_is(src, toks[scan - 1], "struct")) {
+                    go_scan_struct_body(src, toks, scan, c, owner, mut refs)
+                }
+                scan = c + 1
+                continue
+            }
+            if (toks[scan].kind == .Ident && !go_is_builtin_type(tok_text(src, toks[scan])) && !go_is_control_kw(src, toks[scan])) {
+                let name = tok_text(src, toks[scan])
+                if (name != "_") {
+                    if (scan + 2 < type_end && toks[scan + 1].kind == .Dot && toks[scan + 2].kind == .Ident) {
+                        refs.push(RefSite {
+                            name: tok_text(src, toks[scan + 2]),
+                            qualifier: name,
+                            line: toks[scan + 2].line,
+                            enclosing: owner.clone(),
+                        })
+                        scan += 3
+                        continue
+                    }
+                    refs.push(RefSite {
+                        name: name,
+                        qualifier: "",
+                        line: toks[scan].line,
+                        enclosing: owner.clone(),
+                    })
+                }
+            }
+            scan += 1
+        }
+        i = if (line_end > i) {
+            if (line_end < close_brace && toks[line_end].kind == .Semi) { line_end + 1 } else { line_end }
+        } else {
+            i + 1
+        }
+    }
+}
+
+priv fn go_scan_interface_body(
+    src: str,
+    toks: [Token],
+    open_brace: u64,
+    close_brace: u64,
+    iface_name: str,
+    mut defs: Vec<SymbolDef>,
+    mut refs: Vec<RefSite>,
+) {
+    let i = open_brace + 1
+    while (i < close_brace) {
+        if (toks[i].kind == .Semi) {
+            i += 1
+            continue
+        }
+        let item_line = toks[i].line
+        let item_end = i
+        while (item_end < close_brace) {
+            let tk = toks[item_end]
+            if (tk.kind == .Semi) {
+                break
+            }
+            if (tk.kind == .LParen) {
+                let c = match_delim(toks, item_end, .LParen, .RParen) ?? close_brace
+                item_end = c + 1
+                continue
+            }
+            if (tk.kind == .LBracket) {
+                let c = match_delim(toks, item_end, .LBracket, .RBracket) ?? close_brace
+                item_end = c + 1
+                continue
+            }
+            if (tk.kind == .LBrace) {
+                let c = match_delim(toks, item_end, .LBrace, .RBrace) ?? close_brace
+                item_end = c + 1
+                continue
+            }
+            if (tk.line > item_line) {
+                break
+            }
+            item_end += 1
+        }
+        if (toks[i].kind == .Ident && i + 1 < item_end && toks[i + 1].kind == .LParen) {
+            let mname = tok_text(src, toks[i])
+            let close_p = match_delim(toks, i + 1, .LParen, .RParen) ?? (i + 1)
+            let pcount = count_params(toks, i + 1, close_p)
+            defs.push(SymbolDef {
+                name: mname.clone(),
+                kind: .Method,
+                exported: go_is_exported(src, toks[i]),
+                start_line: toks[i].line,
+                end_line: toks[item_end - 1].line,
+                signature: line_slice_at(src, toks[i].start),
+                enclosing: iface_name.clone(),
+                complexity: 1,
+                param_count: pcount,
+            })
+            go_scan_type_refs(src, toks, i + 2, item_end, mname, mut refs)
+        } else {
+            // Embedded interface or type constraint
+            go_scan_type_refs(src, toks, i, item_end, iface_name, mut refs)
+        }
+        i = if (item_end > i) {
+            if (item_end < close_brace && toks[item_end].kind == .Semi) { item_end + 1 } else { item_end }
+        } else {
+            i + 1
+        }
+    }
+}
+
 priv fn go_extract_type_spec(
     src: str,
     toks: [Token],
@@ -58,6 +278,7 @@ priv fn go_extract_type_spec(
     limit: u64,
     sig_tok: Token,
     mut defs: Vec<SymbolDef>,
+    mut refs: Vec<RefSite>,
 ) -> u64 {
     let n = toks.len()
     let name_tok = toks[start]
@@ -87,6 +308,7 @@ priv fn go_extract_type_spec(
         if (k + 1 < n && toks[k + 1].kind == .LBrace) {
             let close = match_delim(toks, k + 1, .LBrace, .RBrace) ?? (n - 1)
             end_line = toks[close].line
+            go_scan_struct_body(src, toks, k + 1, close, name, mut refs)
             next_i = close + 1
         } else {
             next_i = k + 1
@@ -96,6 +318,7 @@ priv fn go_extract_type_spec(
         if (k + 1 < n && toks[k + 1].kind == .LBrace) {
             let close = match_delim(toks, k + 1, .LBrace, .RBrace) ?? (n - 1)
             end_line = toks[close].line
+            go_scan_interface_body(src, toks, k + 1, close, name, mut defs, mut refs)
             next_i = close + 1
         } else {
             next_i = k + 1
@@ -160,6 +383,7 @@ priv fn go_extract_value_spec(
     start: u64,
     limit: u64,
     mut defs: Vec<SymbolDef>,
+    mut refs: Vec<RefSite>,
 ) -> u64 {
     // Parse one const/var spec starting at `start`:
     //   Name1, Name2 [Type] [= expr1, expr2]
@@ -187,35 +411,41 @@ priv fn go_extract_value_spec(
             break
         }
     }
-    // Skip remainder of spec until ';' or a new line at depth 0.
+    // Scan remainder of spec for call RefSites until ';' or a new line at depth 0.
     let spec_line = toks[start].line
+    let paren_d: u64 = 0
+    let bracket_d: u64 = 0
+    let brace_d: u64 = 0
     while (k < limit) {
         let tk = toks[k]
-        if (tk.kind == .Semi) {
+        let at_top = paren_d == 0 && bracket_d == 0 && brace_d == 0
+        if (at_top && tk.kind == .Semi) {
             k += 1
             break
         }
-        if (tk.kind == .LParen) {
-            let close = match_delim(toks, k, .LParen, .RParen) ?? k
-            spec_line = toks[close].line
-            k = close + 1
-            continue
-        }
-        if (tk.kind == .LBracket) {
-            let close = match_delim(toks, k, .LBracket, .RBracket) ?? k
-            spec_line = toks[close].line
-            k = close + 1
-            continue
-        }
-        if (tk.kind == .LBrace) {
-            let close = match_delim(toks, k, .LBrace, .RBrace) ?? k
-            spec_line = toks[close].line
-            k = close + 1
-            continue
-        }
-        if (tk.line > spec_line) {
+        if (at_top && tk.line > spec_line) {
             break
         }
+        if (tk.kind == .Ident && k + 1 < limit && toks[k + 1].kind == .LParen && !go_is_control_kw(src, tk)) {
+            let qual = if (k >= start + 2 && toks[k - 1].kind == .Dot && toks[k - 2].kind == .Ident) {
+                tok_text(src, toks[k - 2])
+            } else {
+                ""
+            }
+            refs.push(RefSite {
+                name: tok_text(src, tk),
+                qualifier: qual,
+                line: tk.line,
+                enclosing: "",
+            })
+        }
+        if (tk.kind == .LParen) { paren_d += 1 }
+        else if (tk.kind == .RParen && paren_d > 0) { paren_d -= 1 }
+        else if (tk.kind == .LBracket) { bracket_d += 1 }
+        else if (tk.kind == .RBracket && bracket_d > 0) { bracket_d -= 1 }
+        else if (tk.kind == .LBrace) { brace_d += 1 }
+        else if (tk.kind == .RBrace && brace_d > 0) { brace_d -= 1 }
+        spec_line = tk.line
         k += 1
     }
     k
@@ -383,7 +613,7 @@ pub fn extract_go(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>,
                 let j = i + 2
                 while (j < close) {
                     if (toks[j].kind == .Ident) {
-                        j = go_extract_type_spec(src, toks, j, close, toks[j], mut defs)
+                        j = go_extract_type_spec(src, toks, j, close, toks[j], mut defs, mut refs)
                     } else {
                         j += 1
                     }
@@ -392,7 +622,7 @@ pub fn extract_go(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>,
                 continue
             }
             if (i + 1 < n && toks[i + 1].kind == .Ident) {
-                i = go_extract_type_spec(src, toks, i + 1, n, t, mut defs)
+                i = go_extract_type_spec(src, toks, i + 1, n, t, mut defs, mut refs)
                 continue
             }
         }
@@ -403,7 +633,7 @@ pub fn extract_go(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>,
                 let j = i + 2
                 while (j < close) {
                     if (toks[j].kind == .Ident) {
-                        j = go_extract_value_spec(src, toks, j, close, mut defs)
+                        j = go_extract_value_spec(src, toks, j, close, mut defs, mut refs)
                     } else {
                         j += 1
                     }
@@ -412,7 +642,7 @@ pub fn extract_go(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>,
                 continue
             }
             if (i + 1 < n && toks[i + 1].kind == .Ident) {
-                i = go_extract_value_spec(src, toks, i + 1, n, mut defs)
+                i = go_extract_value_spec(src, toks, i + 1, n, mut defs, mut refs)
                 continue
             }
         }

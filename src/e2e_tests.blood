@@ -554,8 +554,9 @@ test "e2e rust inline mod super imports stay scoped to enclosing file" {
         let f_lib = make_rust_facts("src/lib.rs", lib_rs)
         let f_snap = make_rust_facts("src/snap.rs", snap_rs)
         let f_sibling = make_rust_facts("src/sibling.rs", sibling_rs)
-        assert(f_snap.imports.len() == 1)
-        assert(f_snap.imports[0].specifier == "super::sibling::Helper")
+        assert(f_snap.imports.len() == 2)
+        assert(f_snap.imports[0].specifier == "self::*")
+        assert(f_snap.imports[1].specifier == "super::sibling::Helper")
 
         let files: Vec<FileFacts> = [f_lib, f_snap, f_sibling]
         let resolved = resolve_project(root, files)

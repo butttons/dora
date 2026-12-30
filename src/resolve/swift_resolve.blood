@@ -73,6 +73,8 @@ priv fn parse_package_swift_targets(norm_root: str) -> Vec<(str, str, bool)> nee
                         custom_path
                     } else if (is_test) {
                         "Tests/$name"
+                    } else if (fn_name == "plugin") {
+                        "Plugins/$name"
                     } else {
                         "Sources/$name"
                     }
@@ -102,17 +104,24 @@ priv fn swift_extract_std_target(norm_root: str, abs_path: str) -> Option<(str, 
     }
     let is_sources = rel.starts_with("Sources/")
     let is_tests = rel.starts_with("Tests/")
-    if (!is_sources && !is_tests) {
+    let is_plugins = rel.starts_with("Plugins/")
+    if (!is_sources && !is_tests && !is_plugins) {
         return .None
     }
-    let start: u64 = if (is_sources) { 8 } else { 6 }
+    let start: u64 = if (is_sources || is_plugins) { 8 } else { 6 }
     let rest = rel[start..rel.len()].clone()
     let slash_idx = rest.find("/") catch { NotFound { .. } => return .None }
     let tname = rest[0..slash_idx].clone()
     if (tname.is_empty()) {
         return .None
     }
-    let rel_dir = if (is_sources) { "Sources/$tname" } else { "Tests/$tname" }
+    let rel_dir = if (is_sources) {
+        "Sources/$tname"
+    } else if (is_plugins) {
+        "Plugins/$tname"
+    } else {
+        "Tests/$tname"
+    }
     .Some((tname, join_norm(norm_root, rel_dir), is_tests))
 }
 
@@ -295,11 +304,9 @@ pub fn resolve_swift_import_targets(
             if (fidx != from_idx) {
                 push_unique_idx(mut matched, mut seen, fidx)
             }
+            return (.Resolved, matched)
         }
-        if (matched.is_empty() && target.entry_idx != from_idx) {
-            matched.push(target.entry_idx)
-        }
-        return (.Resolved, matched)
+        return (.UnresolvedInternal, empty)
     }
 
     // Case 2: module import (`import MyTarget` or `@testable import MyTarget`)
@@ -321,4 +328,105 @@ pub fn resolve_swift_import_targets(
         }
     }
     (.Resolved, matched)
+}
+
+// Emits reference-backed intra-target edges for Swift files in the same module
+// (Swift files within a target reference each other without explicit `import`).
+pub fn add_swift_ref_edges(
+    res: SwiftResolver,
+    files: [FileFacts],
+    abs_paths: [str],
+    mut edges: Vec<ResolvedEdge>,
+) -> (u64, u64) {
+    if (res.targets.is_empty()) {
+        return (0, 0)
+    }
+    let dir_prefixes: Vec<str> = Vec.with_capacity(res.targets.len())
+    for t in res.targets {
+        dir_prefixes.push(swift_dir_prefix(t.dir))
+    }
+    let seen_edge_keys: Set<str> = Set.new()
+    for e in edges {
+        let _ = seen_edge_keys.insert("${e.from_idx}:${e.to_idx}")
+    }
+    let added: u64 = 0
+    for i in 0..files.len() {
+        let f = files[i]
+        if (f.lang != .Swift || f.refs.is_empty()) {
+            continue
+        }
+        let abs_p = abs_paths[i]
+        let best_t: u64 = 0
+        let best_len: u64 = 0
+        let matched = false
+        for ti in 0..res.targets.len() {
+            let pfx = dir_prefixes[ti]
+            if (abs_p.starts_with(pfx) && pfx.len() >= best_len) {
+                best_t = ti
+                best_len = pfx.len()
+                matched = true
+            }
+        }
+        if (!matched) {
+            continue
+        }
+        let tname = res.targets[best_t].name.clone()
+        let target_buckets: Map<u64, u64> = Map.new()
+        let target_ids: Vec<u64> = []
+        let target_names: Vec<Vec<str>> = []
+        let target_lines: Vec<u64> = []
+        for rf in f.refs {
+            if (rf.name.is_empty()) {
+                continue
+            }
+            let key = "$tname::${rf.name}"
+            if (res.target_def_file.lookup(key) is .Some(to_idx)) {
+                if (to_idx == i) {
+                    continue
+                }
+                match (target_buckets.lookup(to_idx)) {
+                    .Some(tidx) => {
+                        let dup = for existing in target_names[tidx] {
+                            if (existing == rf.name) {
+                                break true
+                            }
+                        } else {
+                            false
+                        }
+                        if (!dup) {
+                            target_names[tidx].push(rf.name.clone())
+                        }
+                    },
+                    .None => {
+                        let tidx = target_ids.len()
+                        target_ids.push(to_idx)
+                        target_names.push([rf.name.clone()])
+                        target_lines.push(rf.line)
+                        target_buckets.insert(to_idx, tidx)
+                    },
+                }
+            }
+        }
+        for tidx in 0..target_ids.len() {
+            let to_idx = target_ids[tidx]
+            let ekey = "$i:$to_idx"
+            if (!seen_edge_keys.insert(ekey)) {
+                continue
+            }
+            let names = std.mem.replace(mut target_names[tidx], [])
+            let spec = if (names.is_empty()) { "" } else { names[0].clone() }
+            edges.push(ResolvedEdge {
+                from_idx: i,
+                to_idx: to_idx,
+                specifier: spec,
+                names: names,
+                is_reexport: false,
+                is_star: false,
+                is_mod_decl: false,
+                line: target_lines[tidx],
+            })
+            added += 1
+        }
+    }
+    (added, added)
 }

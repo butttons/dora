@@ -70,13 +70,75 @@ priv fn parse_gradle_quoted_args(raw: str) -> Vec<str> {
     out
 }
 
+priv fn strip_gradle_comments(text: str) -> str {
+    let n = text.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    let in_block = false
+    let in_line = false
+    let quote: u8 = 0
+    while (i < n) {
+        let b = text.byte(i)
+        if (in_line) {
+            if (b == 10) {
+                in_line = false
+                out.push_byte(10)
+            }
+            i += 1
+            continue
+        }
+        if (in_block) {
+            if (b == 42 && i + 1 < n && text.byte(i + 1) == 47) {
+                in_block = false
+                i += 2
+                continue
+            }
+            if (b == 10) {
+                out.push_byte(10)
+            }
+            i += 1
+            continue
+        }
+        if (quote != 0) {
+            out.push_byte(b)
+            if (b == 92 && i + 1 < n) {
+                i += 1
+                out.push_byte(text.byte(i))
+            } else if (b == quote) {
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if (b == 47 && i + 1 < n && text.byte(i + 1) == 47) {
+            in_line = true
+            i += 2
+            continue
+        }
+        if (b == 47 && i + 1 < n && text.byte(i + 1) == 42) {
+            in_block = true
+            i += 2
+            continue
+        }
+        if (b == 34 || b == 39) {
+            quote = b
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => text.clone(),
+    }
+}
+
 priv fn parse_gradle_includes(settings_path: str, root: str) -> Vec<KotlinModule> needs { std.sys.Fs } {
     let out: Vec<KotlinModule> = []
-    let .Some(text) = kt_read_text_opt(settings_path) else { return out }
+    let .Some(raw_text) = kt_read_text_opt(settings_path) else { return out }
+    let text = strip_gradle_comments(raw_text)
     let in_include = false
     for raw_line in text.lines() {
         let line = raw_line.trim()
-        if (line.is_empty() || line.starts_with("//") || line.starts_with("/*") || line.starts_with("*")) {
+        if (line.is_empty()) {
             continue
         }
         let is_inc_start = line.starts_with("include(") || line.starts_with("include (") ||
@@ -342,11 +404,13 @@ pub fn resolve_kotlin_import_with_refs(
         if (!out.is_empty()) {
             return out
         }
-        if (pick_best_kt_candidate(res, from_idx, candidates, true) is .Some(best)) {
-            out.push(KotlinResolveMatch {
-                target_idx: best,
-                matched_symbol: "",
-            })
+        if (ref_names.is_empty()) {
+            if (pick_best_kt_candidate(res, from_idx, candidates, true) is .Some(best)) {
+                out.push(KotlinResolveMatch {
+                    target_idx: best,
+                    matched_symbol: "",
+                })
+            }
         }
         return out
     }
@@ -399,4 +463,87 @@ pub fn resolve_kotlin_import(
         }
     }
     resolve_kotlin_import_with_refs(res, files, from_idx, raw_spec, is_star, ref_names)
+}
+
+// Emits implicit same-package reference edges for Kotlin files
+// (declarations in the same package are visible without explicit `import`).
+pub fn add_kotlin_ref_edges(
+    res: KotlinResolver,
+    files: [FileFacts],
+    mut edges: Vec<ResolvedEdge>,
+) -> (u64, u64) {
+    let seen_edge_keys: Set<str> = Set.new()
+    for e in edges {
+        let _ = seen_edge_keys.insert("${e.from_idx}:${e.to_idx}")
+    }
+    let added: u64 = 0
+    for i in 0..files.len() {
+        let f = files[i]
+        if (f.lang != .Kotlin || f.refs.is_empty()) {
+            continue
+        }
+        let pkg = kt_file_package(f)
+        if (pkg.is_empty()) {
+            continue
+        }
+        let target_buckets: Map<u64, u64> = Map.new()
+        let target_ids: Vec<u64> = []
+        let target_names: Vec<Vec<str>> = []
+        let target_lines: Vec<u64> = []
+        for rf in f.refs {
+            if (rf.name.is_empty()) {
+                continue
+            }
+            let key = "${pkg}:${rf.name}"
+            if (res.pkg_sym_to_files.lookup(key) is .Some(candidates)) {
+                if (pick_best_kt_candidate(res, i, candidates, true) is .Some(to_idx)) {
+                    if (to_idx == i) {
+                        continue
+                    }
+                    match (target_buckets.lookup(to_idx)) {
+                        .Some(tidx) => {
+                            let dup = for existing in target_names[tidx] {
+                                if (existing == rf.name) {
+                                    break true
+                                }
+                            } else {
+                                false
+                            }
+                            if (!dup) {
+                                target_names[tidx].push(rf.name.clone())
+                            }
+                        },
+                        .None => {
+                            let tidx = target_ids.len()
+                            target_ids.push(to_idx)
+                            target_names.push([rf.name.clone()])
+                            target_lines.push(rf.line)
+                            target_buckets.insert(to_idx, tidx)
+                        },
+                    }
+                }
+            }
+        }
+        for tidx in 0..target_ids.len() {
+            let to_idx = target_ids[tidx]
+            let ekey = "$i:$to_idx"
+            if (!seen_edge_keys.insert(ekey)) {
+                continue
+            }
+            let names = std.mem.replace(mut target_names[tidx], [])
+            let spec = if (names.is_empty()) { "" } else { names[0].clone() }
+            edges.push(ResolvedEdge {
+                from_idx: i,
+                to_idx: to_idx,
+                specifier: spec,
+                names: names,
+                is_reexport: false,
+                is_star: false,
+                is_mod_decl: false,
+                line: target_lines[tidx],
+            })
+            added += 1
+        }
+    }
+    (added, added)
 }

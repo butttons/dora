@@ -1,0 +1,250 @@
+namespace dora
+
+priv fn v32_make_def(name: str, kind: SymbolKind, exported: bool, line: u64) -> SymbolDef {
+    SymbolDef {
+        name: name.clone(),
+        kind: kind,
+        exported: exported,
+        start_line: line,
+        end_line: line + 1,
+        signature: "fn $name()",
+        enclosing: "",
+        complexity: 1,
+        param_count: 0,
+    }
+}
+
+priv fn v32_make_file(path: str, lang: Lang, move defs: Vec<SymbolDef>, move refs: Vec<RefSite>) -> FileFacts {
+    FileFacts {
+        path: path.clone(),
+        lang: lang,
+        mtime_ns: 0,
+        size: 0,
+        loc: 10,
+        sloc: 10,
+        defs: defs,
+        imports: [],
+        refs: refs,
+    }
+}
+
+priv fn v32_build_graph(move files: Vec<FileFacts>, move edges: Vec<ResolvedEdge>, move unresolved: Vec<UnresolvedImport>) -> CodeGraph {
+    let total = files.len()
+    let scan = ScanSummary {
+        files: files,
+        total_files: total,
+        cached: 0,
+        reparsed: 0,
+        cache_path: "",
+        cache_hit: false,
+        manifest_sig: "",
+        is_dirty: false,
+    }
+    let resolved = ResolvedProject {
+        edges: edges,
+        unresolved_internal: unresolved,
+        internal_total: 0,
+        internal_resolved: 0,
+        external_count: 0,
+        workspace_packages: [],
+    }
+    build_code_graph("/tmp/v32-repo", move scan, move resolved)
+}
+
+test "v32_health_and_map_zero_internal_not_100_pct" {
+    let g = v32_build_graph([], [], [])
+    let hr = query_health(g, .Unresolved)
+    assert(hr.internal_total == 0)
+    assert(hr.resolution_pct == 0.0)
+    let mr = query_map(g)
+    assert(mr.internal_total == 0)
+    assert(mr.resolution_pct == 0.0)
+    let sr = query_status(g)
+    assert(sr.internal_total == 0)
+    assert(sr.unresolved_pct == 0.0)
+}
+
+test "v32_health_cycles_reports_self_import" {
+    let f = v32_make_file("src/self.ts", .Ts, [], [])
+    let e = ResolvedEdge {
+        from_idx: 0,
+        to_idx: 0,
+        specifier: "./self",
+        names: ["foo"],
+        is_reexport: false,
+        is_star: false,
+        is_mod_decl: false,
+        line: 1,
+    }
+    let g = v32_build_graph([f], [e], [])
+    let hr = query_health(g, .Cycles)
+    assert(hr.cycles.len() == 1)
+    assert(hr.cycles[0].files.len() == 1)
+    assert(hr.cycles[0].files[0] == "src/self.ts")
+}
+
+test "v32_dead_ignores_same_file_ref" {
+    let f = v32_make_file(
+        "src/helper.ts",
+        .Ts,
+        [v32_make_def("usedLocally", .Function, true, 1), v32_make_def("trulyDead", .Function, true, 5)],
+        [RefSite { name: "usedLocally", qualifier: "", line: 10, enclosing: "" }],
+    )
+    let g = v32_build_graph([f], [], [])
+    assert(has_cross_file_ref(g, 0, "usedLocally"))
+    assert(!has_cross_file_ref(g, 0, "trulyDead"))
+    let hr = query_health(g, .Dead)
+    assert(hr.dead.len() == 1)
+    assert(hr.dead[0].name == "trulyDead")
+}
+
+test "v32_dead_handles_same_package_go_and_swift" {
+    let go_a = v32_make_file(
+        "pkg/a.go",
+        .Go,
+        [v32_make_def("Helper", .Function, true, 1)],
+        [],
+    )
+    let go_b = v32_make_file(
+        "pkg/b.go",
+        .Go,
+        [],
+        [RefSite { name: "Helper", qualifier: "", line: 5, enclosing: "Run" }],
+    )
+    let sw_a = v32_make_file(
+        "Sources/Core/SubA/Model.swift",
+        .Swift,
+        [v32_make_def("CoreType", .Struct, true, 1)],
+        [],
+    )
+    let sw_b = v32_make_file(
+        "Sources/Core/SubB/Service.swift",
+        .Swift,
+        [],
+        [RefSite { name: "CoreType", qualifier: "", line: 8, enclosing: "load" }],
+    )
+    let g = v32_build_graph([go_a, go_b, sw_a, sw_b], [], [])
+    assert(has_cross_file_ref(g, 0, "Helper"))
+    assert(has_cross_file_ref(g, 2, "CoreType"))
+}
+
+test "v32_dead_handles_transitive_reexport_chain" {
+    let def_f = v32_make_file("src/core.ts", .Ts, [v32_make_def("greet", .Function, true, 1)], [])
+    let barrel_f = v32_make_file("src/reexport.ts", .Ts, [], [])
+    let caller_f = v32_make_file("src/caller.ts", .Ts, [], [])
+    let e1 = ResolvedEdge {
+        from_idx: 1,
+        to_idx: 0,
+        specifier: "./core",
+        names: ["greet"],
+        is_reexport: true,
+        is_star: false,
+        is_mod_decl: false,
+        line: 1,
+    }
+    let e2 = ResolvedEdge {
+        from_idx: 2,
+        to_idx: 1,
+        specifier: "./reexport",
+        names: ["greet"],
+        is_reexport: false,
+        is_star: false,
+        is_mod_decl: false,
+        line: 1,
+    }
+    let g = v32_build_graph([def_f, barrel_f, caller_f], [e1, e2], [])
+    assert(has_cross_file_ref(g, 0, "greet"))
+}
+
+test "v32_refs_no_empty_names_wildcard_and_per_ref_qualifier" {
+    let def_f = v32_make_file("src/lib.ts", .Ts, [v32_make_def("render", .Function, true, 1)], [])
+    let side_effect_f = v32_make_file(
+        "src/app.ts",
+        .Ts,
+        [],
+        [
+            RefSite { name: "render", qualifier: "", line: 2, enclosing: "" },
+            RefSite { name: "render", qualifier: "otherObj", line: 3, enclosing: "" },
+        ],
+    )
+    let side_effect_edge = ResolvedEdge {
+        from_idx: 1,
+        to_idx: 0,
+        specifier: "./lib",
+        names: [],
+        is_reexport: false,
+        is_star: false,
+        is_mod_decl: false,
+        line: 1,
+    }
+    let g = v32_build_graph([def_f, side_effect_f], [side_effect_edge], [])
+    let refs = find_refs(g, "render")
+    assert(refs.len() == 2)
+    assert(!refs[0].is_exact)
+    assert(!refs[1].is_exact)
+}
+
+test "v32_test_and_entrypoint_path_rules" {
+    assert(is_test_path("__tests__/foo.ts"))
+    assert(is_test_path("pkg/__tests__/foo.ts"))
+    assert(is_test_path("spec/bar.ts"))
+    assert(is_test_path("pkg/spec/bar.ts"))
+    assert(is_entrypoint_path("src/main.jsx"))
+    assert(is_entrypoint_path("src/index.jsx"))
+    assert(is_entrypoint_path("src/app.jsx"))
+    assert(is_entrypoint_path("src/main.mjs"))
+    assert(is_entrypoint_path("src/server.mjs"))
+    assert(is_entrypoint_path("src/worker.js"))
+    assert(is_entrypoint_path("src/bin/tool.rs"))
+    assert(is_entrypoint_path("crates/cli/src/bin/run.rs"))
+    assert(!is_entrypoint_path("src/bin/helper.ts"))
+}
+
+test "v32_deleted_file_importers_and_impact" {
+    let caller = v32_make_file("src/caller.ts", .Ts, [], [])
+    let top = v32_make_file("src/top.ts", .Ts, [], [])
+    let e = ResolvedEdge {
+        from_idx: 1,
+        to_idx: 0,
+        specifier: "./caller",
+        names: [],
+        is_reexport: false,
+        is_star: false,
+        is_mod_decl: false,
+        line: 1,
+    }
+    let u = UnresolvedImport {
+        file: "src/caller.ts",
+        specifier: "./deleted_util",
+        line: 1,
+    }
+    let g = v32_build_graph([caller, top], [e], [u])
+    let del_imps: Vec<u64> = []
+    let seen_del: Set<u64> = Set.new()
+    collect_deleted_importers(g, "src/deleted_util.ts", mut del_imps, mut seen_del)
+    assert(del_imps.len() == 1)
+    assert(del_imps[0] == 0)
+    let imp = compute_impact_with_deleted(g, ["src/deleted_util.ts"], [], del_imps, 5)
+    assert(imp.affected.len() == 2)
+    assert(imp.affected[0].path == "src/caller.ts")
+    assert(imp.affected[0].distance == 1)
+    assert(imp.affected[1].path == "src/top.ts")
+    assert(imp.affected[1].distance == 2)
+}
+
+test "v32_mcp_validates_params_and_rejects_diff" {
+    let g = v32_build_graph([], [], [])
+    let server = jsonrpc.Server.new<McpHandler>(McpHandler { graph: g })
+
+    let bad_limit = server.handle_str(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"map","arguments":{"limit":"x"}}}"#)
+    assert(bad_limit is .Some(s) && s.contains("-32602"))
+
+    let missing_tgt = server.handle_str(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"inspect","arguments":{}}}"#)
+    assert(missing_tgt is .Some(s) && s.contains("-32602"))
+
+    let bad_diff = server.handle_str(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"impact","arguments":{"target":"src/a.ts","diff":true}}}"#)
+    assert(bad_diff is .Some(s) && s.contains("-32602"))
+
+    let bad_mode = server.handle_str(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"health","arguments":{"mode":"bogus"}}}"#)
+    assert(bad_mode is .Some(s) && s.contains("-32602"))
+}

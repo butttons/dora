@@ -34,7 +34,62 @@ pub struct PathResult {
     pub nodes: Vec<str>,
 }
 
-priv fn compute_impact_for_indices(g: CodeGraph, targets: Vec<str>, start_indices: [u64], depth: u64) -> ImpactResult {
+priv fn strip_path_ext(name: str) -> str {
+    let n = name.len()
+    let i = n
+    while (i > 0) {
+        i -= 1
+        let b = name.byte(i)
+        if (b == 47) {
+            return name.clone()
+        }
+        if (b == 46) {
+            return name[0..i].clone()
+        }
+    }
+    name.clone()
+}
+
+priv fn spec_matches_deleted_path(spec: str, deleted_path: str) -> bool {
+    let s = strip_leading_dot_slash(norm_path(spec))
+    let d = strip_leading_dot_slash(norm_path(deleted_path))
+    if (s.is_empty() || d.is_empty()) {
+        return false
+    }
+    let d_noext = strip_path_ext(d)
+    let s_noext = strip_path_ext(s)
+    if (s == d || s == d_noext || s_noext == d_noext) {
+        return true
+    }
+    let s_base = basename_of(s_noext)
+    let d_base = basename_of(d_noext)
+    if (s_base == d_base && !s_base.is_empty()) {
+        if (s.starts_with("../") || d.ends_with("/$s_noext") || d_noext.ends_with("/$s_noext")) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_deleted_importers(g: CodeGraph, deleted_path: str, mut out: Vec<u64>, mut seen_del: Set<u64>) {
+    for u in g.resolved.unresolved_internal {
+        if (spec_matches_deleted_path(u.specifier, deleted_path)) {
+            if (find_file_idx(g, u.file) is .Some(fidx)) {
+                if (seen_del.insert(fidx)) {
+                    out.push(fidx)
+                }
+            }
+        }
+    }
+}
+
+priv fn compute_impact_with_deleted(
+    g: CodeGraph,
+    targets: Vec<str>,
+    start_indices: [u64],
+    deleted_importers: [u64],
+    depth: u64,
+) -> ImpactResult {
     let min_dist: Map<u64, u64> = Map.new()
     let start_set: Set<u64> = Set.new()
     for s in start_indices {
@@ -55,6 +110,32 @@ priv fn compute_impact_for_indices(g: CodeGraph, targets: Vec<str>, start_indice
                     }
                     if (keep) {
                         min_dist.insert(i, d)
+                    }
+                }
+            }
+        }
+    }
+    for s in deleted_importers {
+        if (start_set.contains(s)) {
+            continue
+        }
+        let sid = graph.NodeId.from_u32(s.to_u32())
+        let tree_opt: Option<graph.BfsTree> = try { g.rev.bfs_tree(sid)? }
+        let .Some(tree) = tree_opt else { continue }
+        for i in 0..g.files.len() {
+            if (start_set.contains(i)) {
+                continue
+            }
+            let nid = graph.NodeId.from_u32(i.to_u32())
+            if (tree.distance(nid) is .Some(d)) {
+                let adj_d = d + 1
+                if (adj_d <= depth) {
+                    let keep = match (min_dist.lookup(i)) {
+                        .Some(prev) => adj_d < prev,
+                        .None => true,
+                    }
+                    if (keep) {
+                        min_dist.insert(i, adj_d)
                     }
                 }
             }
@@ -99,6 +180,10 @@ priv fn compute_impact_for_indices(g: CodeGraph, targets: Vec<str>, start_indice
     }
 }
 
+priv fn compute_impact_for_indices(g: CodeGraph, targets: Vec<str>, start_indices: [u64], depth: u64) -> ImpactResult {
+    compute_impact_with_deleted(g, targets, start_indices, [], depth)
+}
+
 pub fn query_impact(g: CodeGraph, target: str, depth: u64) -> ImpactResult {
     let eff_depth = if (depth == 0) { 10 } else { depth }
     let start_indices: Vec<u64> = []
@@ -127,8 +212,11 @@ pub fn query_impact(g: CodeGraph, target: str, depth: u64) -> ImpactResult {
 pub fn query_impact_diff(g: CodeGraph, depth: u64) -> ImpactResult needs { std.sys.Fs } {
     let eff_depth = if (depth == 0) { 10 } else { depth }
     let start_indices: Vec<u64> = []
+    let deleted_importers: Vec<u64> = []
     let label_targets: Vec<str> = []
     let seen: Set<u64> = Set.new()
+    let seen_del: Set<u64> = Set.new()
+    let seen_labels: Set<str> = Set.new()
 
     let repo_opt: Option<git.Repo> = try { git.open(g.root)? }
     if (repo_opt is .Some(repo)) {
@@ -139,22 +227,34 @@ pub fn query_impact_diff(g: CodeGraph, depth: u64) -> ImpactResult needs { std.s
                 if (find_file_idx(g, ent.path) is .Some(fidx)) {
                     if (seen.insert(fidx)) {
                         start_indices.push(fidx)
-                        label_targets.push(g.files[fidx].path.clone())
+                        let lp = g.files[fidx].path.clone()
+                        if (seen_labels.insert(lp.clone())) {
+                            label_targets.push(lp)
+                        }
                     }
+                } else {
+                    let dp = norm_path(ent.path)
+                    if (!dp.is_empty() && seen_labels.insert(dp.clone())) {
+                        label_targets.push(dp.clone())
+                    }
+                    collect_deleted_importers(g, dp, mut deleted_importers, mut seen_del)
                 }
             }
         }
     }
 
     label_targets.sort_by { a, b => cmp_text(a, b) }
-    compute_impact_for_indices(g, label_targets, start_indices, eff_depth)
+    compute_impact_with_deleted(g, label_targets, start_indices, deleted_importers, eff_depth)
 }
 
 pub fn query_impact_base(g: CodeGraph, base_ref: str, depth: u64) -> ImpactResult needs { std.sys.Fs } {
     let eff_depth = if (depth == 0) { 10 } else { depth }
     let start_indices: Vec<u64> = []
+    let deleted_importers: Vec<u64> = []
     let label_targets: Vec<str> = []
     let seen: Set<u64> = Set.new()
+    let seen_del: Set<u64> = Set.new()
+    let seen_labels: Set<str> = Set.new()
 
     let repo_opt: Option<git.Repo> = try { git.open(g.root)? }
     if (repo_opt is .Some(repo)) {
@@ -180,8 +280,17 @@ pub fn query_impact_base(g: CodeGraph, base_ref: str, depth: u64) -> ImpactResul
                             if (find_file_idx(g, d.path) is .Some(fidx)) {
                                 if (seen.insert(fidx)) {
                                     start_indices.push(fidx)
-                                    label_targets.push(g.files[fidx].path.clone())
+                                    let lp = g.files[fidx].path.clone()
+                                    if (seen_labels.insert(lp.clone())) {
+                                        label_targets.push(lp)
+                                    }
                                 }
+                            } else {
+                                let dp = norm_path(d.path)
+                                if (!dp.is_empty() && seen_labels.insert(dp.clone())) {
+                                    label_targets.push(dp.clone())
+                                }
+                                collect_deleted_importers(g, dp, mut deleted_importers, mut seen_del)
                             }
                         }
                     }
@@ -195,15 +304,24 @@ pub fn query_impact_base(g: CodeGraph, base_ref: str, depth: u64) -> ImpactResul
                 if (find_file_idx(g, ent.path) is .Some(fidx)) {
                     if (seen.insert(fidx)) {
                         start_indices.push(fidx)
-                        label_targets.push(g.files[fidx].path.clone())
+                        let lp = g.files[fidx].path.clone()
+                        if (seen_labels.insert(lp.clone())) {
+                            label_targets.push(lp)
+                        }
                     }
+                } else {
+                    let dp = norm_path(ent.path)
+                    if (!dp.is_empty() && seen_labels.insert(dp.clone())) {
+                        label_targets.push(dp.clone())
+                    }
+                    collect_deleted_importers(g, dp, mut deleted_importers, mut seen_del)
                 }
             }
         }
     }
 
     label_targets.sort_by { a, b => cmp_text(a, b) }
-    compute_impact_for_indices(g, label_targets, start_indices, eff_depth)
+    compute_impact_with_deleted(g, label_targets, start_indices, deleted_importers, eff_depth)
 }
 
 pub fn query_deps(g: CodeGraph, file: str, depth: u64) -> DepsResult {

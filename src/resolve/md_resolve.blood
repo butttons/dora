@@ -80,7 +80,7 @@ priv fn try_md_candidate(file_by_path: Map<str, u64>, base: str) -> Option<u64> 
     .None
 }
 
-pub fn resolve_md_import(res: MdResolver, ts_res: TsResolver, from_file: str, im: ImportEntry) -> ResolveOutcome {
+pub fn resolve_md_import(res: MdResolver, ts_res: TsResolver, from_file: str, im: ImportEntry) -> ResolveOutcome needs { std.sys.Fs } {
     let raw = im.specifier.trim()
     let spec = md_strip_trailing_slash(strip_query_hash(raw))
     if (spec.is_empty()) {
@@ -113,16 +113,24 @@ pub fn resolve_md_import(res: MdResolver, ts_res: TsResolver, from_file: str, im
         if (rel.is_empty()) {
             return ResolveOutcome { status: .External, target_idx: 0 }
         }
-        if (try_md_candidate(ts_res.file_by_path, join_norm(res.root, rel)) is .Some(idx)) {
+        let root_target = join_norm(res.root, rel)
+        if (try_md_candidate(ts_res.file_by_path, root_target) is .Some(idx)) {
             return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        if (fs_exists(root_target)) {
+            return ResolveOutcome { status: .External, target_idx: 0 }
         }
         let content_roots = ["src/content/docs", "docs", "content", "pages"]
         for cr in content_roots {
-            if (try_md_candidate(ts_res.file_by_path, join_norm(res.root, "$cr/$rel")) is .Some(idx)) {
+            let cr_target = join_norm(res.root, "$cr/$rel")
+            if (try_md_candidate(ts_res.file_by_path, cr_target) is .Some(idx)) {
                 return ResolveOutcome { status: .Resolved, target_idx: idx }
             }
+            if (fs_exists(cr_target)) {
+                return ResolveOutcome { status: .External, target_idx: 0 }
+            }
         }
-        return ResolveOutcome { status: .External, target_idx: 0 }
+        return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
     }
 
     // Relative markdown link: ./other.md, ../guide/intro.mdx#section, ../api/request
@@ -132,20 +140,31 @@ pub fn resolve_md_import(res: MdResolver, ts_res: TsResolver, from_file: str, im
         if (try_md_candidate(ts_res.file_by_path, target) is .Some(idx)) {
             return ResolveOutcome { status: .Resolved, target_idx: idx }
         }
+        if (fs_exists(target)) {
+            return ResolveOutcome { status: .External, target_idx: 0 }
+        }
         return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
     }
 
     // Bare relative link or wikilink: note, guide/intro, [[note]]
     let from_dir = dir_of(norm_path(from_file))
-    if (try_md_candidate(ts_res.file_by_path, join_norm(from_dir, spec)) is .Some(idx)) {
+    let rel_target = join_norm(from_dir, spec)
+    if (try_md_candidate(ts_res.file_by_path, rel_target) is .Some(idx)) {
         return ResolveOutcome { status: .Resolved, target_idx: idx }
     }
-    if (try_md_candidate(ts_res.file_by_path, join_norm(res.root, spec)) is .Some(idx)) {
+    if (fs_exists(rel_target)) {
+        return ResolveOutcome { status: .External, target_idx: 0 }
+    }
+    let root_target = join_norm(res.root, spec)
+    if (try_md_candidate(ts_res.file_by_path, root_target) is .Some(idx)) {
         return ResolveOutcome { status: .Resolved, target_idx: idx }
+    }
+    if (fs_exists(root_target)) {
+        return ResolveOutcome { status: .External, target_idx: 0 }
     }
     let stem = md_stem_of(spec)
     if (res.unique_stem.lookup(stem) is .Some(idx)) {
         return ResolveOutcome { status: .Resolved, target_idx: idx }
     }
-    ResolveOutcome { status: .External, target_idx: 0 }
+    ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
 }

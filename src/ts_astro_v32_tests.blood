@@ -1,0 +1,398 @@
+namespace dora
+
+priv fn v32ta_has_def(defs: [SymbolDef], name: str, kind: SymbolKind) -> bool {
+    for d in defs {
+        if (d.name == name && d.kind == kind) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn v32ta_find_def(defs: [SymbolDef], name: str) -> Option<SymbolDef> {
+    for d in defs {
+        if (d.name == name) {
+            return .Some(SymbolDef {
+                name: d.name.clone(),
+                kind: d.kind,
+                exported: d.exported,
+                start_line: d.start_line,
+                end_line: d.end_line,
+                signature: d.signature.clone(),
+                enclosing: d.enclosing.clone(),
+                complexity: d.complexity,
+                param_count: d.param_count,
+            })
+        }
+    }
+    .None
+}
+
+priv fn v32ta_has_ref(refs: [RefSite], name: str) -> bool {
+    for r in refs {
+        if (r.name == name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn v32_has_name(names: [str], target: str) -> bool {
+    for nm in names {
+        if (nm == target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn v32_make_facts(path: str, lang: Lang, move imports: Vec<ImportEntry>, move defs: Vec<SymbolDef>) -> FileFacts {
+    FileFacts {
+        path: path.clone(),
+        lang: lang,
+        mtime_ns: 0,
+        size: 0,
+        loc: 1,
+        sloc: 1,
+        defs: defs,
+        imports: imports,
+        refs: [],
+    }
+}
+
+priv fn v32_make_imp(spec: str, move names: Vec<str>, is_reexport: bool, is_star: bool, line: u64) -> ImportEntry {
+    ImportEntry {
+        specifier: spec.clone(),
+        names: names,
+        is_reexport: is_reexport,
+        is_star: is_star,
+        is_type_only: false,
+        is_mod_decl: false,
+        line: line,
+    }
+}
+
+priv fn v32ta_make_def(name: str, kind: SymbolKind, exported: bool, line: u64) -> SymbolDef {
+    SymbolDef {
+        name: name.clone(),
+        kind: kind,
+        exported: exported,
+        start_line: line,
+        end_line: line,
+        signature: "",
+        enclosing: "",
+        complexity: 1,
+        param_count: 0,
+    }
+}
+
+priv fn v32_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir_of(path))?
+    std.sys.write_text(path, content)?
+}
+
+test "v32 ts alias imports and reexports keep both original and alias" {
+    let src = """
+import { alpha as beta } from './a';
+export { gamma as delta } from './b';
+"""
+    let facts = extract_file("aliases.ts", src, 0)
+    assert(facts.imports.len() == 2)
+    assert(v32_has_name(facts.imports[0].names, "alpha"))
+    assert(v32_has_name(facts.imports[0].names, "beta"))
+    assert(facts.imports[1].is_reexport)
+    assert(v32_has_name(facts.imports[1].names, "gamma"))
+    assert(v32_has_name(facts.imports[1].names, "delta"))
+}
+
+test "v32 ts refs cover jsx, types, generics, optional calls, templates, and values" {
+    let src = """
+import { Card } from './Card';
+import type { User } from './types';
+import { genericFn, optFn, sql, helper } from './lib';
+
+export function render(u: User) {
+  genericFn<User>();
+  optFn?.();
+  const q = sql`SELECT 1`;
+  const refVal = helper;
+  return <Card user={u} q={q} val={refVal} />;
+}
+"""
+    let facts = extract_file("App.tsx", src, 0)
+    assert(v32ta_has_ref(facts.refs, "Card"))
+    assert(v32ta_has_ref(facts.refs, "User"))
+    assert(v32ta_has_ref(facts.refs, "genericFn"))
+    assert(v32ta_has_ref(facts.refs, "optFn"))
+    assert(v32ta_has_ref(facts.refs, "sql"))
+    assert(v32ta_has_ref(facts.refs, "helper"))
+}
+
+test "v32 ts const enum parsed as Enum not const named enum" {
+    let src = """
+export const enum Mode {
+  Fast = 1,
+  Slow = 2,
+}
+const enum InternalFlag {
+  Off = 0,
+  On = 1,
+}
+export function afterEnum(): number {
+  return Mode.Fast;
+}
+"""
+    let facts = extract_file("enums.ts", src, 0)
+    assert(v32ta_has_def(facts.defs, "Mode", .Enum))
+    assert(v32ta_has_def(facts.defs, "InternalFlag", .Enum))
+    assert(!v32ta_has_def(facts.defs, "enum", .Const))
+    let .Some(mode_def) = v32ta_find_def(facts.defs, "Mode") else { assert(false); return }
+    assert(mode_def.exported)
+    assert(v32ta_has_def(facts.defs, "afterEnum", .Function))
+}
+
+test "v32 ts local reexports, default expressions, and destructuring" {
+    let src = """
+import { foo } from './a';
+export { foo };
+export { foo as bar };
+const { title, description: desc = "x" } = props;
+export const [first, second] = pair;
+export default () => 42;
+"""
+    let facts = extract_file("barrel.tsx", src, 0)
+    let saw_reexport_foo = false
+    let saw_reexport_bar = false
+    for im in facts.imports {
+        if (im.is_reexport && im.specifier == "./a" && v32_has_name(im.names, "foo")) {
+            saw_reexport_foo = true
+            if (v32_has_name(im.names, "bar")) {
+                saw_reexport_bar = true
+            }
+        }
+    }
+    assert(saw_reexport_foo)
+    assert(saw_reexport_bar)
+    assert(v32ta_has_def(facts.defs, "title", .Const))
+    assert(v32ta_has_def(facts.defs, "desc", .Const))
+    assert(!v32ta_has_def(facts.defs, "description", .Const))
+    assert(v32ta_has_def(facts.defs, "first", .Const))
+    assert(v32ta_has_def(facts.defs, "second", .Const))
+    assert(v32ta_has_def(facts.defs, "default", .ArrowFn))
+}
+
+test "v32 ts default wrapped component" {
+    let src = """
+import { memo } from 'react';
+export default memo(function Widget() { return null; });
+"""
+    let facts = extract_file("Widget.tsx", src, 0)
+    assert(v32ta_has_def(facts.defs, "default", .Component))
+}
+
+test "v32 ts decorators, object return types, and wrapped arrows" {
+    let src = """
+class Controller {
+  @Get('/items')
+  listItems() {
+    return 1;
+  }
+  field = helper();
+  next() {
+    return 2;
+  }
+}
+
+export function build(): { a: number; b: string } {
+  if (true) {
+    return { a: 1, b: "ok" };
+  }
+  return { a: 0, b: "no" };
+}
+
+export const wrapped = ((x: number) => x + 1) satisfies (n: number) => number;
+"""
+    let facts = extract_file("service.ts", src, 0)
+    assert(!v32ta_has_def(facts.defs, "Get", .Method))
+    assert(v32ta_has_def(facts.defs, "listItems", .Method))
+    assert(!v32ta_has_def(facts.defs, "helper", .Method))
+    assert(v32ta_has_def(facts.defs, "next", .Method))
+    let .Some(build_def) = v32ta_find_def(facts.defs, "build") else { assert(false); return }
+    assert(build_def.end_line == 17)
+    assert(build_def.complexity == 2)
+    let .Some(wrapped_def) = v32ta_find_def(facts.defs, "wrapped") else { assert(false); return }
+    assert(wrapped_def.kind == .ArrowFn)
+    assert(wrapped_def.param_count == 1)
+}
+
+test "v32 ts require imports and interpolated dynamic imports" {
+    let src = """
+const { readFile } = require('./fs-util');
+const mod = require('./legacy');
+async function load(id: string) {
+  const ok = await import('./static-chunk');
+  const dyn = await import(`./chunks/$${id}.ts`);
+  return [ok, dyn, readFile, mod];
+}
+"""
+    let facts = extract_file("cjs.ts", src, 0)
+    let saw_fs = false
+    let saw_legacy = false
+    let saw_static = false
+    let saw_dyn = false
+    for im in facts.imports {
+        if (im.specifier == "./fs-util" && v32_has_name(im.names, "readFile")) { saw_fs = true }
+        if (im.specifier == "./legacy") { saw_legacy = true }
+        if (im.specifier == "./static-chunk") { saw_static = true }
+        if (im.specifier.contains("$${id}")) { saw_dyn = true }
+    }
+    assert(saw_fs)
+    assert(saw_legacy)
+    assert(saw_static)
+    assert(!saw_dyn)
+}
+
+test "v32 astro fence ignores --- inside template literals, script defs kept, template expr refs, Props unexported" {
+    let src = """
+---
+import { fmt } from './fmt';
+export interface Props {
+  title: string;
+}
+const doc = `---
+name: sample
+---`;
+export function afterFence() {
+  return doc;
+}
+---
+<p>{fmt(title)}</p>
+<script>
+  function setMenuOpen(open: boolean) {
+    return open;
+  }
+</script>
+"""
+    let facts = extract_file("Page.astro", src, 0)
+    assert(v32ta_has_def(facts.defs, "afterFence", .Function))
+    assert(v32ta_has_def(facts.defs, "setMenuOpen", .Function))
+    assert(v32ta_has_ref(facts.refs, "fmt"))
+    let .Some(props_def) = v32ta_find_def(facts.defs, "Props") else { assert(false); return }
+    assert(!props_def.exported)
+}
+
+test "v32 ts_resolve package extends, cycles, jsconfig, root-relative, #imports, .js->.ts, sql/md indexed, excludes, export order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-v32-res")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+
+        // Workspace with negated glob
+        v32_write("$root/pnpm-workspace.yaml", "packages:\n  - \"packages/*\"\n  - \"!packages/legacy\"\n")?
+        v32_write("$root/packages/ui/package.json", """
+{
+  "name": "@demo/ui",
+  "exports": {
+    ".": {
+      "default": "./src/default.ts",
+      "import": "./src/import.ts"
+    }
+  }
+}
+""")?
+        v32_write("$root/packages/legacy/package.json", "{\"name\":\"@demo/legacy\"}")?
+
+        // Root package.json #imports
+        v32_write("$root/package.json", """
+{
+  "imports": {
+    "#utils/*": "./src/utils/*"
+  }
+}
+""")?
+
+        // Package-based tsconfig extends + cyclic extends safety
+        v32_write("$root/node_modules/fake-cfg/tsconfig.base.json", "{\"compilerOptions\":{\"paths\":{\"@pkg/*\":[\"../../src/*\"]}}}")?
+        v32_write("$root/tsconfig.json", """
+{
+  "extends": ["fake-cfg/tsconfig.base.json", "./tsconfig.json"],
+  "compilerOptions": {
+    "paths": {
+      "@app/*": ["./src/*"]
+    }
+  }
+}
+""")?
+        v32_write("$root/apps/web/jsconfig.json", "{\"compilerOptions\":{\"paths\":{\"@web/*\":[\"./*\"]}}}")?
+
+        let f_app = "$root/src/app.ts"
+        let f_def = "$root/packages/ui/src/default.ts"
+        let f_imp = "$root/packages/ui/src/import.ts"
+        let f_leg = "$root/packages/legacy/src/index.ts"
+        let f_util = "$root/src/utils/math.ts"
+        let f_foo_ts = "$root/src/foo.ts"
+        let f_foo_js = "$root/src/foo.js"
+        let f_sql = "$root/db/schema.sql"
+        let f_web = "$root/apps/web/page.js"
+        let f_web_lib = "$root/apps/web/lib.js"
+        let f_root_rel = "$root/scripts/init.js"
+        let f_cjs_dir = "$root/src/cjsdir/index.cjs"
+
+        let files = [
+            v32_make_facts(f_app, .Ts, move [], move []),
+            v32_make_facts(f_def, .Ts, move [], move []),
+            v32_make_facts(f_imp, .Ts, move [], move []),
+            v32_make_facts(f_leg, .Ts, move [], move []),
+            v32_make_facts(f_util, .Ts, move [], move []),
+            v32_make_facts(f_foo_ts, .Ts, move [], move []),
+            v32_make_facts(f_foo_js, .Js, move [], move []),
+            v32_make_facts(f_sql, .Sql, move [], move []),
+            v32_make_facts("apps/web/page.js", .Js, move [], move []),
+            v32_make_facts(f_web_lib, .Js, move [], move []),
+            v32_make_facts(f_root_rel, .Js, move [], move []),
+            v32_make_facts(f_cjs_dir, .Js, move [], move []),
+        ]
+        let file_by_path: Map<str, u64> = Map.new()
+        for idx in 0..files.len() {
+            file_by_path.insert(norm_path(files[idx].path), idx)
+        }
+        let res = build_ts_resolver(root, files, file_by_path)
+
+        // Negated workspace glob excludes @demo/legacy
+        assert(res.pkg_by_name.lookup("@demo/ui").is_some())
+        assert(res.pkg_by_name.lookup("@demo/legacy").is_none())
+
+        // Export condition order respects JSON declaration order (`default` before `import`)
+        let ui_out = resolve_ts_import(res, f_app, "@demo/ui")
+        assert(ui_out.status == .Resolved && ui_out.target_idx == 1)
+
+        // Node `#` subpath imports resolve through package.json `imports`
+        assert(strip_query_hash("#utils/math") == "#utils/math")
+        let hash_out = resolve_ts_import(res, f_app, "#utils/math")
+        assert(hash_out.status == .Resolved && hash_out.target_idx == 4)
+
+        // `.js` prefers `.ts` source over `.js` when both exist
+        let js_out = resolve_ts_import(res, f_app, "./foo.js")
+        assert(js_out.status == .Resolved && js_out.target_idx == 5)
+
+        // Indexed `.sql` file resolves instead of being treated as non-code asset
+        let sql_out = resolve_ts_import(res, f_app, "../db/schema.sql")
+        assert(sql_out.status == .Resolved && sql_out.target_idx == 7)
+
+        // Root-relative `/scripts/init.js` resolves against repo root
+        let rr_out = resolve_ts_import(res, f_app, "/scripts/init.js")
+        assert(rr_out.status == .Resolved && rr_out.target_idx == 10)
+
+        // Directory import resolves `/index.cjs`
+        let cjs_out = resolve_ts_import(res, f_app, "./cjsdir")
+        assert(cjs_out.status == .Resolved && cjs_out.target_idx == 11)
+
+        // Nested `jsconfig.json` discovered even when FileFacts path is relative
+        let web_out = resolve_ts_import(res, f_web, "@web/lib")
+        assert(web_out.status == .Resolved && web_out.target_idx == 9)
+
+        // Package-based extends inherited `@pkg/*` path alias
+        let pkg_out = resolve_ts_import(res, f_app, "@pkg/foo")
+        assert(pkg_out.status == .Resolved && pkg_out.target_idx == 5)
+    }
+}

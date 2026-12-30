@@ -97,9 +97,31 @@ priv fn md_is_image_link_at(ln_str: str, close_bracket: u64) -> bool {
     false
 }
 
+priv fn md_leading_indent(ln_str: str) -> u64 {
+    let n = ln_str.len()
+    let indent: u64 = 0
+    let i: u64 = 0
+    while (i < n) {
+        let b = ln_str.byte(i)
+        if (b == 32) {
+            indent += 1
+        } else if (b == 9) {
+            indent += 4 - (indent % 4)
+        } else {
+            break
+        }
+        i += 1
+    }
+    indent
+}
+
 priv fn md_extract_ref_def(trimmed: str, mut imports: Vec<ImportEntry>, line: u64) -> bool {
     let n = trimmed.len()
     if (n < 5 || trimmed.byte(0) != 91) {
+        return false
+    }
+    // Reject footnote definitions: [^1]: ...
+    if (trimmed.byte(1) == 94) {
         return false
     }
     let close_idx: u64 = 0
@@ -329,7 +351,8 @@ pub fn extract_markdown(src: str) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefS
             continue
         }
 
-        let (fch, flen) = md_parse_fence(trimmed)
+        let indent = md_leading_indent(ln_str)
+        let (fch, flen): (u8, u64) = if (indent <= 3) { md_parse_fence(trimmed) } else { (0, 0) }
         if (flen >= 3) {
             if (!in_fence) {
                 in_fence = true
@@ -341,6 +364,13 @@ pub fn extract_markdown(src: str) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefS
                 fence_len = 0
             }
         } else if (!in_fence) {
+            // Indented code block (4+ spaces or tab)
+            if (indent >= 4) {
+                if (i < n && src.byte(i) == 13) { i += 1 }
+                if (i < n && src.byte(i) == 10) { i += 1 }
+                line += 1
+                continue
+            }
             if (trimmed.starts_with("#")) {
                 let hashes: u64 = 0
                 while (hashes < trimmed.len() && trimmed.byte(hashes) == 35) {
@@ -361,6 +391,7 @@ pub fn extract_markdown(src: str) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefS
                             param_count: 0,
                         })
                     }
+                    md_extract_inline_links_and_wikilinks(ln_str, mut imports, line)
                 }
             } else if (!md_extract_mdx_import(trimmed, mut imports, line)) {
                 if (!md_extract_ref_def(trimmed, mut imports, line)) {

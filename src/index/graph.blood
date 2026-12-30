@@ -73,10 +73,16 @@ pub fn is_test_path(path: str) -> bool {
     p.starts_with("tests/") ||
     p.starts_with("Test/") ||
     p.starts_with("Tests/") ||
+    p.starts_with("__tests__/") ||
+    p.starts_with("__test__/") ||
+    p.starts_with("spec/") ||
     p.contains("/test/") ||
     p.contains("/tests/") ||
     p.contains("/Test/") ||
     p.contains("/Tests/") ||
+    p.contains("/__tests__/") ||
+    p.contains("/__test__/") ||
+    p.contains("/spec/") ||
     p.contains(".test.") ||
     p.contains(".spec.") ||
     p.contains("_test.") ||
@@ -89,10 +95,15 @@ pub fn is_entrypoint_path(path: str) -> bool {
     if (is_test_path(path)) {
         return false
     }
-    let base = basename_of(norm_path(path))
+    let p = norm_path(path)
+    if ((p.starts_with("src/bin/") || p.contains("/src/bin/")) && p.ends_with(".rs")) {
+        return true
+    }
+    let base = basename_of(p)
     base == "main.ts" ||
     base == "main.tsx" ||
     base == "main.js" ||
+    base == "main.jsx" ||
     base == "main.mjs" ||
     base == "main.rs" ||
     base == "main.go" ||
@@ -104,12 +115,16 @@ pub fn is_entrypoint_path(path: str) -> bool {
     base == "cli.js" ||
     base == "server.ts" ||
     base == "server.js" ||
+    base == "server.mjs" ||
     base == "worker.ts" ||
+    base == "worker.js" ||
     base == "app.ts" ||
     base == "app.tsx" ||
+    base == "app.jsx" ||
     base == "index.ts" ||
     base == "index.tsx" ||
     base == "index.js" ||
+    base == "index.jsx" ||
     base == "index.mjs" ||
     base == "index.astro"
 }
@@ -230,11 +245,80 @@ pub fn find_symbol_defs(g: CodeGraph, sym_name: str) -> Vec<(u64, u64)> {
     }
 }
 
-priv fn file_has_def_named(g: CodeGraph, file_idx: u64, sym_name: str) -> bool {
-    for d in g.files[file_idx].defs {
-        if (d.name == sym_name) {
+priv fn file_has_ref_named(g: CodeGraph, file_idx: u64, sym_name: str) -> bool {
+    for rf in g.files[file_idx].refs {
+        if (rf.name == sym_name) {
             return true
         }
+    }
+    false
+}
+
+priv fn strip_ext_stem(name: str) -> str {
+    let n = name.len()
+    let i = n
+    while (i > 0) {
+        i -= 1
+        if (name.byte(i) == 46) {
+            return name[0..i].clone()
+        }
+    }
+    name.clone()
+}
+
+priv fn last_spec_segment(spec: str) -> str {
+    let n = spec.len()
+    let start: u64 = 0
+    for i in 0..n {
+        let b = spec.byte(i)
+        if (b == 47 || b == 58 || b == 46) {
+            start = i + 1
+        }
+    }
+    if (start >= n) { spec.clone() } else { spec[start..n].clone() }
+}
+
+priv fn swift_target_prefix(path: str) -> str {
+    let p = norm_path(path)
+    let marker = "Sources/"
+    let idx_opt: Option<u64> = if (p.starts_with(marker)) {
+        .Some(marker.len())
+    } else {
+        let sub = "/Sources/"
+        let found: Option<u64> = .None
+        if (p.len() > sub.len()) {
+            let max_i = p.len() - sub.len()
+            for i in 0..=max_i {
+                if (p[i..i + sub.len()] == sub) {
+                    found = .Some(i + sub.len())
+                    break
+                }
+            }
+        }
+        found
+    }
+    let .Some(start) = idx_opt else { return "" }
+    let end = start
+    while (end < p.len() && p.byte(end) != 47) {
+        end += 1
+    }
+    if (end > start) { p[0..end].clone() } else { "" }
+}
+
+priv fn same_package_or_target(a: FileFacts, b: FileFacts) -> bool {
+    if (a.lang != b.lang) {
+        return false
+    }
+    if (a.lang == .Go || a.lang == .Kotlin || a.lang == .Blood) {
+        return dir_of(norm_path(a.path)) == dir_of(norm_path(b.path))
+    }
+    if (a.lang == .Swift) {
+        let pa = swift_target_prefix(a.path)
+        let pb = swift_target_prefix(b.path)
+        if (!pa.is_empty() && pa == pb) {
+            return true
+        }
+        return dir_of(norm_path(a.path)) == dir_of(norm_path(b.path))
     }
     false
 }
@@ -245,7 +329,7 @@ priv fn file_imports_symbol_exact(
     sym_name: str,
     def_files: Set<u64>,
 ) -> bool {
-    if (file_has_def_named(g, file_idx, sym_name)) {
+    if (def_files.contains(file_idx)) {
         return true
     }
     if (trace_symbol_origin(g.files, g.resolved, file_idx, sym_name) is .Some((origin_idx, _))) {
@@ -258,16 +342,49 @@ priv fn file_imports_symbol_exact(
             continue
         }
         if (def_files.contains(e.to_idx)) {
-            let names_match = e.is_star || e.names.is_empty()
-            if (!names_match) {
-                for nm in e.names {
-                    if (nm == sym_name) {
-                        names_match = true
-                        break
-                    }
+            if (e.is_star) {
+                return true
+            }
+            for nm in e.names {
+                if (nm == sym_name) {
+                    return true
                 }
             }
-            if (names_match) {
+        }
+    }
+    false
+}
+
+priv fn ref_is_exact(
+    g: CodeGraph,
+    file_idx: u64,
+    rf: RefSite,
+    def_files: Set<u64>,
+) -> bool {
+    if (def_files.is_empty()) {
+        return false
+    }
+    if (rf.qualifier.is_empty()) {
+        return file_imports_symbol_exact(g, file_idx, rf.name, def_files)
+    }
+    if (rf.qualifier == "self" || rf.qualifier == "Self" || rf.qualifier == "this") {
+        return def_files.contains(file_idx)
+    }
+    if (trace_symbol_origin(g.files, g.resolved, file_idx, rf.qualifier) is .Some((origin_idx, _))) {
+        if (def_files.contains(origin_idx)) {
+            return true
+        }
+    }
+    for e in g.resolved.edges {
+        if (e.from_idx != file_idx || !def_files.contains(e.to_idx)) {
+            continue
+        }
+        let spec_stem = strip_ext_stem(last_spec_segment(e.specifier))
+        if (!spec_stem.is_empty() && spec_stem == rf.qualifier) {
+            return true
+        }
+        for nm in e.names {
+            if (nm == rf.qualifier) {
                 return true
             }
         }
@@ -290,25 +407,11 @@ pub fn find_refs(g: CodeGraph, sym_name: str) -> Vec<RefMatch> {
     for i in 0..g.files.len() {
         let f = g.files[i]
         let is_test = is_test_path(f.path)
-        let has_matching_ref = false
-        for rf in f.refs {
-            if (rf.name == sym_name) {
-                has_matching_ref = true
-                break
-            }
-        }
-        if (!has_matching_ref) {
-            continue
-        }
-        let is_exact = if (def_files.is_empty()) {
-            false
-        } else {
-            file_imports_symbol_exact(g, i, sym_name, def_files)
-        }
         for rf in f.refs {
             if (rf.name != sym_name) {
                 continue
             }
+            let is_exact = ref_is_exact(g, i, rf, def_files)
             let rm = RefMatch {
                 file: f.path.clone(),
                 line: rf.line,
@@ -336,26 +439,57 @@ pub fn find_refs(g: CodeGraph, sym_name: str) -> Vec<RefMatch> {
 }
 
 pub fn has_cross_file_ref(g: CodeGraph, def_file_idx: u64, sym_name: str) -> bool {
-    let def_files: Set<u64> = Set.new()
-    let _ = def_files.insert(def_file_idx)
-    for e in g.resolved.edges {
-        if (e.from_idx == def_file_idx) {
+    let n = g.files.len()
+    if (def_file_idx >= n) {
+        return false
+    }
+    // 1. Same-file usage keeps exported helpers alive.
+    if (file_has_ref_named(g, def_file_idx, sym_name)) {
+        return true
+    }
+    // 2. Same-package / same-target refs (Go, Swift, Kotlin, Blood share scope without import edges).
+    let def_file = g.files[def_file_idx]
+    for i in 0..n {
+        if (i == def_file_idx) {
             continue
         }
-        if (e.to_idx == def_file_idx) {
-            if (e.is_star) {
-                return true
-            }
-            for nm in e.names {
-                if (nm == sym_name) {
-                    return true
-                }
-            }
+        if (same_package_or_target(def_file, g.files[i]) && file_has_ref_named(g, i, sym_name)) {
+            return true
         }
     }
-    for caller_idx in g.in_edges[def_file_idx] {
-        for rf in g.files[caller_idx].refs {
-            if (rf.name == sym_name) {
+    // 3. Direct and transitive re-export importers.
+    let queue: Vec<u64> = [def_file_idx]
+    let head: u64 = 0
+    let visited: Set<u64> = Set.new()
+    let _ = visited.insert(def_file_idx)
+    while (head < queue.len()) {
+        let target_idx = queue[head]
+        head += 1
+        for e in g.resolved.edges {
+            if (e.to_idx != target_idx || e.from_idx == target_idx || e.from_idx >= n) {
+                continue
+            }
+            let carries_sym = e.is_star
+            if (!carries_sym) {
+                for nm in e.names {
+                    if (nm == sym_name) {
+                        carries_sym = true
+                        break
+                    }
+                }
+            }
+            if (carries_sym) {
+                if (!e.is_reexport) {
+                    return true
+                }
+                if (is_entrypoint_path(g.files[e.from_idx].path)) {
+                    return true
+                }
+                if (visited.insert(e.from_idx)) {
+                    queue.push(e.from_idx)
+                }
+            }
+            if (file_has_ref_named(g, e.from_idx, sym_name)) {
                 return true
             }
         }

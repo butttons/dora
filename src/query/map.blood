@@ -126,7 +126,7 @@ pub fn query_map(g: CodeGraph) -> MapResult {
     let resolution_pct = if (internal_total > 0) {
         (internal_resolved.to_f64() * 100.0) / internal_total.to_f64()
     } else {
-        100.0
+        0.0
     }
 
     MapResult {

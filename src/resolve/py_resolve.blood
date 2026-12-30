@@ -134,22 +134,31 @@ pub fn build_py_resolver(root: str, file_by_path: Map<str, u64>, abs_paths: [str
     let src_roots: Vec<str> = []
     let seen: Set<str> = Set.new()
 
-    // Check root pyproject.toml and immediate subdirectory pyproject.tomls
+    // Check root pyproject.toml and nested subproject pyproject.tomls
     py_parse_pyproject_roots(join_norm(norm_root, "pyproject.toml"), norm_root, mut src_roots, mut seen)
-    let seen_subdirs: Set<str> = Set.new()
-    let prefix = if (norm_root.ends_with("/")) { norm_root.clone() } else { "$norm_root/" }
+    let seen_dirs: Set<str> = Set.new()
+    seen_dirs.insert(norm_root.clone())
     for p in abs_paths {
-        if (p.starts_with(prefix)) {
-            let rel = p[prefix.len()..p.len()].clone()
-            let slash = rel.find("/") catch { NotFound { .. } => continue }
-            if (slash > 0) {
-                let subdir = rel[0..slash].clone()
-                if (!subdir.is_empty() && seen_subdirs.insert(subdir.clone())) {
-                    let sub_abs = join_norm(norm_root, subdir)
-                    let sub_toml = join_norm(sub_abs, "pyproject.toml")
-                    py_parse_pyproject_roots(sub_toml, sub_abs, mut src_roots, mut seen)
-                }
+        let cur = dir_of(norm_path(p))
+        while (!cur.is_empty() && cur != norm_root && cur != "/") {
+            let in_root = if (norm_root == "." || norm_root.is_empty()) {
+                !cur.starts_with("/")
+            } else {
+                let prefix = if (norm_root.ends_with("/")) { norm_root.clone() } else { "${norm_root}/" }
+                cur.starts_with(prefix)
             }
+            if (!in_root) {
+                break
+            }
+            if (seen_dirs.insert(cur.clone())) {
+                let sub_toml = join_norm(cur, "pyproject.toml")
+                py_parse_pyproject_roots(sub_toml, cur, mut src_roots, mut seen)
+            }
+            let parent = dir_of(cur)
+            if (parent == cur || parent == ".") {
+                break
+            }
+            cur = parent
         }
     }
 
@@ -185,22 +194,15 @@ priv fn try_py_module(file_by_path: Map<str, u64>, base: str, dotted: str) -> Op
         let init_py = join_norm(base, "__init__.py")
         return file_by_path.lookup(init_py)
     }
-    if (try_py_module_exact(file_by_path, base, dotted) is .Some(idx)) {
-        return .Some(idx)
-    }
+    try_py_module_exact(file_by_path, base, dotted)
+}
+
+priv fn py_has_local_package(file_by_path: Map<str, u64>, base: str, dotted: str) -> bool {
     let parts = dotted.split(".")
-    if (parts.len() > 1) {
-        let parent_rel = std.text.join(parts.slice(0, parts.len() - 1), "/")
-        let parent_file = join_norm(base, "$parent_rel.py")
-        if (file_by_path.lookup(parent_file) is .Some(idx)) {
-            return .Some(idx)
-        }
-        let parent_init = join_norm(base, "$parent_rel/__init__.py")
-        if (file_by_path.lookup(parent_init) is .Some(idx)) {
-            return .Some(idx)
-        }
+    if (parts.len() <= 1) {
+        return false
     }
-    .None
+    try_py_module_exact(file_by_path, base, parts[0]).is_some()
 }
 
 pub fn resolve_py_imports(res: PyResolver, from_file: str, raw_spec: str, names: [str]) -> Vec<ResolveOutcome> {
@@ -260,6 +262,7 @@ pub fn resolve_py_imports(res: PyResolver, from_file: str, raw_spec: str, names:
         }
         return out
     }
+    let seen_internal_pkg = false
     for sr in res.src_roots {
         let local_out: Vec<ResolveOutcome> = []
         let unmatched = false
@@ -274,11 +277,17 @@ pub fn resolve_py_imports(res: PyResolver, from_file: str, raw_spec: str, names:
         if (names.is_empty() || unmatched) {
             if (try_py_module(res.file_by_path, sr, spec) is .Some(idx)) {
                 local_out.push(ResolveOutcome { status: .Resolved, target_idx: idx })
+            } else if (py_has_local_package(res.file_by_path, sr, spec)) {
+                seen_internal_pkg = true
             }
         }
         if (!local_out.is_empty()) {
             return local_out
         }
+    }
+    if (seen_internal_pkg) {
+        out.push(ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 })
+        return out
     }
     out.push(ResolveOutcome { status: .External, target_idx: 0 })
     out

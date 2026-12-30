@@ -8,13 +8,156 @@ priv fn astro_is_fence_line_end(src: str, pos: u64, n: u64) -> bool {
     i >= n || src.byte(i) == 10
 }
 
+priv fn astro_skip_quoted(src: str, start: u64, n: u64, quote: u8) -> u64 {
+    let i = start + 1
+    while (i < n) {
+        let b = src.byte(i)
+        if (b == 92 && i + 1 < n) {
+            i += 2
+            continue
+        }
+        if (b == quote) {
+            return i + 1
+        }
+        if (b == 10) {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn astro_skip_template(src: str, start: u64, n: u64) -> u64 {
+    let i = start + 1
+    while (i < n) {
+        let b = src.byte(i)
+        if (b == 92 && i + 1 < n) {
+            i += 2
+            continue
+        }
+        if (b == 96) {
+            return i + 1
+        }
+        if (b == 36 && i + 1 < n && src.byte(i + 1) == 123) {
+            i += 2
+            let depth: u64 = 1
+            while (i < n && depth > 0) {
+                let ib = src.byte(i)
+                if (ib == 123) {
+                    depth += 1
+                    i += 1
+                } else if (ib == 125) {
+                    depth -= 1
+                    i += 1
+                } else if (ib == 34 || ib == 39) {
+                    i = astro_skip_quoted(src, i, n, ib)
+                } else if (ib == 96) {
+                    i = astro_skip_template(src, i, n)
+                } else if (ib == 47 && i + 1 < n && src.byte(i + 1) == 47) {
+                    i = astro_skip_to_next_line(src, i + 2, n)
+                } else if (ib == 47 && i + 1 < n && src.byte(i + 1) == 42) {
+                    i += 2
+                    while (i + 1 < n && !(src.byte(i) == 42 && src.byte(i + 1) == 47)) {
+                        i += 1
+                    }
+                    i = if (i + 1 < n) { i + 2 } else { n }
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    n
+}
+
 priv fn astro_find_fence(src: str, start: u64, n: u64) -> Option<u64> {
     let i = start
-    while (i + 2 < n) {
-        if (src.byte(i) == 45 && src.byte(i + 1) == 45 && src.byte(i + 2) == 45) {
+    while (i < n) {
+        let b = src.byte(i)
+        if (b == 34 || b == 39) {
+            i = astro_skip_quoted(src, i, n, b)
+            continue
+        }
+        if (b == 96) {
+            i = astro_skip_template(src, i, n)
+            continue
+        }
+        if (b == 47 && i + 1 < n && src.byte(i + 1) == 47) {
+            i = astro_skip_to_next_line(src, i + 2, n)
+            continue
+        }
+        if (b == 47 && i + 1 < n && src.byte(i + 1) == 42) {
+            i += 2
+            while (i + 1 < n && !(src.byte(i) == 42 && src.byte(i + 1) == 47)) {
+                i += 1
+            }
+            i = if (i + 1 < n) { i + 2 } else { n }
+            continue
+        }
+        if (i + 2 < n && b == 45 && src.byte(i + 1) == 45 && src.byte(i + 2) == 45) {
             if ((i == start || src.byte(i - 1) == 10) && astro_is_fence_line_end(src, i + 3, n)) {
                 return .Some(i)
             }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn astro_find_expr_end(src: str, start: u64, n: u64) -> Option<(u64, u64)> {
+    let i = start + 1
+    let depth: u64 = 1
+    let newlines: u64 = 0
+    while (i < n && depth > 0) {
+        let b = src.byte(i)
+        if (b == 10) {
+            newlines += 1
+            i += 1
+            continue
+        }
+        if (b == 34 || b == 39) {
+            let next_i = astro_skip_quoted(src, i, n, b)
+            newlines += astro_count_newlines(src, i, next_i)
+            i = next_i
+            continue
+        }
+        if (b == 96) {
+            let next_i = astro_skip_template(src, i, n)
+            newlines += astro_count_newlines(src, i, next_i)
+            i = next_i
+            continue
+        }
+        if (b == 47 && i + 1 < n && src.byte(i + 1) == 47) {
+            let next_i = astro_skip_to_next_line(src, i + 2, n)
+            newlines += astro_count_newlines(src, i, next_i)
+            i = next_i
+            continue
+        }
+        if (b == 47 && i + 1 < n && src.byte(i + 1) == 42) {
+            i += 2
+            while (i + 1 < n && !(src.byte(i) == 42 && src.byte(i + 1) == 47)) {
+                if (src.byte(i) == 10) {
+                    newlines += 1
+                }
+                i += 1
+            }
+            i = if (i + 1 < n) { i + 2 } else { n }
+            continue
+        }
+        if (b == 123) {
+            depth += 1
+            i += 1
+            continue
+        }
+        if (b == 125) {
+            depth -= 1
+            if (depth == 0) {
+                return .Some((i, newlines))
+            }
+            i += 1
+            continue
         }
         i += 1
     }
@@ -233,6 +376,12 @@ pub fn extract_astro(src: str) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite
             let fm_src = src[fm_start..fm_end].clone()
             let fm_toks = lex(fm_src, .Ts)
             let (fm_defs, fm_imps, fm_refs) = extract_ts(fm_src, fm_toks, .Ts)
+            // Astro consumes component `Props` implicitly at runtime; don't mark it exported.
+            for d in mut fm_defs {
+                if (d.name == "Props" && (d.kind == .Interface || d.kind == .TypeAlias)) {
+                    d.exported = false
+                }
+            }
             astro_shift_defs(mut fm_defs, fm_offset)
             astro_shift_imports(mut fm_imps, fm_offset)
             astro_shift_refs(mut fm_refs, fm_offset)
@@ -321,10 +470,14 @@ pub fn extract_astro(src: str) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite
                     if (!is_json_script && close_start > content_start) {
                         let script_src = src[content_start..close_start].clone()
                         let s_toks = lex(script_src, .Ts)
-                        let (_, s_imps, s_refs) = extract_ts(script_src, s_toks, .Ts)
+                        let (s_defs, s_imps, s_refs) = extract_ts(script_src, s_toks, .Ts)
                         let s_offset = if (content_line > 0) { content_line - 1 } else { 0 }
+                        astro_shift_defs(mut s_defs, s_offset)
                         astro_shift_imports(mut s_imps, s_offset)
                         astro_shift_refs(mut s_refs, s_offset)
+                        for d in s_defs {
+                            defs.push(d.clone())
+                        }
                         for im in s_imps {
                             imports.push(im.clone())
                         }
@@ -364,6 +517,27 @@ pub fn extract_astro(src: str) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite
                     enclosing: "",
                 })
                 i = p
+                continue
+            }
+        }
+        if (b == 123) {
+            if (astro_find_expr_end(src, i, n) is .Some((close_pos, expr_nl))) {
+                if (close_pos > i + 1) {
+                    let expr_src = src[i + 1..close_pos].clone()
+                    let e_toks = lex(expr_src, .Tsx)
+                    let (_, e_imps, e_refs) = extract_ts(expr_src, e_toks, .Tsx)
+                    let e_offset = if (line > 0) { line - 1 } else { 0 }
+                    astro_shift_imports(mut e_imps, e_offset)
+                    astro_shift_refs(mut e_refs, e_offset)
+                    for im in e_imps {
+                        imports.push(im.clone())
+                    }
+                    for rf in e_refs {
+                        refs.push(rf.clone())
+                    }
+                }
+                line += expr_nl
+                i = close_pos + 1
                 continue
             }
         }
