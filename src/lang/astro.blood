@@ -395,10 +395,54 @@ pub fn extract_astro(src: str) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite
 
     let i = body_start
     let line = body_line
+    let in_tag = false
+    let tag_quote: u8 = 0
     while (i < n) {
         let b = src.byte(i)
         if (b == 10) {
             line += 1
+            i += 1
+            continue
+        }
+        if (in_tag) {
+            if (tag_quote != 0) {
+                if (b == tag_quote) {
+                    tag_quote = 0
+                }
+                i += 1
+                continue
+            }
+            if (b == 34 || b == 39) {
+                tag_quote = b
+                i += 1
+                continue
+            }
+            if (b == 62) {
+                in_tag = false
+                i += 1
+                continue
+            }
+            if (b == 123) {
+                if (astro_find_expr_end(src, i, n) is .Some((close_pos, expr_nl))) {
+                    if (close_pos > i + 1) {
+                        let expr_src = src[i + 1..close_pos].clone()
+                        let e_toks = lex(expr_src, .Tsx)
+                        let (_, e_imps, e_refs) = extract_ts(expr_src, e_toks, .Tsx)
+                        let e_offset = if (line > 0) { line - 1 } else { 0 }
+                        astro_shift_imports(mut e_imps, e_offset)
+                        astro_shift_refs(mut e_refs, e_offset)
+                        for im in e_imps {
+                            imports.push(im.clone())
+                        }
+                        for rf in e_refs {
+                            refs.push(rf.clone())
+                        }
+                    }
+                    line += expr_nl
+                    i = close_pos + 1
+                    continue
+                }
+            }
             i += 1
             continue
         }
@@ -516,7 +560,13 @@ pub fn extract_astro(src: str) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite
                     line: line,
                     enclosing: "",
                 })
+                in_tag = true
                 i = p
+                continue
+            }
+            if (nb >= 97 && nb <= 122) {
+                in_tag = true
+                i += 1
                 continue
             }
         }

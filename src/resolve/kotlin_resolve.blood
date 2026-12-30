@@ -12,6 +12,7 @@ pub struct KotlinResolver {
     pub pkg_to_files: Map<str, Vec<u64>>,
     pub file_mod: Vec<Option<u64>>,
     pub file_is_test: Vec<bool>,
+    pub local_pkg_prefixes: Set<str>,
 }
 
 pub struct KotlinResolveMatch {
@@ -74,7 +75,7 @@ priv fn strip_gradle_comments(text: str) -> str {
     let n = text.len()
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0
-    let in_block = false
+    let block_depth: u64 = 0
     let in_line = false
     let quote: u8 = 0
     while (i < n) {
@@ -87,9 +88,14 @@ priv fn strip_gradle_comments(text: str) -> str {
             i += 1
             continue
         }
-        if (in_block) {
+        if (block_depth > 0) {
+            if (b == 47 && i + 1 < n && text.byte(i + 1) == 42) {
+                block_depth += 1
+                i += 2
+                continue
+            }
             if (b == 42 && i + 1 < n && text.byte(i + 1) == 47) {
-                in_block = false
+                block_depth -= 1
                 i += 2
                 continue
             }
@@ -116,7 +122,7 @@ priv fn strip_gradle_comments(text: str) -> str {
             continue
         }
         if (b == 47 && i + 1 < n && text.byte(i + 1) == 42) {
-            in_block = true
+            block_depth = 1
             i += 2
             continue
         }
@@ -273,6 +279,7 @@ pub fn build_kotlin_resolver(root: str, files: [FileFacts], abs_paths: [str]) ->
     let pkg_lists: Vec<Vec<u64>> = []
     let file_mod: Vec<Option<u64>> = Vec.with_capacity(n)
     let file_is_test: Vec<bool> = Vec.with_capacity(n)
+    let local_pkg_prefixes: Set<str> = Set.new()
 
     for i in 0..n {
         let f = files[i]
@@ -287,6 +294,11 @@ pub fn build_kotlin_resolver(root: str, files: [FileFacts], abs_paths: [str]) ->
         let pkg = kt_file_package(f)
         if (!pkg.is_empty()) {
             push_bucket_u64(mut pkg_buckets, mut pkg_lists, pkg, i)
+            let _ = local_pkg_prefixes.insert(pkg.clone())
+            let parts = pkg.split(".")
+            if (parts.len() >= 2) {
+                let _ = local_pkg_prefixes.insert("${parts[0]}.${parts[1]}")
+            }
         }
 
         let seen_syms: Set<str> = Set.new()
@@ -308,6 +320,7 @@ pub fn build_kotlin_resolver(root: str, files: [FileFacts], abs_paths: [str]) ->
         pkg_to_files: finalize_u64_buckets(pkg_buckets, mut pkg_lists),
         file_mod: file_mod,
         file_is_test: file_is_test,
+        local_pkg_prefixes: local_pkg_prefixes,
     }
 }
 
@@ -449,7 +462,7 @@ pub fn resolve_kotlin_import_with_refs(
     out
 }
 
-pub fn resolve_kotlin_import(
+priv fn resolve_kotlin_import(
     res: KotlinResolver,
     files: [FileFacts],
     from_idx: u64,

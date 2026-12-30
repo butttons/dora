@@ -202,7 +202,7 @@ pub fn extract_python(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEnt
         prev_backslash = py_is_backslash(src, t)
         let cur_enclosing = if (scope_names.is_empty()) { "" } else { scope_names[scope_names.len() - 1].clone() }
         let in_class = !scope_is_class.is_empty() && scope_is_class[scope_is_class.len() - 1]
-        let at_stmt_start = was_line_start || (delim_depth == 0 && i > 0 && toks[i - 1].kind == .Semi)
+        let at_stmt_start = was_line_start || (delim_depth == 0 && i > 0 && (toks[i - 1].kind == .Semi || toks[i - 1].kind == .Colon))
 
         if (was_line_start && t.kind == .Ident && tok_is(src, t, "if") && py_is_type_checking_if(src, toks, i)) {
             type_checking_indent = .Some(t.col)

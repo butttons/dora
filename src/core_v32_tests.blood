@@ -248,3 +248,54 @@ test "v32_mcp_validates_params_and_rejects_diff" {
     let bad_mode = server.handle_str(r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"health","arguments":{"mode":"bogus"}}}"#)
     assert(bad_mode is .Some(s) && s.contains("-32602"))
 }
+
+test "v32_deleted_impact_no_cross_directory_basename_collision" {
+    let other_caller = v32_make_file("src/other/caller.ts", .Ts, [], [])
+    let sub_caller = v32_make_file("src/sub/caller.ts", .Ts, [], [])
+    let u_wrong_dir = UnresolvedImport {
+        file: "src/other/caller.ts",
+        specifier: "./deleted_util",
+        line: 1,
+    }
+    let u_wrong_parent = UnresolvedImport {
+        file: "src/sub/caller.ts",
+        specifier: "../util",
+        line: 2,
+    }
+    let u_exact_parent = UnresolvedImport {
+        file: "src/sub/caller.ts",
+        specifier: "../deleted_util",
+        line: 3,
+    }
+    let g = v32_build_graph([other_caller, sub_caller], [], [u_wrong_dir, u_wrong_parent, u_exact_parent])
+
+    let del_other: Vec<u64> = []
+    let seen_other: Set<u64> = Set.new()
+    collect_deleted_importers(g, "other/util.ts", mut del_other, mut seen_other)
+    assert(del_other.is_empty())
+
+    let del_imps: Vec<u64> = []
+    let seen_del: Set<u64> = Set.new()
+    collect_deleted_importers(g, "src/deleted_util.ts", mut del_imps, mut seen_del)
+    assert(del_imps.len() == 1)
+    assert(del_imps[0] == 1)
+}
+
+test "v32_last_spec_segment_and_swift_utf8_prefix" {
+    assert(strip_ext_stem(last_spec_segment("./utils.ts")) == "utils")
+    assert(strip_ext_stem(last_spec_segment("gopkg.in/yaml.v3")) == "yaml")
+    assert(swift_target_prefix("pkg/café/Sources/Core/File.swift") == "pkg/café/Sources/Core")
+    assert(swift_target_prefix("Sources/App/Main.swift") == "Sources/App")
+}
+
+test "v32_dead_handles_same_dir_c_files" {
+    let hdr = v32_make_file("native/shim.h", .C, [v32_make_def("shim_init", .Function, true, 1)], [])
+    let src = v32_make_file(
+        "native/shim.c",
+        .C,
+        [],
+        [RefSite { name: "shim_init", qualifier: "", line: 4, enclosing: "main" }],
+    )
+    let g = v32_build_graph([hdr, src], [], [])
+    assert(has_cross_file_ref(g, 0, "shim_init"))
+}

@@ -98,6 +98,76 @@ priv fn go_scan_type_refs(
     }
 }
 
+priv fn go_scan_param_list_type_refs(
+    src: str,
+    toks: [Token],
+    open_p: u64,
+    close_p: u64,
+    enclosing: str,
+    mut refs: Vec<RefSite>,
+) {
+    // Collect top-level comma-separated parameter/result spans within (open_p, close_p)
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let item_start = open_p + 1
+    let depth: u64 = 0
+    let idx = open_p + 1
+    while (idx < close_p) {
+        let tk = toks[idx]
+        if (tk.kind == .LParen || tk.kind == .LBracket || tk.kind == .LBrace) {
+            depth += 1
+        } else if (tk.kind == .RParen || tk.kind == .RBracket || tk.kind == .RBrace) {
+            if (depth > 0) {
+                depth -= 1
+            }
+        } else if (tk.kind == .Comma && depth == 0) {
+            if (idx > item_start) {
+                starts.push(item_start)
+                ends.push(idx)
+            }
+            item_start = idx + 1
+        }
+        idx += 1
+    }
+    if (close_p > item_start) {
+        starts.push(item_start)
+        ends.push(close_p)
+    }
+    // Detect whether the list uses named parameters/results (`p []byte`, `a, b pkg.Type`)
+    let has_named = for pi in 0..starts.len() {
+        let s = starts[pi]
+        let e = ends[pi]
+        if (e - s >= 2 && toks[s].kind == .Ident && !go_is_builtin_type(tok_text(src, toks[s])) && !go_is_control_kw(src, toks[s])) {
+            let next_k = toks[s + 1].kind
+            if (next_k == .Dot) {
+                continue
+            }
+            if (next_k == .LBracket) {
+                if (match_delim(toks, s + 1, .LBracket, .RBracket) is .Some(cb)) {
+                    if (cb + 1 == e) {
+                        continue
+                    }
+                }
+            }
+            break true
+        }
+    } else {
+        false
+    }
+    for pi in 0..starts.len() {
+        let s = starts[pi]
+        let e = ends[pi]
+        if (has_named) {
+            if (e - s <= 1) {
+                continue
+            }
+            go_scan_type_refs(src, toks, s + 1, e, enclosing, mut refs)
+        } else {
+            go_scan_type_refs(src, toks, s, e, enclosing, mut refs)
+        }
+    }
+}
+
 priv fn go_scan_struct_body(
     src: str,
     toks: [Token],
@@ -147,7 +217,11 @@ priv fn go_scan_struct_body(
         } else if (k + 2 < type_end && toks[k].kind == .Ident && toks[k + 1].kind == .Dot) {
             looks_embedded = true
         } else if (k + 1 < type_end && toks[k].kind == .Ident && toks[k + 1].kind == .LBracket) {
-            looks_embedded = true
+            if (match_delim(toks, k + 1, .LBracket, .RBracket) is .Some(cb)) {
+                if (cb + 1 == type_end) {
+                    looks_embedded = true
+                }
+            }
         }
         if (!looks_embedded) {
             while (k < type_end && toks[k].kind == .Ident) {
@@ -258,7 +332,17 @@ priv fn go_scan_interface_body(
                 complexity: 1,
                 param_count: pcount,
             })
-            go_scan_type_refs(src, toks, i + 2, item_end, mname, mut refs)
+            go_scan_param_list_type_refs(src, toks, i + 1, close_p, mname, mut refs)
+            let ret_start = close_p + 1
+            if (ret_start < item_end && toks[ret_start].kind == .LParen) {
+                let ret_close = match_delim(toks, ret_start, .LParen, .RParen) ?? ret_start
+                go_scan_param_list_type_refs(src, toks, ret_start, ret_close, mname, mut refs)
+                if (ret_close + 1 < item_end) {
+                    go_scan_type_refs(src, toks, ret_close + 1, item_end, mname, mut refs)
+                }
+            } else if (ret_start < item_end) {
+                go_scan_type_refs(src, toks, ret_start, item_end, mname, mut refs)
+            }
         } else {
             // Embedded interface or type constraint
             go_scan_type_refs(src, toks, i, item_end, iface_name, mut refs)

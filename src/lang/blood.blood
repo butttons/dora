@@ -150,6 +150,24 @@ priv fn bl_read_dotted_name(src: str, toks: [Token], start_idx: u64) -> (str, u6
     (name, p)
 }
 
+priv fn bl_read_qualifier_before(src: str, toks: [Token], idx: u64) -> str {
+    if (idx < 2 || toks[idx - 1].kind != .Dot || toks[idx - 2].kind != .Ident) {
+        return ""
+    }
+    let start = idx - 2
+    while (start >= 2 && toks[start - 1].kind == .Dot && toks[start - 2].kind == .Ident) {
+        start -= 2
+    }
+    let q = tok_text(src, toks[start])
+    let p = start + 1
+    while (p + 1 < idx && toks[p].kind == .Dot && toks[p + 1].kind == .Ident) {
+        q.push(".")
+        q.push(tok_text(src, toks[p + 1]))
+        p += 2
+    }
+    q
+}
+
 priv fn bl_parse_import(src: str, toks: [Token], start_idx: u64) -> (ImportEntry, u64) {
     let n = toks.len()
     let line = toks[start_idx].line
@@ -533,7 +551,7 @@ pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
                     complexity: 1,
                     param_count: 0,
                 })
-                i = after_name
+                i = if (push_scope) { k } else { after_name }
                 continue
             }
         }
@@ -573,7 +591,7 @@ pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
 
         // Call references (including generic calls like `foo<T>()`, `Vec.filled<u64>()`, `mod.fn::<T>()`)
         if (t.kind == .Ident && bl_is_call_after(toks, i) && !bl_is_control_kw(src, t)) {
-            let qual = if (i >= 2 && toks[i - 1].kind == .Dot && toks[i - 2].kind == .Ident) { tok_text(src, toks[i - 2]) } else { "" }
+            let qual = bl_read_qualifier_before(src, toks, i)
             refs.push(RefSite {
                 name: tok_text(src, t),
                 qualifier: qual,
@@ -590,9 +608,10 @@ pub fn extract_blood(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntr
                     enclosing: cur_enclosing,
                 })
             } else if (i >= 2 && toks[i - 2].kind == .Ident) {
+                let qual = bl_read_qualifier_before(src, toks, i)
                 refs.push(RefSite {
                     name: tok_text(src, t),
-                    qualifier: tok_text(src, toks[i - 2]),
+                    qualifier: qual,
                     line: t.line,
                     enclosing: cur_enclosing,
                 })

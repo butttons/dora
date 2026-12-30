@@ -41,6 +41,22 @@ priv fn c_is_func_prefix_kw(src: str, tok: Token) -> bool {
     tok_is(src, tok, "struct") || tok_is(src, tok, "enum") || tok_is(src, tok, "union")
 }
 
+priv fn c_is_upper_macro(src: str, tok: Token) -> bool {
+    if (tok.kind != .Ident || tok.end <= tok.start + 1) {
+        return false
+    }
+    let has_upper = false
+    for p in tok.start..tok.end {
+        let b = src.byte(p)
+        if (b >= 65 && b <= 90) {
+            has_upper = true
+        } else if (!((b >= 48 && b <= 57) || b == 95)) {
+            return false
+        }
+    }
+    has_upper
+}
+
 pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
     let n = toks.len()
     let defs: Vec<SymbolDef> = []
@@ -111,12 +127,13 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
             continue
         }
 
-        // Top-level typedef: `typedef struct { ... } Name;` or `typedef int my_int;`
+        // Top-level typedef: `typedef struct { ... } Name;`, `typedef int my_int;`, or `typedef void (*cb)(int);`
         if (brace_depth == 0 && t.kind == .Ident && tok_is(src, t, "typedef")) {
             let start_line = t.line
             let start_pos = t.start
             let is_struct = false
             let is_enum = false
+            let saw_fn_ptr = false
             let k = i + 1
             let last_ident = ""
             while (k < n && toks[k].kind != .Semi) {
@@ -128,6 +145,21 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
                 }
                 if (tk.kind == .LBrace) {
                     k = (match_delim(toks, k, .LBrace, .RBrace) ?? k) + 1
+                    continue
+                }
+                if (tk.kind == .LParen) {
+                    let close_p = match_delim(toks, k, .LParen, .RParen) ?? k
+                    if (!saw_fn_ptr && close_p + 1 < n && toks[close_p + 1].kind == .LParen) {
+                        let p = k + 1
+                        while (p < close_p) {
+                            if (toks[p].kind == .Ident && !c_is_control_kw(src, toks[p])) {
+                                last_ident = tok_text(src, toks[p])
+                            }
+                            p += 1
+                        }
+                        saw_fn_ptr = true
+                    }
+                    k = close_p + 1
                     continue
                 }
                 if (tk.kind == .Ident) {
@@ -231,14 +263,16 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
             }
         }
 
-        // Call refs inside function bodies
-        if (brace_depth > 0 && t.kind == .Ident && i + 1 < n && toks[i + 1].kind == .LParen && !c_is_control_kw(src, t)) {
-            refs.push(RefSite {
-                name: tok_text(src, t),
-                qualifier: "",
-                line: t.line,
-                enclosing: cur_fn.clone(),
-            })
+        // Call refs and uppercase macro/constant refs inside function bodies
+        if (brace_depth > 0 && t.kind == .Ident && !c_is_control_kw(src, t)) {
+            if ((i + 1 < n && toks[i + 1].kind == .LParen) || c_is_upper_macro(src, t)) {
+                refs.push(RefSite {
+                    name: tok_text(src, t),
+                    qualifier: "",
+                    line: t.line,
+                    enclosing: cur_fn.clone(),
+                })
+            }
         }
 
         i += 1

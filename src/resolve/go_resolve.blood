@@ -272,41 +272,87 @@ priv fn go_eval_build_tag(tag: str) -> bool {
     true
 }
 
-priv fn go_eval_build_or(expr: str) -> bool {
-    let parts = expr.split("||")
-    for p in parts {
-        if (go_eval_build_and(p.trim())) {
-            return true
+priv fn go_skip_build_ws(expr: str, mut pos: u64) {
+    let n = expr.len()
+    while (pos < n) {
+        let b = expr.byte(pos)
+        if (b == 32 || b == 9) {
+            pos += 1
+        } else {
+            break
         }
     }
-    false
 }
 
-priv fn go_eval_build_and(expr: str) -> bool {
-    let parts = expr.split("&&")
-    for p in parts {
-        let t = p.trim()
-        if (t.is_empty()) {
-            continue
+priv fn go_is_build_tag_byte(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) || b == 95 || b == 46
+}
+
+priv fn go_eval_build_unary(expr: str, mut pos: u64) -> bool {
+    go_skip_build_ws(expr, mut pos)
+    let n = expr.len()
+    if (pos >= n) {
+        return false
+    }
+    let b = expr.byte(pos)
+    if (b == 33) {
+        pos += 1
+        return !go_eval_build_unary(expr, mut pos)
+    }
+    if (b == 40) {
+        pos += 1
+        let val = go_eval_build_or_at(expr, mut pos)
+        go_skip_build_ws(expr, mut pos)
+        if (pos < n && expr.byte(pos) == 41) {
+            pos += 1
         }
-        if (t.starts_with("(") && t.ends_with(")") && t.len() >= 2) {
-            if (!go_eval_build_or(t[1..t.len() - 1].trim())) {
-                return false
-            }
-        } else if (t.starts_with("!")) {
-            let inner = t[1..t.len()].trim()
-            if (inner.starts_with("(") && inner.ends_with(")") && inner.len() >= 2) {
-                if (go_eval_build_or(inner[1..inner.len() - 1].trim())) {
-                    return false
-                }
-            } else if (go_eval_build_tag(inner)) {
-                return false
-            }
-        } else if (!go_eval_build_tag(t)) {
-            return false
+        return val
+    }
+    let start = pos
+    while (pos < n && go_is_build_tag_byte(expr.byte(pos))) {
+        pos += 1
+    }
+    if (pos == start) {
+        return false
+    }
+    go_eval_build_tag(expr[start..pos])
+}
+
+priv fn go_eval_build_and_at(expr: str, mut pos: u64) -> bool {
+    let val = go_eval_build_unary(expr, mut pos)
+    let n = expr.len()
+    loop {
+        go_skip_build_ws(expr, mut pos)
+        if (pos + 1 < n && expr.byte(pos) == 38 && expr.byte(pos + 1) == 38) {
+            pos += 2
+            let rhs = go_eval_build_unary(expr, mut pos)
+            val = val && rhs
+        } else {
+            break
         }
     }
-    true
+    val
+}
+
+priv fn go_eval_build_or_at(expr: str, mut pos: u64) -> bool {
+    let val = go_eval_build_and_at(expr, mut pos)
+    let n = expr.len()
+    loop {
+        go_skip_build_ws(expr, mut pos)
+        if (pos + 1 < n && expr.byte(pos) == 124 && expr.byte(pos + 1) == 124) {
+            pos += 2
+            let rhs = go_eval_build_and_at(expr, mut pos)
+            val = val || rhs
+        } else {
+            break
+        }
+    }
+    val
+}
+
+priv fn go_eval_build_or(expr: str) -> bool {
+    let pos: u64 = 0
+    go_eval_build_or_at(expr, mut pos)
 }
 
 priv fn go_eval_plus_build(expr: str) -> bool {

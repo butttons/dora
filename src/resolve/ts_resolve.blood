@@ -596,7 +596,7 @@ priv fn resolve_tsconfig_extends(from_dir: str, ext: str) -> Option<str> needs {
     .None
 }
 
-priv fn parse_tsconfig_chain_inner(path: str, depth: u64, mut visited: Set<str>) -> TsConfig needs { std.sys.Fs } {
+priv fn parse_tsconfig_chain_inner(path: str, depth: u64, mut visited: Vec<str>) -> TsConfig needs { std.sys.Fs } {
     let norm = norm_path(path)
     let dir = dir_of(norm)
     let cfg = TsConfig {
@@ -605,10 +605,19 @@ priv fn parse_tsconfig_chain_inner(path: str, depth: u64, mut visited: Set<str>)
         base_url: "",
         paths: [],
     }
-    if (depth > 8 || !visited.insert(norm.clone())) {
+    if (depth > 8) {
         return cfg
     }
-    let .Some(raw) = read_text_opt(norm) else { return cfg }
+    for v in visited {
+        if (v == norm) {
+            return cfg
+        }
+    }
+    visited.push(norm.clone())
+    let .Some(raw) = read_text_opt(norm) else {
+        let _ = try { let _ = visited.pop()?; true }
+        return cfg
+    }
     let clean = strip_jsonc(raw)
     let cur = std.json.Cursor.new(clean)
     let ext_opt = cur.opt_field("extends") catch { std.json.Bad { .. } => .None }
@@ -701,11 +710,12 @@ priv fn parse_tsconfig_chain_inner(path: str, depth: u64, mut visited: Set<str>)
             }
         }
     }
+    let _ = try { let _ = visited.pop()?; true }
     cfg
 }
 
 priv fn parse_tsconfig_chain(path: str, depth: u64) -> TsConfig needs { std.sys.Fs } {
-    let visited: Set<str> = Set.new()
+    let visited: Vec<str> = []
     parse_tsconfig_chain_inner(path, depth, mut visited)
 }
 
@@ -1080,7 +1090,7 @@ pub fn resolve_ts_import(res: TsResolver, from_file: str, raw_spec: str) -> Reso
         if (resolve_subpath_import(res, from_dir, spec) is .Some(idx)) {
             return ResolveOutcome { status: .Resolved, target_idx: idx }
         }
-        return ResolveOutcome { status: .External, target_idx: 0 }
+        return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
     }
     if (spec.starts_with("./") || spec.starts_with("../") || spec.starts_with("/")) {
         let target = if (spec.starts_with("/")) {

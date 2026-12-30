@@ -50,30 +50,30 @@ priv fn strip_path_ext(name: str) -> str {
     name.clone()
 }
 
-priv fn spec_matches_deleted_path(spec: str, deleted_path: str) -> bool {
-    let s = strip_leading_dot_slash(norm_path(spec))
+priv fn spec_matches_deleted_path(from_file: str, spec: str, deleted_path: str) -> bool {
+    let trimmed = spec.trim()
     let d = strip_leading_dot_slash(norm_path(deleted_path))
-    if (s.is_empty() || d.is_empty()) {
+    if (trimmed.is_empty() || d.is_empty()) {
         return false
     }
     let d_noext = strip_path_ext(d)
+    if (trimmed.starts_with("./") || trimmed.starts_with("../")) {
+        let base_dir = dir_of(norm_path(from_file))
+        let resolved = strip_leading_dot_slash(norm_path(join_norm(base_dir, trimmed)))
+        let res_noext = strip_path_ext(resolved)
+        return resolved == d || resolved == d_noext || res_noext == d_noext
+    }
+    let s = strip_leading_dot_slash(norm_path(trimmed))
+    if (s.is_empty()) {
+        return false
+    }
     let s_noext = strip_path_ext(s)
-    if (s == d || s == d_noext || s_noext == d_noext) {
-        return true
-    }
-    let s_base = basename_of(s_noext)
-    let d_base = basename_of(d_noext)
-    if (s_base == d_base && !s_base.is_empty()) {
-        if (s.starts_with("../") || d.ends_with("/$s_noext") || d_noext.ends_with("/$s_noext")) {
-            return true
-        }
-    }
-    false
+    s == d || s == d_noext || s_noext == d_noext
 }
 
 priv fn collect_deleted_importers(g: CodeGraph, deleted_path: str, mut out: Vec<u64>, mut seen_del: Set<u64>) {
     for u in g.resolved.unresolved_internal {
-        if (spec_matches_deleted_path(u.specifier, deleted_path)) {
+        if (spec_matches_deleted_path(u.file, u.specifier, deleted_path)) {
             if (find_file_idx(g, u.file) is .Some(fidx)) {
                 if (seen_del.insert(fidx)) {
                     out.push(fidx)

@@ -138,14 +138,14 @@ pub fn build_py_resolver(root: str, file_by_path: Map<str, u64>, abs_paths: [str
     py_parse_pyproject_roots(join_norm(norm_root, "pyproject.toml"), norm_root, mut src_roots, mut seen)
     let seen_dirs: Set<str> = Set.new()
     seen_dirs.insert(norm_root.clone())
+    let root_prefix = if (norm_root.ends_with("/")) { norm_root.clone() } else { "${norm_root}/" }
     for p in abs_paths {
         let cur = dir_of(norm_path(p))
         while (!cur.is_empty() && cur != norm_root && cur != "/") {
             let in_root = if (norm_root == "." || norm_root.is_empty()) {
                 !cur.starts_with("/")
             } else {
-                let prefix = if (norm_root.ends_with("/")) { norm_root.clone() } else { "${norm_root}/" }
-                cur.starts_with(prefix)
+                cur.starts_with(root_prefix)
             }
             if (!in_root) {
                 break
@@ -202,7 +202,17 @@ priv fn py_has_local_package(file_by_path: Map<str, u64>, base: str, dotted: str
     if (parts.len() <= 1) {
         return false
     }
-    try_py_module_exact(file_by_path, base, parts[0]).is_some()
+    if (try_py_module_exact(file_by_path, base, parts[0]).is_some()) {
+        return true
+    }
+    let prefix = join_norm(base, parts[0])
+    let dir_prefix = if (prefix.ends_with("/")) { prefix } else { "${prefix}/" }
+    for k in file_by_path.keys_view() {
+        if (k.starts_with(dir_prefix)) {
+            return true
+        }
+    }
+    false
 }
 
 pub fn resolve_py_imports(res: PyResolver, from_file: str, raw_spec: str, names: [str]) -> Vec<ResolveOutcome> {
@@ -293,7 +303,7 @@ pub fn resolve_py_imports(res: PyResolver, from_file: str, raw_spec: str, names:
     out
 }
 
-pub fn resolve_py_import(res: PyResolver, from_file: str, raw_spec: str) -> ResolveOutcome {
+priv fn resolve_py_import(res: PyResolver, from_file: str, raw_spec: str) -> ResolveOutcome {
     let outcomes = resolve_py_imports(res, from_file, raw_spec, [])
     if (outcomes.is_empty()) {
         ResolveOutcome { status: .External, target_idx: 0 }

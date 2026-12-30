@@ -26,16 +26,27 @@ pub struct ResolvedProject {
     pub workspace_packages: Vec<str>,
 }
 
-priv fn is_kotlin_external_spec(spec: str) -> bool {
-    spec.starts_with("kotlin.") ||
-    spec.starts_with("kotlinx.") ||
-    spec.starts_with("java.") ||
-    spec.starts_with("javax.") ||
-    spec.starts_with("jdk.") ||
-    spec.starts_with("android.") ||
-    spec.starts_with("androidx.") ||
-    spec.starts_with("org.") ||
-    spec.starts_with("sun.")
+priv fn is_kotlin_local_spec(kt_res: KotlinResolver, spec: str) -> bool {
+    let trimmed = spec.trim()
+    if (trimmed.is_empty()) {
+        return false
+    }
+    let clean = if (trimmed.ends_with(".*")) {
+        trimmed[0..trimmed.len() - 2].clone()
+    } else {
+        trimmed.clone()
+    }
+    if (kt_res.local_pkg_prefixes.contains(clean)) {
+        return true
+    }
+    let parts = clean.split(".")
+    if (parts.len() >= 2 && kt_res.local_pkg_prefixes.contains("${parts[0]}.${parts[1]}")) {
+        return true
+    }
+    if (parts.len() >= 1 && kt_res.local_pkg_prefixes.contains(parts[0])) {
+        return true
+    }
+    false
 }
 
 priv fn clone_strs(items: [str]) -> Vec<str> {
@@ -149,15 +160,15 @@ pub fn resolve_project(root: str, files: [FileFacts]) -> ResolvedProject needs {
                     }
                     let matches = resolve_kotlin_import_with_refs(kt_res, files, i, im.specifier, im.is_star, kt_ref_names)
                     if (matches.is_empty()) {
-                        if (is_kotlin_external_spec(im.specifier)) {
-                            external_count += 1
-                        } else {
+                        if (is_kotlin_local_spec(kt_res, im.specifier)) {
                             internal_total += 1
                             unresolved_internal.push(UnresolvedImport {
                                 file: f.path.clone(),
                                 specifier: im.specifier.clone(),
                                 line: im.line,
                             })
+                        } else {
+                            external_count += 1
                         }
                     } else {
                         internal_total += 1
@@ -327,16 +338,18 @@ pub fn resolve_project(root: str, files: [FileFacts]) -> ResolvedProject needs {
                 .Resolved => {
                     internal_total += 1
                     internal_resolved += 1
-                    edges.push(ResolvedEdge {
-                        from_idx: i,
-                        to_idx: outcome.target_idx,
-                        specifier: im.specifier.clone(),
-                        names: clone_strs(im.names),
-                        is_reexport: im.is_reexport,
-                        is_star: im.is_star,
-                        is_mod_decl: im.is_mod_decl,
-                        line: im.line,
-                    })
+                    if (!(lang == .Rust && outcome.target_idx == i && im.specifier == "self::*")) {
+                        edges.push(ResolvedEdge {
+                            from_idx: i,
+                            to_idx: outcome.target_idx,
+                            specifier: im.specifier.clone(),
+                            names: clone_strs(im.names),
+                            is_reexport: im.is_reexport,
+                            is_star: im.is_star,
+                            is_mod_decl: im.is_mod_decl,
+                            line: im.line,
+                        })
+                    }
                 },
                 .UnresolvedInternal => {
                     internal_total += 1

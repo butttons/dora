@@ -80,7 +80,7 @@ priv fn rs_adjust_super_use(path: str, mod_depth: u64) -> Option<str> {
     if (k <= mod_depth) {
         let rest = parts.slice(k, parts.len())
         if (rest.is_empty()) {
-            return .Some("self".clone())
+            return .Some("self")
         }
         return .Some("self::${std.text.join(rest, "::")}")
     }

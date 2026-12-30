@@ -282,7 +282,7 @@ include(":lib")
 
         // Wildcard with non-matching refs does not pick an arbitrary fallback file
         let nonmatch_refs: Set<str> = Set.new()
-        let _ = nonmatch_refs.insert("CompletelyMissing".clone())
+        let _ = nonmatch_refs.insert("CompletelyMissing")
         let empty_matches = resolve_kotlin_import_with_refs(res, files, 4, "q.*", true, nonmatch_refs)
         assert(empty_matches.is_empty())
 
@@ -329,16 +329,17 @@ EXECUTE FUNCTION public.write_audit();
 
 test "sql v32 function end_line survives inner semicolons" {
     let src = """
-CREATE FUNCTION do_work() RETURNS void AS $$
+CREATE FUNCTION do_work() RETURNS void AS $$$$
 BEGIN
+    PERFORM CASE WHEN 1 = 1 THEN 1 ELSE 0 END;
     PERFORM 1;
 END
-$$;
+$$$$;
 """
     let (defs, _, _) = extract_sql(src, lex(src, .Sql))
     let .Some(fi) = v32_find_def(defs, "do_work") else { assert(false); return }
     assert(defs[fi].start_line == 1)
-    assert(defs[fi].end_line == 5)
+    assert(defs[fi].end_line == 6)
 }
 
 test "sql v32 ignores nested block comments and commented includes" {
@@ -487,8 +488,8 @@ test "md v32 unresolved internal status and existing non-code asset check" {
         let r_bare = resolve_md_import(md_res, ts_res, p_guide, make_imp("missing_note", move [], false, false, 2))
         assert(r_bare.status == .UnresolvedInternal)
 
-        // Existing non-code asset -> not UnresolvedInternal
+        // Existing non-code asset -> External
         let r_asset = resolve_md_import(md_res, ts_res, p_guide, make_imp("./config.json", move [], false, false, 3))
-        assert(r_asset.status != .UnresolvedInternal)
+        assert(r_asset.status == .External)
     }
 }

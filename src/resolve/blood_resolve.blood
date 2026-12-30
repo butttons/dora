@@ -5,8 +5,6 @@ pub struct BloodPackage {
     pub dir: str,
     pub src_dir: str,
     pub entry: str,
-    pub deps: Vec<str>,
-    pub c_sources: Vec<str>,
 }
 
 pub struct BloodResolver {
@@ -16,8 +14,6 @@ pub struct BloodResolver {
     pub ns_entry_file: Map<str, u64>,
     pub file_ns: Vec<str>,
     pub file_pkg: Vec<str>,
-    pub ns_buckets: Map<str, u64>,
-    pub ns_files: Vec<Vec<u64>>,
 }
 
 priv fn bl_read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -96,31 +92,38 @@ priv fn bl_expand_workspace_member(norm_root: str, member: str, mut dirs: Vec<st
         dirs.push(join_norm(norm_root, member))
         return
     }
-    let slash_pos = member.find("/") catch { NotFound { .. } => member.len() }
-    let parent_rel = ""
-    let pat = member.clone()
-    if (slash_pos < member.len()) {
-        // Split at the first segment containing `*`
-        let segs = member.split("/")
-        let prefix = ""
-        let star_idx: u64 = segs.len()
-        for s in 0..segs.len() {
-            if (segs[s].contains("*")) {
-                star_idx = s
-                break
-            }
-            prefix = if (prefix.is_empty()) { segs[s].clone() } else { "${prefix}/${segs[s]}" }
+    let segs = member.split("/")
+    let prefix = ""
+    let star_idx: u64 = segs.len()
+    for s in 0..segs.len() {
+        if (segs[s].contains("*")) {
+            star_idx = s
+            break
         }
-        parent_rel = prefix
-        pat = if (star_idx < segs.len()) { segs[star_idx].clone() } else { "*" }
+        prefix = if (prefix.is_empty()) { segs[s].clone() } else { "${prefix}/${segs[s]}" }
     }
-    let parent_dir = if (parent_rel.is_empty()) { norm_root.clone() } else { join_norm(norm_root, parent_rel) }
+    let pat = if (star_idx < segs.len()) { segs[star_idx].clone() } else { "*" }
+    let tail = ""
+    if (star_idx + 1 < segs.len()) {
+        for s in (star_idx + 1)..segs.len() {
+            if (segs[s].is_empty()) {
+                continue
+            }
+            tail = if (tail.is_empty()) { segs[s].clone() } else { "${tail}/${segs[s]}" }
+        }
+    }
+    let parent_dir = if (prefix.is_empty()) { norm_root.clone() } else { join_norm(norm_root, prefix) }
     let entries = std.sys.Fs.list(parent_dir) catch {
         std.sys.IoError { .. } => return,
     }
     for entry in entries {
         if (bl_glob_match(pat, entry.name)) {
-            dirs.push(join_norm(parent_dir, entry.name))
+            let child_dir = join_norm(parent_dir, entry.name)
+            if (tail.is_empty()) {
+                dirs.push(child_dir)
+            } else {
+                bl_expand_workspace_member(child_dir, tail, mut dirs)
+            }
         }
     }
 }
@@ -157,66 +160,9 @@ priv fn parse_blood_package(pkg_path: str, dir: str) -> Option<BloodPackage> nee
     let src_rel = ""
     let has_src_field = false
     let entry = ""
-    let deps: Vec<str> = []
-    let c_sources: Vec<str> = []
-    let in_deps = false
-    let in_c_sources = false
     for raw_line in text.lines() {
         let line = raw_line.trim()
         if (line.is_empty() || line.starts_with("//")) {
-            continue
-        }
-        if (in_c_sources) {
-            let items: Vec<str> = []
-            bl_collect_quoted_strings(line, mut items)
-            for item in items {
-                c_sources.push(join_norm(dir, item))
-            }
-            if (line.contains("]")) {
-                in_c_sources = false
-            }
-            continue
-        }
-        if (line.starts_with("c_sources:") || line.starts_with("c_sources ")) {
-            let items: Vec<str> = []
-            bl_collect_quoted_strings(line, mut items)
-            for item in items {
-                c_sources.push(join_norm(dir, item))
-            }
-            if (!line.contains("]")) {
-                in_c_sources = true
-            }
-            continue
-        }
-        if (line.starts_with("deps:") || line.starts_with("deps ")) {
-            in_deps = true
-            if (bl_extract_field_str(line, "name") is .Some(dname)) {
-                deps.push(dname)
-            } else if (line.contains("name:")) {
-                let npos = line.find("name:") catch { NotFound { .. } => line.len() }
-                if (npos < line.len()) {
-                    if (bl_extract_field_str(line[npos..line.len()].trim(), "name") is .Some(dname)) {
-                        deps.push(dname)
-                    }
-                }
-            }
-            if (line.contains("]")) {
-                in_deps = false
-            }
-            continue
-        }
-        if (in_deps) {
-            if (line.contains("name:")) {
-                let npos = line.find("name:") catch { NotFound { .. } => line.len() }
-                if (npos < line.len()) {
-                    if (bl_extract_field_str(line[npos..line.len()].trim(), "name") is .Some(dname)) {
-                        deps.push(dname)
-                    }
-                }
-            }
-            if (line.starts_with("]")) {
-                in_deps = false
-            }
             continue
         }
         if (bl_extract_field_str(line, "name") is .Some(v)) {
@@ -246,8 +192,6 @@ priv fn parse_blood_package(pkg_path: str, dir: str) -> Option<BloodPackage> nee
         dir: dir.clone(),
         src_dir: resolved_src_dir,
         entry: entry,
-        deps: deps,
-        c_sources: c_sources,
     })
 }
 
@@ -328,8 +272,6 @@ pub fn build_blood_resolver(
 
     let file_ns: Vec<str> = Vec.with_capacity(files.len())
     let file_pkg: Vec<str> = Vec.with_capacity(files.len())
-    let ns_buckets: Map<str, u64> = Map.new()
-    let ns_files: Vec<Vec<u64>> = []
     let ns_entry_file: Map<str, u64> = Map.new()
 
     for i in 0..files.len() {
@@ -348,16 +290,6 @@ pub fn build_blood_resolver(
         file_ns.push(ns.clone())
         if (ns.is_empty()) {
             continue
-        }
-        match (ns_buckets.lookup(ns)) {
-            .Some(bidx) => {
-                ns_files[bidx].push(i)
-            },
-            .None => {
-                let bidx = ns_files.len()
-                ns_files.push([i])
-                ns_buckets.insert(ns.clone(), bidx)
-            },
         }
         let is_test = is_test_path(f.path)
         let is_entry = bl_is_preferred_entry(f.path)
@@ -382,8 +314,6 @@ pub fn build_blood_resolver(
         ns_entry_file: ns_entry_file,
         file_ns: file_ns,
         file_pkg: file_pkg,
-        ns_buckets: ns_buckets,
-        ns_files: ns_files,
     }
 }
 

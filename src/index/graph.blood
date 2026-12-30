@@ -271,7 +271,7 @@ priv fn last_spec_segment(spec: str) -> str {
     let start: u64 = 0
     for i in 0..n {
         let b = spec.byte(i)
-        if (b == 47 || b == 58 || b == 46) {
+        if (b == 47 || b == 58) {
             start = i + 1
         }
     }
@@ -285,17 +285,8 @@ priv fn swift_target_prefix(path: str) -> str {
         .Some(marker.len())
     } else {
         let sub = "/Sources/"
-        let found: Option<u64> = .None
-        if (p.len() > sub.len()) {
-            let max_i = p.len() - sub.len()
-            for i in 0..=max_i {
-                if (p[i..i + sub.len()] == sub) {
-                    found = .Some(i + sub.len())
-                    break
-                }
-            }
-        }
-        found
+        let pos = p.find(sub) catch { NotFound { .. } => p.len() }
+        if (pos < p.len()) { .Some(pos + sub.len()) } else { .None }
     }
     let .Some(start) = idx_opt else { return "" }
     let end = start
@@ -309,7 +300,7 @@ priv fn same_package_or_target(a: FileFacts, b: FileFacts) -> bool {
     if (a.lang != b.lang) {
         return false
     }
-    if (a.lang == .Go || a.lang == .Kotlin || a.lang == .Blood) {
+    if (a.lang == .Go || a.lang == .Kotlin || a.lang == .Blood || a.lang == .C) {
         return dir_of(norm_path(a.path)) == dir_of(norm_path(b.path))
     }
     if (a.lang == .Swift) {

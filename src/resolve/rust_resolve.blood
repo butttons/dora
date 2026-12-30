@@ -501,6 +501,14 @@ pub fn resolve_rust_import(res: RustResolver, from_file: str, raw_spec: str) -> 
     if (head == "self") {
         let base = rust_mod_dir_of(norm_from)
         let rest = parts.slice(1, parts.len())
+        if (rest.len() == 1 && rest[0] == "*") {
+            if (res.file_by_path.lookup(norm_from) is .Some(from_idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: from_idx }
+            }
+            if (resolve_rust_parent_file(res, base) is .Some(idx)) {
+                return ResolveOutcome { status: .Resolved, target_idx: idx }
+            }
+        }
         if (resolve_rust_segments(res.file_by_path, base, rest) is .Some(idx)) {
             return ResolveOutcome { status: .Resolved, target_idx: idx }
         }

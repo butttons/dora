@@ -341,4 +341,128 @@ int demo_hash_bytes(const char *buf, int len);
     assert(proto.kind == .Function)
     assert(proto.exported)
     assert(proto.param_count == 2)
+
+    // First-class .C Lang variant and macro ref
+    assert(c_facts.lang == .C)
+    assert(h_facts.lang == .C)
+    assert(lang_name(c_facts.lang) == "c")
+    assert(lang_name(h_facts.lang) == "c")
+    assert(has_ref(c_facts.refs, "SHIM_VERSION"))
+}
+
+test "c typedef function pointer extracts alias name not param type" {
+    let src = """
+typedef void (*cb)(int);
+typedef int (*cmp_fn)(const void *, const void *);
+"""
+    let facts = extract_file("cb.h", src, 0)
+    assert(facts.lang == .C)
+    assert(has_def(facts.defs, "cb", .TypeAlias))
+    assert(has_def(facts.defs, "cmp_fn", .TypeAlias))
+    assert(!has_def(facts.defs, "int", .TypeAlias))
+    assert(!has_def(facts.defs, "void", .TypeAlias))
+}
+
+test "blood layer needs header keeps method scope and emits no header self refs" {
+    let src = """
+namespace demo.srv
+pub service StoreListener default StoreListener.Silent {
+    fn on_write(self, key: str)
+}
+pub layer Server.Live(cfg: Config) needs { Clock, Db } fails { IoError } {
+    fn serve(self) -> u64 {
+        1
+    }
+}
+"""
+    let facts = extract_file("srv.blood", src, 0)
+    let .Some(serve_m) = find_def(facts.defs, "serve") else { assert(false); return }
+    assert(serve_m.kind == .Method)
+    assert(serve_m.enclosing == "Server.Live")
+
+    let .Some(on_write_m) = find_def(facts.defs, "on_write") else { assert(false); return }
+    assert(on_write_m.kind == .Method)
+    assert(on_write_m.enclosing == "StoreListener")
+
+    // Header tokens must not emit bogus self-refs or header refs
+    assert(!has_ref(facts.refs, "Silent"))
+    assert(!has_ref(facts.refs, "StoreListener"))
+    assert(!has_ref(facts.refs, "Server"))
+    assert(!has_ref(facts.refs, "Config"))
+    assert(!has_ref(facts.refs, "Clock"))
+    assert(!has_ref(facts.refs, "Db"))
+}
+
+test "blood full dotted qualifier chain resolves namespace edges" {
+    let def_src = """
+namespace demo.app
+pub struct HttpResponse {
+    pub status: u64,
+}
+"""
+    let use_src = """
+namespace demo.client
+pub fn handle(r: demo.app.HttpResponse) -> u64 {
+    r.status
+}
+"""
+    let def_f = extract_file("app/resp.blood", def_src, 0)
+    let use_f = extract_file("client/main.blood", use_src, 0)
+
+    let found_full_qual = false
+    for rf in use_f.refs {
+        if (rf.name == "HttpResponse" && rf.qualifier == "demo.app") {
+            found_full_qual = true
+        }
+    }
+    assert(found_full_qual)
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-blood-qual-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+
+        let resolved = resolve_project(root, [def_f, use_f])
+        let found_edge = false
+        for e in resolved.edges {
+            if (e.from_idx == 1 && e.to_idx == 0 && e.specifier == "qual:demo.app") {
+                for nm in e.names {
+                    if (nm == "HttpResponse") {
+                        found_edge = true
+                    }
+                }
+            }
+        }
+        assert(found_edge)
+    }
+}
+
+test "blood workspace glob expands trailing segments after wildcard" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-blood-glob-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+
+        ensure_write("$root/workspace.blood", """
+Workspace {
+    members: [
+        "packages/*/services",
+    ]
+}
+""")?
+        ensure_write("$root/packages/alpha/services/package.blood", """
+Package {
+    name: "alpha_svc"
+    version: "0.1.0"
+}
+""")?
+        ensure_write("$root/packages/alpha/services/src/lib.blood", "pub fn ping() -> u64 { 1 }\n")?
+
+        let files: Vec<FileFacts> = [
+            extract_file("packages/alpha/services/src/lib.blood", "pub fn ping() -> u64 { 1 }\n", 0),
+        ]
+        let resolved = resolve_project(root, files)
+        assert(resolved.workspace_packages.len() == 1)
+        assert(resolved.workspace_packages[0] == "alpha_svc")
+    }
 }

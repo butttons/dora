@@ -15,7 +15,8 @@ if ! command -v "$DORA_BIN" >/dev/null 2>&1 && [ ! -x "$DORA_BIN" ]; then
     echo "error: dora binary not found or not executable: $DORA_BIN" >&2
     exit 1
 fi
-DORA_ABS="$(command -v "$DORA_BIN" 2>/dev/null || realpath "$DORA_BIN")"
+DORA_ABS="$(command -v "$DORA_BIN" 2>/dev/null || printf '%s' "$DORA_BIN")"
+DORA_ABS="$(realpath "$DORA_ABS")"
 
 mkdir -p "$CORPUS_DIR"
 
@@ -96,8 +97,6 @@ if s_raw:
     ir = s.get("internal_resolved", 0)
     if it > 0:
         res_pct = (ir * 100.0) / it
-    elif "unresolved_pct" in s:
-        res_pct = 100.0 - float(s.get("unresolved_pct", 0.0))
 if d_raw:
     d = json.loads(d_raw)
     dead = len(d.get("dead", []))

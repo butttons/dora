@@ -17,6 +17,15 @@ mod tests {
     assert(specs.contains("self::utils::Helper"))
     assert(specs.contains("self::*"))
     assert(specs.contains("super::other::Thing"))
+
+    provide { std.sys.Host } {
+        let file_by_path: Map<str, u64> = Map.new()
+        file_by_path.insert("src/lib.rs", 0)
+        let res = build_rust_resolver(".", file_by_path, [facts])
+        let out = resolve_rust_import(res, "src/lib.rs", "self::*")
+        assert(out.status == .Resolved)
+        assert(out.target_idx == 0)
+    }
 }
 
 test "rust v32 macro_rules body skipped and macro calls recorded as refs" {

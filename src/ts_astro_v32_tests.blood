@@ -60,32 +60,6 @@ priv fn v32_make_facts(path: str, lang: Lang, move imports: Vec<ImportEntry>, mo
     }
 }
 
-priv fn v32_make_imp(spec: str, move names: Vec<str>, is_reexport: bool, is_star: bool, line: u64) -> ImportEntry {
-    ImportEntry {
-        specifier: spec.clone(),
-        names: names,
-        is_reexport: is_reexport,
-        is_star: is_star,
-        is_type_only: false,
-        is_mod_decl: false,
-        line: line,
-    }
-}
-
-priv fn v32ta_make_def(name: str, kind: SymbolKind, exported: bool, line: u64) -> SymbolDef {
-    SymbolDef {
-        name: name.clone(),
-        kind: kind,
-        exported: exported,
-        start_line: line,
-        end_line: line,
-        signature: "",
-        enclosing: "",
-        complexity: 1,
-        param_count: 0,
-    }
-}
-
 priv fn v32_write(path: str, content: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir_of(path))?
     std.sys.write_text(path, content)?
@@ -236,20 +210,29 @@ async function load(id: string) {
 }
 """
     let facts = extract_file("cjs.ts", src, 0)
-    let saw_fs = false
-    let saw_legacy = false
-    let saw_static = false
-    let saw_dyn = false
+    assert(facts.imports.len() == 3)
+    let fs_count: u64 = 0
+    let legacy_count: u64 = 0
+    let static_count: u64 = 0
+    let dyn_count: u64 = 0
     for im in facts.imports {
-        if (im.specifier == "./fs-util" && v32_has_name(im.names, "readFile")) { saw_fs = true }
-        if (im.specifier == "./legacy") { saw_legacy = true }
-        if (im.specifier == "./static-chunk") { saw_static = true }
-        if (im.specifier.contains("$${id}")) { saw_dyn = true }
+        if (im.specifier == "./fs-util") {
+            fs_count += 1
+            assert(im.names.len() == 1 && im.names[0] == "readFile")
+        } else if (im.specifier == "./legacy") {
+            legacy_count += 1
+            assert(im.names.len() == 1 && im.names[0] == "mod")
+        } else if (im.specifier == "./static-chunk") {
+            static_count += 1
+            assert(im.names.len() == 0)
+        } else if (im.specifier.contains("$${id}")) {
+            dyn_count += 1
+        }
     }
-    assert(saw_fs)
-    assert(saw_legacy)
-    assert(saw_static)
-    assert(!saw_dyn)
+    assert(fs_count == 1)
+    assert(legacy_count == 1)
+    assert(static_count == 1)
+    assert(dyn_count == 0)
 }
 
 test "v32 astro fence ignores --- inside template literals, script defs kept, template expr refs, Props unexported" {
@@ -337,6 +320,7 @@ test "v32 ts_resolve package extends, cycles, jsconfig, root-relative, #imports,
         let f_web_lib = "$root/apps/web/lib.js"
         let f_root_rel = "$root/scripts/init.js"
         let f_cjs_dir = "$root/src/cjsdir/index.cjs"
+        let f_doc = "$root/docs/guide.md"
 
         let files = [
             v32_make_facts(f_app, .Ts, move [], move []),
@@ -351,6 +335,7 @@ test "v32 ts_resolve package extends, cycles, jsconfig, root-relative, #imports,
             v32_make_facts(f_web_lib, .Js, move [], move []),
             v32_make_facts(f_root_rel, .Js, move [], move []),
             v32_make_facts(f_cjs_dir, .Js, move [], move []),
+            v32_make_facts(f_doc, .Markdown, move [], move []),
         ]
         let file_by_path: Map<str, u64> = Map.new()
         for idx in 0..files.len() {
@@ -375,9 +360,15 @@ test "v32 ts_resolve package extends, cycles, jsconfig, root-relative, #imports,
         let js_out = resolve_ts_import(res, f_app, "./foo.js")
         assert(js_out.status == .Resolved && js_out.target_idx == 5)
 
-        // Indexed `.sql` file resolves instead of being treated as non-code asset
+        // Indexed `.sql` and `.md` files resolve instead of being treated as non-code assets
         let sql_out = resolve_ts_import(res, f_app, "../db/schema.sql")
         assert(sql_out.status == .Resolved && sql_out.target_idx == 7)
+        let md_out = resolve_ts_import(res, f_app, "../docs/guide.md")
+        assert(md_out.status == .Resolved && md_out.target_idx == 12)
+
+        // Unresolved `#` subpath import is classified as UnresolvedInternal
+        let missing_hash = resolve_ts_import(res, f_app, "#missing/mod")
+        assert(missing_hash.status == .UnresolvedInternal)
 
         // Root-relative `/scripts/init.js` resolves against repo root
         let rr_out = resolve_ts_import(res, f_app, "/scripts/init.js")
@@ -394,5 +385,89 @@ test "v32 ts_resolve package extends, cycles, jsconfig, root-relative, #imports,
         // Package-based extends inherited `@pkg/*` path alias
         let pkg_out = resolve_ts_import(res, f_app, "@pkg/foo")
         assert(pkg_out.status == .Resolved && pkg_out.target_idx == 5)
+    }
+}
+
+test "v32 round1 ts/astro/resolve regressions" {
+    // 1. Nested braces/semicolons inside generic angle brackets (Promise<{ ok: boolean; err?: string }>)
+    // 2. Conditional return type with object branches (`T extends U ? { a: 1 } : { b: 2 }`)
+    // 5. Class generator methods (`*items()`, `async *stream()`)
+    // 6. Single-letter uppercase generic params skipped unless called; decl names skipped
+    // 7. Computed property key in object destructuring (`{ [key]: value }`)
+    let src = """
+export function fetchRes<T, U>(x: T): Promise<{ ok: boolean; err?: string }> {
+  return x as Promise<{ ok: boolean; err?: string }>;
+}
+export function pickType<T, U>(): T extends U ? { a: 1 } : { b: 2 } {
+  if (true) {
+    return { a: 1 } as any;
+  }
+  return { b: 2 } as any;
+}
+class Gen {
+  *items() {
+    yield 1;
+  }
+  async *stream() {
+    yield 2;
+  }
+}
+export function useGeneric<T>(F: () => T) {
+  return F();
+}
+const { [dynKey]: mappedVal } = obj;
+"""
+    let facts = extract_file("r1.ts", src, 0)
+    let .Some(fr) = v32ta_find_def(facts.defs, "fetchRes") else { assert(false); return }
+    assert(fr.end_line == 3)
+    let .Some(pt) = v32ta_find_def(facts.defs, "pickType") else { assert(false); return }
+    assert(pt.end_line == 9)
+    assert(pt.complexity == 2)
+    assert(v32ta_has_def(facts.defs, "items", .Method))
+    assert(v32ta_has_def(facts.defs, "stream", .Method))
+    assert(!v32ta_has_ref(facts.refs, "fetchRes"))
+    assert(!v32ta_has_ref(facts.refs, "T"))
+    assert(!v32ta_has_ref(facts.refs, "U"))
+    assert(v32ta_has_ref(facts.refs, "F"))
+    assert(!v32ta_has_def(facts.defs, "dynKey", .Const))
+    assert(v32ta_has_def(facts.defs, "mappedVal", .Const))
+
+    // 3. EOF arrow functions do not panic
+    let _ = extract_file("eof1.ts", "export default () =>", 0)
+    let _ = extract_file("eof2.ts", "const f = () =>", 0)
+    let _ = extract_file("eof3.ts", "export const g = (x: number): string =>", 0)
+
+    // 10. Astro skips `{...}` inside quoted HTML/component attributes, still parses unquoted `attr={...}`
+    let astro_src = """
+---
+const realRef = 1;
+---
+<div x-data="{ isOpen: !isOpen }" data-val={realRef}></div>
+<Card title='{ fakeProp }' user={realRef} />
+"""
+    let afacts = extract_file("Alpine.astro", astro_src, 0)
+    assert(!v32ta_has_ref(afacts.refs, "isOpen"))
+    assert(!v32ta_has_ref(afacts.refs, "fakeProp"))
+    assert(v32ta_has_ref(afacts.refs, "realRef"))
+    assert(v32ta_has_ref(afacts.refs, "Card"))
+
+    // 8. Diamond tsconfig extends: both sibling branches inherit shared base
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-v32-diamond")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        v32_write("$root/tsconfig.base.json", "{\"compilerOptions\":{\"baseUrl\":\"./src\",\"paths\":{\"@base/*\":[\"./*\"]}}}")?
+        v32_write("$root/tsconfig.a.json", "{\"extends\":\"./tsconfig.base.json\",\"compilerOptions\":{\"paths\":{\"@a/*\":[\"./a/*\"]}}}")?
+        v32_write("$root/tsconfig.b.json", "{\"extends\":\"./tsconfig.base.json\",\"compilerOptions\":{\"paths\":{\"@b/*\":[\"./b/*\"]}}}")?
+        v32_write("$root/tsconfig.json", "{\"extends\":[\"./tsconfig.a.json\",\"./tsconfig.b.json\"]}")?
+        let cfg = parse_tsconfig_chain("$root/tsconfig.json", 0)
+        assert(!cfg.base_url.is_empty())
+        let base_count: u64 = 0
+        for p in cfg.paths {
+            if (p.pattern == "@base/*") {
+                base_count += 1
+            }
+        }
+        assert(base_count >= 2)
     }
 }
