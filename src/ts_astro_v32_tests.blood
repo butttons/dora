@@ -704,3 +704,24 @@ test "v32 round6 exact member-body generic tparams and arrow angle tracking" {
     let iface_arrow = extract_file("r6_iface_arrow.ts", "interface I { run<T>(x: T): () => Promise<\n T\n> | T; }\n", 0)
     assert(!v32ta_has_ref(iface_arrow.refs, "T"))
 }
+
+test "v32 round7 field initializer generic call, object-type generic method, and colon arrow angle scope" {
+    // 1. Field initializer generic call is not a method signature; T is a ref
+    let field_init = extract_file("r7_field_init.ts", "class C { x = foo<T>(); }\n", 0)
+    assert(v32ta_has_ref(field_init.refs, "T"))
+
+    // 2. Object-type generic method with typed params keeps T out of refs
+    let type_handler = extract_file("r7_type_handler.ts", "type Handler = { run<T>(x: T); };\n", 0)
+    assert(!v32ta_has_ref(type_handler.refs, "T"))
+
+    // 3. Value arrow with colon return type stops angle tracking at `=>`; T on line 2 is a ref
+    let arrow_colon = extract_file("r7_arrow_colon.ts", "const f = <T>(x: T): T => x < 1\nconst y: T = z;\n", 0)
+    let t_ref_lines: Vec<u64> = []
+    for r in arrow_colon.refs {
+        if (r.name == "T") {
+            t_ref_lines.push(r.line)
+        }
+    }
+    assert(t_ref_lines.len() == 1)
+    assert(t_ref_lines[0] == 2)
+}

@@ -642,6 +642,24 @@ typedef struct S fn_s(int);
     assert(has_ref(facts.refs, "API_EXPORT"))
 }
 
+test "c typedef export macro qualifiers and 128-bit builtins" {
+    let src = """
+typedef API_EXPORT Foo (bar);
+typedef API_EXPORT int const (my_int);
+typedef unsigned __int128 (u128);
+typedef int const fn_proto(size_t);
+"""
+    let facts = extract_file("typedef_qual_macro.h", src, 0)
+    assert(has_def(facts.defs, "bar", .TypeAlias))
+    assert(has_def(facts.defs, "my_int", .TypeAlias))
+    assert(has_def(facts.defs, "u128", .TypeAlias))
+    assert(has_def(facts.defs, "fn_proto", .TypeAlias))
+    assert(find_def(facts.defs, "API_EXPORT").is_none())
+    assert(find_def(facts.defs, "Foo").is_none())
+    assert(find_def(facts.defs, "__int128").is_none())
+    assert(find_def(facts.defs, "size_t").is_none())
+}
+
 test "c typedef struct tag macro emits ref before body" {
     let src = "typedef struct MY_TAG { int a; } MyS;\n"
     let facts = extract_file("tag_macro.h", src, 0)

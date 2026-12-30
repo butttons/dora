@@ -45,7 +45,8 @@ priv fn c_is_builtin_type_kw(src: str, tok: Token) -> bool {
     tok_is(src, tok, "char32_t") || tok_is(src, tok, "int8_t") || tok_is(src, tok, "int16_t") ||
     tok_is(src, tok, "int32_t") || tok_is(src, tok, "int64_t") || tok_is(src, tok, "uint8_t") ||
     tok_is(src, tok, "uint16_t") || tok_is(src, tok, "uint32_t") || tok_is(src, tok, "uint64_t") ||
-    tok_is(src, tok, "time_t") || tok_is(src, tok, "clock_t") || tok_is(src, tok, "off_t")
+    tok_is(src, tok, "time_t") || tok_is(src, tok, "clock_t") || tok_is(src, tok, "off_t") ||
+    tok_is(src, tok, "__int128") || tok_is(src, tok, "__int128_t") || tok_is(src, tok, "__uint128_t")
 }
 
 priv fn c_is_type_qualifier_kw(src: str, tok: Token) -> bool {
@@ -243,9 +244,14 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
                         (toks[k + 1].kind == .Star || toks[k + 1].kind == .LParen)
                     let no_declarator_yet = (has_base_type && non_kw_idents == 0) ||
                         (!has_base_type && non_kw_idents <= 1)
-                    let prev_was_base_or_ptr = prev_was_tag || (k > 0 && (
-                        toks[k - 1].kind == .Star || toks[k - 1].kind == .RBrace ||
-                        (toks[k - 1].kind == .Ident && c_is_builtin_type_kw(src, toks[k - 1]))))
+                    let prev_idx = k
+                    while (prev_idx > 0 && toks[prev_idx - 1].kind == .Ident &&
+                        c_is_type_qualifier_kw(src, toks[prev_idx - 1])) {
+                        prev_idx -= 1
+                    }
+                    let prev_was_base_or_ptr = prev_was_tag || (prev_idx > 0 && (
+                        toks[prev_idx - 1].kind == .Star || toks[prev_idx - 1].kind == .RBrace ||
+                        (toks[prev_idx - 1].kind == .Ident && c_is_builtin_type_kw(src, toks[prev_idx - 1]))))
                     if (prev_was_base_or_ptr || starts_with_star_or_paren || no_declarator_yet) {
                         let inner = c_extract_paren_ident(src, toks, k, close_p)
                         if (!inner.is_empty()) {
@@ -280,7 +286,9 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
                     } else if (c_is_builtin_type_kw(src, tk)) {
                         has_base_type = true
                     } else if (!c_is_type_qualifier_kw(src, tk) && !c_is_control_kw(src, tk)) {
-                        non_kw_idents += 1
+                        if (!(non_kw_idents == 0 && c_is_upper_macro(src, tk))) {
+                            non_kw_idents += 1
+                        }
                     }
                     if (!c_is_control_kw(src, tk) && c_is_upper_macro(src, tk)) {
                         base_macro_idxs.push(k)
