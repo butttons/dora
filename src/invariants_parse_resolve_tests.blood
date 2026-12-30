@@ -71,6 +71,14 @@ priv fn assert_resolved_edges_eq(a: ResolvedProject, b: ResolvedProject) {
         assert(a.edges[i].from_idx == b.edges[i].from_idx)
         assert(a.edges[i].to_idx == b.edges[i].to_idx)
         assert(a.edges[i].specifier == b.edges[i].specifier)
+        assert(a.edges[i].line == b.edges[i].line)
+        assert(a.edges[i].is_reexport == b.edges[i].is_reexport)
+        assert(a.edges[i].is_star == b.edges[i].is_star)
+        assert(a.edges[i].is_mod_decl == b.edges[i].is_mod_decl)
+        assert(a.edges[i].names.len() == b.edges[i].names.len())
+        for j in 0..a.edges[i].names.len() {
+            assert(a.edges[i].names[j] == b.edges[i].names[j])
+        }
     }
 }
 
@@ -213,8 +221,18 @@ const a = "🚀 日本語 café /*
             assert(f1.size == payload.len())
             assert(f1.loc == f2.loc && f1.size == f2.size)
             assert(f1.defs.len() == f2.defs.len())
+            for di in 0..f1.defs.len() {
+                assert(f1.defs[di].name == f2.defs[di].name)
+                assert(f1.defs[di].kind == f2.defs[di].kind)
+            }
             assert(f1.imports.len() == f2.imports.len())
+            for ii in 0..f1.imports.len() {
+                assert(f1.imports[ii].specifier == f2.imports[ii].specifier)
+            }
             assert(f1.refs.len() == f2.refs.len())
+            for ri in 0..f1.refs.len() {
+                assert(f1.refs[ri].name == f2.refs[ri].name)
+            }
             if (payload.is_empty()) {
                 assert(f1.loc == 0 && f1.defs.len() == 0 && f1.imports.len() == 0)
             } else {
@@ -253,11 +271,14 @@ test "test_par_02_binary_gitignore_symlink_loop" {
         write_inv_file("$root/ignored_dir/skip.ts", "export const skipped = 1;\n")?
         write_inv_file("$root/ignored_file.ts", "export const skipped2 = 2;\n")?
 
-        // Sentinel files inside always-skipped build/cache/VCS dirs
-        write_inv_file("$root/node_modules/pkg/leak.ts", "export const leak1 = 1;\n")?
-        write_inv_file("$root/dist/leak.ts", "export const leak2 = 2;\n")?
-        write_inv_file("$root/target/leak.ts", "export const leak3 = 3;\n")?
-        write_inv_file("$root/.git/leak.ts", "export const leak4 = 4;\n")?
+        // Sentinel files inside all 13 is_skipped_dir build/cache/VCS dirs
+        let skip_dirs: Vec<str> = [
+            "node_modules", "dist", "target", ".git", ".next", ".expo",
+            ".wrangler", "build", ".turbo", ".blood", ".dora", ".build", ".swiftpm",
+        ]
+        for sd in skip_dirs {
+            write_inv_file("$root/$sd/leak.ts", "export const leak = 1;\n")?
+        }
 
         // Invalid UTF-8 + NUL binary bytes written as a .ts file
         let bin_bytes: Vec<u8> = [0x00, 0xFF, 0xFE, 0x00, 0x80, 0x81, 0x61, 0x00, 0xC3]
@@ -271,10 +292,9 @@ test "test_par_02_binary_gitignore_symlink_loop" {
         assert(!has_inv_file(summary.files, "ignored_dir/skip.ts"))
         assert(!has_inv_file(summary.files, "ignored_file.ts"))
         assert(!has_inv_file(summary.files, "src/binary.ts"))
-        assert(!has_inv_file(summary.files, "node_modules/pkg/leak.ts"))
-        assert(!has_inv_file(summary.files, "dist/leak.ts"))
-        assert(!has_inv_file(summary.files, "target/leak.ts"))
-        assert(!has_inv_file(summary.files, ".git/leak.ts"))
+        for sd in skip_dirs {
+            assert(!has_inv_file(summary.files, "$sd/leak.ts"))
+        }
     }
     }
 }
@@ -402,13 +422,27 @@ test "test_res_03_cross_file_resolver_accuracy" {
         let cache_tmp = std.r#test.TempDir.with_prefix("dora-res03-cache")?
         defer { cache_tmp.close_quiet() }
 
-        // 1. Existing test/fixtures/ unconditional check: edge + symbols
+        // 1. Existing test/fixtures/ unconditional check: edge + symbols + edge names
         assert(fs_exists("test/fixtures"))
         let fx_scan = scan_isolated("test/fixtures", cache_tmp.path())
         let fx_res = resolve_project("test/fixtures", fx_scan.files)
         assert(has_inv_resolved_edge(fx_scan.files, fx_res, "app.ts", "sample.ts"))
         assert(has_inv_def(fx_scan.files, "sample.ts", "Logger"))
+        assert(has_inv_def(fx_scan.files, "sample.ts", "LogLevel"))
         assert(has_inv_def(fx_scan.files, "sample.ts", "createLogger"))
+        assert(has_inv_def(fx_scan.files, "sample.ts", "DEFAULT_LOG_LEVEL"))
+        let fx_edge_has_names = false
+        for e in fx_res.edges {
+            if (norm_path(fx_scan.files[e.from_idx].path) == "app.ts" &&
+                norm_path(fx_scan.files[e.to_idx].path) == "sample.ts") {
+                assert(e.names.contains("Logger"))
+                assert(e.names.contains("LogLevel"))
+                assert(e.names.contains("createLogger"))
+                assert(e.names.contains("DEFAULT_LOG_LEVEL"))
+                fx_edge_has_names = true
+            }
+        }
+        assert(fx_edge_has_names)
 
         // 2. Multi-language tricky resolver cases
         let tmp = std.r#test.TempDir.with_prefix("dora-res03")?
