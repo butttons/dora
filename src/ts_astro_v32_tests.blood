@@ -559,3 +559,53 @@ class DecoratedGen {
     assert(v32ta_has_def(dfacts.defs, "bar", .Method))
     assert(v32ta_has_def(dfacts.defs, "baz", .Method))
 }
+
+test "v32 round3 single-letter uppercase refs and multiline generic type aliases" {
+    // Conditional type with infer
+    let unwrap_facts = extract_file("r3_unwrap.ts", "type Unwrap<T> = T extends Array<infer U> ? U : T;\n", 0)
+    assert(!v32ta_has_ref(unwrap_facts.refs, "T"))
+    assert(!v32ta_has_ref(unwrap_facts.refs, "U"))
+
+    // Infer used in false branch after colon
+    let flip_facts = extract_file("r3_flip.ts", "type Flip<T> = T extends Array<infer U> ? never : U;\n", 0)
+    assert(!v32ta_has_ref(flip_facts.refs, "T"))
+    assert(!v32ta_has_ref(flip_facts.refs, "U"))
+
+    // Function type with generic params
+    let mapper_facts = extract_file("r3_mapper.ts", "type Mapper = <T>(x: T) => T;\n", 0)
+    assert(!v32ta_has_ref(mapper_facts.refs, "T"))
+
+    // Anonymous generic function expression
+    let anon_facts = extract_file("r3_anon.ts", "const f = function<T>(x: T): T { return x; };\n", 0)
+    assert(!v32ta_has_ref(anon_facts.refs, "T"))
+
+    // Generic object method and abstract class method
+    let obj_method_facts = extract_file("r3_obj.ts", "const obj = { map<T>(x: T): T { return x; } };\n", 0)
+    assert(!v32ta_has_ref(obj_method_facts.refs, "T"))
+    let abs_method_facts = extract_file("r3_abs.ts", "abstract class Base { abstract run<T>(x: T): T; }\n", 0)
+    assert(!v32ta_has_ref(abs_method_facts.refs, "T"))
+
+    // Bindings: default param, catch param, destructured param
+    let def_param_facts = extract_file("r3_defp.ts", "function f(A = 1) { return A; }\n", 0)
+    assert(!v32ta_has_ref(def_param_facts.refs, "A"))
+    let catch_facts = extract_file("r3_catch.ts", "try {} catch (A) {}\n", 0)
+    assert(!v32ta_has_ref(catch_facts.refs, "A"))
+    let destruct_facts = extract_file("r3_destruct.ts", "function f({ A }: Props) { return A; }\n", 0)
+    assert(!v32ta_has_ref(destruct_facts.refs, "A"))
+
+    // Multiline generic type aliases keep T in scope until closing semicolon
+    let box_facts = extract_file("r3_box.ts", "type Box<T> = Promise<\n  T\n>;\n", 0)
+    assert(!v32ta_has_ref(box_facts.refs, "T"))
+    let handler_facts = extract_file("r3_handler.ts", "type Handler<T> = (\n x: T\n)\n => Promise<T>;\n", 0)
+    assert(!v32ta_has_ref(handler_facts.refs, "T"))
+
+    // Positive assertions: clear reference contexts still emit A / F refs
+    let pos_member = extract_file("r3_pos_m.ts", "import * as A from './a';\nA.foo();\n", 0)
+    assert(v32ta_has_ref(pos_member.refs, "A"))
+    let pos_jsx = extract_file("r3_pos_j.tsx", "import { A } from './a';\nexport const view = () => <A/>;\n", 0)
+    assert(v32ta_has_ref(pos_jsx.refs, "A"))
+    let pos_call = extract_file("r3_pos_c.ts", "import { F } from './f';\nF();\n", 0)
+    assert(v32ta_has_ref(pos_call.refs, "F"))
+    let pos_type = extract_file("r3_pos_t.ts", "import type { A } from './a';\nconst x: A = null as any;\n", 0)
+    assert(v32ta_has_ref(pos_type.refs, "A"))
+}

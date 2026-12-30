@@ -468,30 +468,30 @@ Package {
 
 test "ref_is_exact matches dotted python blood and ts qualifiers" {
     let py_mod = extract_file("pkg/mod.py", "def py_foo():\n    return 1\n", 0)
-    let py_use = extract_file("main.py", "import pkg.mod\n\ndef run():\n    return pkg.mod.py_foo()\n", 1)
-    let bl_def = extract_file("app/resp.blood", "namespace demo.app\npub struct HttpResponse { pub status: u64 }\n", 2)
-    let bl_use = extract_file("client/main.blood", "namespace demo.client\npub fn handle(r: demo.app.HttpResponse) -> u64 { r.status }\n", 3)
-    let ts_def = extract_file("utils.ts", "export function ts_bar() { return 1 }\n", 4)
-    let ts_use = extract_file("index.ts", "import * as utils from \"./utils.ts\"\nexport const v = utils.ts_bar()\n", 5)
-
+    let py_use = extract_file("main.py", "import pkg.mod\n\ndef run():\n    return pkg.mod.py_foo() + mod.py_foo()\n", 1)
+    let bl_def = extract_file("app/resp.blood", "namespace demo.app\npub struct HttpResponse { pub status: u64 }\npub fn app_neg() -> u64 { 1 }\n", 2)
+    let bl_use = extract_file("client/main.blood", "namespace demo.client\npub fn handle(r: demo.app.HttpResponse) -> u64 { app.app_neg() + r.status }\n", 3)
+    let ts_def = extract_file("utils.ts", "export function ts_bar() { return 1 }\nexport function ts_neg() { return 2 }\n", 4)
+    let ts_use = extract_file("index.ts", "import * as utils from \"./utils.ts\"\nexport const v = utils.ts_bar() + ts.ts_neg()\n", 5)
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("dora-exact-qual-v32")?
         let root = tmp.path()
         defer { tmp.close_quiet() }
         let files: Vec<FileFacts> = [py_mod, py_use, bl_def, bl_use, ts_def, ts_use]
         let resolved = resolve_project(root, files)
-        let scan = ScanSummary {
-            files: files, total_files: 6, cached: 0, reparsed: 6,
-            cache_path: "", cache_hit: false, manifest_sig: "", is_dirty: false,
-        }
+        resolved.edges.push(ResolvedEdge { from_idx: 5, to_idx: 4, specifier: "utils.ts", names: [], is_reexport: false, is_star: false, is_mod_decl: false, line: 1 })
+        let scan = ScanSummary { files: files, total_files: 6, cached: 0, reparsed: 6, cache_path: "", cache_hit: false, manifest_sig: "", is_dirty: false }
         let g = build_code_graph(root, move scan, move resolved)
-
         let py_refs = find_refs(g, "py_foo")
-        assert(py_refs.len() == 1 && py_refs[0].is_exact)
+        assert(py_refs.len() == 2 && py_refs[0].is_exact && py_refs[1].is_exact)
         let bl_refs = find_refs(g, "HttpResponse")
         assert(bl_refs.len() == 1 && bl_refs[0].is_exact)
+        let bl_neg = find_refs(g, "app_neg")
+        assert(bl_neg.len() == 1 && !bl_neg[0].is_exact)
         let ts_refs = find_refs(g, "ts_bar")
         assert(ts_refs.len() == 1 && ts_refs[0].is_exact)
+        let ts_neg = find_refs(g, "ts_neg")
+        assert(ts_neg.len() == 1 && !ts_neg[0].is_exact)
     }
 }
 
@@ -542,38 +542,45 @@ test "c parenthesized typedefs and macro refs at top level and struct enum" {
     let src = """
 #define X 8
 #define MAX_LEN 64
+#define SIZE 16
+#define API
 typedef int (my_int);
+typedef unsigned long long (u64);
+typedef long double (ld);
 typedef int (*intptr);
 typedef int (*arr)[10];
 typedef void (*cb)(int);
+typedef int fn_proto(int a);
+API int foo(void);
+int use_x(int a[SIZE]);
 static int g_buf[MAX_LEN];
 struct S { int a[X]; char b[MAX_LEN]; };
 enum E { K_ONE = 1, K_TWO = X };
 typedef struct { char data[MAX_LEN]; } Holder;
 """
     let facts = extract_file("macros.h", src, 0)
-    assert(has_def(facts.defs, "my_int", .TypeAlias))
-    assert(has_def(facts.defs, "intptr", .TypeAlias))
-    assert(has_def(facts.defs, "arr", .TypeAlias))
-    assert(has_def(facts.defs, "cb", .TypeAlias))
-    assert(!has_def(facts.defs, "int", .TypeAlias))
-    assert(!has_def(facts.defs, "void", .TypeAlias))
-    assert(has_def(facts.defs, "Holder", .Struct))
-
+    assert(has_def(facts.defs, "my_int", .TypeAlias) && has_def(facts.defs, "u64", .TypeAlias) && has_def(facts.defs, "ld", .TypeAlias))
+    assert(has_def(facts.defs, "intptr", .TypeAlias) && has_def(facts.defs, "arr", .TypeAlias) && has_def(facts.defs, "cb", .TypeAlias))
+    assert(has_def(facts.defs, "fn_proto", .TypeAlias) && has_def(facts.defs, "Holder", .Struct))
+    assert(!has_def(facts.defs, "int", .TypeAlias) && !has_def(facts.defs, "void", .TypeAlias) && !has_def(facts.defs, "long", .TypeAlias) && !has_def(facts.defs, "double", .TypeAlias))
+    assert(has_def(facts.defs, "foo", .Function) && has_def(facts.defs, "use_x", .Function))
     let x_refs: u64 = 0
     let ml_refs: u64 = 0
     for rf in facts.refs {
         if (rf.name == "X") { x_refs += 1 }
         if (rf.name == "MAX_LEN") { ml_refs += 1 }
     }
-    assert(x_refs >= 2)
-    assert(ml_refs >= 3)
-    assert(!has_ref(facts.refs, "K_ONE"))
-    assert(!has_ref(facts.refs, "K_TWO"))
+    assert(x_refs >= 2 && ml_refs >= 3)
+    assert(has_ref(facts.refs, "API") && has_ref(facts.refs, "SIZE"))
+    assert(!has_ref(facts.refs, "K_ONE") && !has_ref(facts.refs, "K_TWO"))
 }
 
 test "impact matches bare relative specs for deleted markdown and sql files" {
     assert(spec_matches_deleted_path("docs/index.md", "guide/missing.md", "docs/guide/missing.md"))
+    assert(spec_matches_deleted_path("docs/index.md", "guide/missing#section", "docs/guide/missing.md"))
+    assert(spec_matches_deleted_path("docs/index.md", "guide/missing?v=1", "docs/guide/missing.md"))
+    assert(spec_matches_deleted_path("docs/index.md", "guide/", "docs/guide/index.md"))
+    assert(!spec_matches_deleted_path("docs/index.md", "guide/", "docs/guide.md"))
     assert(spec_matches_deleted_path("sql/schema.sql", "sub/foo.sql", "sql/sub/foo.sql"))
     assert(!spec_matches_deleted_path("docs/index.md", "/guide/missing.md", "docs/guide/missing.md"))
 }

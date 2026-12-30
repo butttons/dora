@@ -357,6 +357,16 @@ priv fn file_imports_symbol_exact(
     false
 }
 
+priv fn is_known_file_ext(ext: str) -> bool {
+    ext == "ts" || ext == "tsx" || ext == "js" || ext == "jsx" ||
+    ext == "mjs" || ext == "cjs" || ext == "mts" || ext == "cts" ||
+    ext == "py" || ext == "pyi" || ext == "rs" || ext == "go" ||
+    ext == "swift" || ext == "kt" || ext == "kts" || ext == "sql" ||
+    ext == "md" || ext == "mdx" || ext == "c" || ext == "h" ||
+    ext == "hpp" || ext == "cc" || ext == "cpp" || ext == "blood" ||
+    ext == "astro" || ext == "json"
+}
+
 priv fn ref_is_exact(
     g: CodeGraph,
     file_idx: u64,
@@ -387,7 +397,7 @@ priv fn ref_is_exact(
         if ((!e.specifier.is_empty() && e.specifier == rf.qualifier) ||
             (!spec_last.is_empty() && spec_last == rf.qualifier) ||
             (!spec_stem.is_empty() && spec_stem == rf.qualifier) ||
-            (!e.specifier.contains("/") && !spec_dot.is_empty() && spec_dot == rf.qualifier)) {
+            (!e.specifier.contains("/") && !e.specifier.contains(":") && !spec_dot.is_empty() && !is_known_file_ext(spec_dot) && spec_dot == rf.qualifier)) {
             return true
         }
         for nm in e.names {

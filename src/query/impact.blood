@@ -50,32 +50,52 @@ priv fn strip_path_ext(name: str) -> str {
     name.clone()
 }
 
-priv fn spec_matches_deleted_path(from_file: str, spec: str, deleted_path: str) -> bool {
-    let trimmed = spec.trim()
-    let d = strip_leading_dot_slash(norm_path(deleted_path))
-    if (trimmed.is_empty() || d.is_empty()) {
+priv fn path_matches_deleted(candidate: str, d: str, d_noext: str, has_trailing_slash: bool) -> bool {
+    if (candidate.is_empty()) {
         return false
     }
-    let d_noext = strip_path_ext(d)
-    if (trimmed.starts_with("./") || trimmed.starts_with("../")) {
-        let base_dir = dir_of(norm_path(from_file))
-        let resolved = strip_leading_dot_slash(norm_path(join_norm(base_dir, trimmed)))
-        let res_noext = strip_path_ext(resolved)
-        return resolved == d || resolved == d_noext || res_noext == d_noext
+    if (has_trailing_slash) {
+        let base = candidate.clone()
+        while (base.len() > 1 && base.ends_with("/")) {
+            base = base[0..(base.len() - 1)].clone()
+        }
+        return "$base/index.md" == d || "$base/index.mdx" == d
     }
-    let s = strip_leading_dot_slash(norm_path(trimmed))
+    if (candidate == d || candidate == d_noext || strip_path_ext(candidate) == d_noext) {
+        return true
+    }
+    if (!candidate.ends_with(".md") && !candidate.ends_with(".mdx")) {
+        if ("$candidate.md" == d || "$candidate.mdx" == d) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn spec_matches_deleted_path(from_file: str, spec: str, deleted_path: str) -> bool {
+    let clean = strip_query_hash(spec.trim())
+    let d = strip_leading_dot_slash(norm_path(deleted_path))
+    if (clean.is_empty() || d.is_empty()) {
+        return false
+    }
+    let has_trailing_slash = clean.ends_with("/")
+    let d_noext = strip_path_ext(d)
+    if (clean.starts_with("./") || clean.starts_with("../")) {
+        let base_dir = dir_of(norm_path(from_file))
+        let resolved = strip_leading_dot_slash(norm_path(join_norm(base_dir, clean)))
+        return path_matches_deleted(resolved, d, d_noext, has_trailing_slash)
+    }
+    let s = strip_leading_dot_slash(norm_path(clean))
     if (s.is_empty()) {
         return false
     }
-    let s_noext = strip_path_ext(s)
-    if (s == d || s == d_noext || s_noext == d_noext) {
+    if (path_matches_deleted(s, d, d_noext, has_trailing_slash)) {
         return true
     }
-    if (!trimmed.starts_with("/")) {
+    if (!clean.starts_with("/")) {
         let base_dir = dir_of(norm_path(from_file))
-        let rel_resolved = strip_leading_dot_slash(norm_path(join_norm(base_dir, trimmed)))
-        let rel_noext = strip_path_ext(rel_resolved)
-        if (rel_resolved == d || rel_resolved == d_noext || rel_noext == d_noext) {
+        let rel_resolved = strip_leading_dot_slash(norm_path(join_norm(base_dir, clean)))
+        if (path_matches_deleted(rel_resolved, d, d_noext, has_trailing_slash)) {
             return true
         }
     }
