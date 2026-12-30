@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  BLOOD_VERSION: "0.0.26"
+  BLOOD_VERSION: "0.0.28"
 
 jobs:
   build:

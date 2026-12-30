@@ -1,7 +1,7 @@
 Package {
     name: "dora"
     version: "3.2.1"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     entry: "dora.main"
     src: "src"
     caps: [.Env, .Fs, .Scheduler, .Stdio]
@@ -14,6 +14,6 @@ Package {
         Dep { name: "jsonrpc", source: .Blood }
     ]
     grants: [
-        Grant { via: ["git", "diff"], allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
+        Grant { via: ["git", "diff"], source: .Blood, allow_ffi: true, allow_callbacks: ["blood_diff_abi_version", "blood_diff_lines", "blood_diff_patch", "blood_diff_unified", "blood_differ_free", "blood_differ_lines", "blood_differ_new", "blood_differ_unified", "blood_edit_find", "blood_edit_replace"] }
     ]
 }
