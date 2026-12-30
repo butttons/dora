@@ -470,7 +470,7 @@ test "ref_is_exact matches dotted python blood and ts qualifiers" {
     let py_mod = extract_file("pkg/mod.py", "def py_foo():\n    return 1\n", 0)
     let py_use = extract_file("main.py", "import pkg.mod\n\ndef run():\n    return pkg.mod.py_foo() + mod.py_foo()\n", 1)
     let bl_def = extract_file("app/resp.blood", "namespace demo.app\npub struct HttpResponse { pub status: u64 }\npub fn app_neg() -> u64 { 1 }\n", 2)
-    let bl_use = extract_file("client/main.blood", "namespace demo.client\npub fn handle(r: demo.app.HttpResponse) -> u64 { app.app_neg() + r.status }\n", 3)
+    let bl_use = extract_file("client/main.blood", "namespace demo.client\npub fn handle(r: demo.app.HttpResponse) -> u64 { app.app_neg() + demo.app_neg() + r.status }\n", 3)
     let ts_def = extract_file("utils.ts", "export function ts_bar() { return 1 }\nexport function ts_neg() { return 2 }\n", 4)
     let ts_use = extract_file("index.ts", "import * as utils from \"./utils.ts\"\nexport const v = utils.ts_bar() + ts.ts_neg()\n", 5)
     provide { std.sys.Host } {
@@ -487,7 +487,7 @@ test "ref_is_exact matches dotted python blood and ts qualifiers" {
         let bl_refs = find_refs(g, "HttpResponse")
         assert(bl_refs.len() == 1 && bl_refs[0].is_exact)
         let bl_neg = find_refs(g, "app_neg")
-        assert(bl_neg.len() == 1 && !bl_neg[0].is_exact)
+        assert(bl_neg.len() == 2 && bl_neg[0].qualifier == "app" && bl_neg[1].qualifier == "demo" && !bl_neg[0].is_exact && !bl_neg[1].is_exact)
         let ts_refs = find_refs(g, "ts_bar")
         assert(ts_refs.len() == 1 && ts_refs[0].is_exact)
         let ts_neg = find_refs(g, "ts_neg")
@@ -550,7 +550,9 @@ typedef long double (ld);
 typedef int (*intptr);
 typedef int (*arr)[10];
 typedef void (*cb)(int);
-typedef int fn_proto(int a);
+typedef int const fn_proto(size_t);
+typedef Foo const fn_proto2(Bar);
+typedef void fn_proto3(size_t);
 API int foo(void);
 int use_x(int a[SIZE]);
 static int g_buf[MAX_LEN];
@@ -561,7 +563,8 @@ typedef struct { char data[MAX_LEN]; } Holder;
     let facts = extract_file("macros.h", src, 0)
     assert(has_def(facts.defs, "my_int", .TypeAlias) && has_def(facts.defs, "u64", .TypeAlias) && has_def(facts.defs, "ld", .TypeAlias))
     assert(has_def(facts.defs, "intptr", .TypeAlias) && has_def(facts.defs, "arr", .TypeAlias) && has_def(facts.defs, "cb", .TypeAlias))
-    assert(has_def(facts.defs, "fn_proto", .TypeAlias) && has_def(facts.defs, "Holder", .Struct))
+    assert(has_def(facts.defs, "fn_proto", .TypeAlias) && has_def(facts.defs, "fn_proto2", .TypeAlias) && has_def(facts.defs, "fn_proto3", .TypeAlias) && has_def(facts.defs, "Holder", .Struct))
+    assert(find_def(facts.defs, "size_t").is_none() && find_def(facts.defs, "Bar").is_none())
     assert(!has_def(facts.defs, "int", .TypeAlias) && !has_def(facts.defs, "void", .TypeAlias) && !has_def(facts.defs, "long", .TypeAlias) && !has_def(facts.defs, "double", .TypeAlias))
     assert(has_def(facts.defs, "foo", .Function) && has_def(facts.defs, "use_x", .Function))
     let x_refs: u64 = 0

@@ -392,13 +392,19 @@ priv fn ref_is_exact(
             continue
         }
         let spec_last = last_spec_segment(e.specifier)
-        let spec_dot = last_dot_segment(spec_last)
-        let spec_stem = strip_ext_stem(spec_last)
-        if ((!e.specifier.is_empty() && e.specifier == rf.qualifier) ||
-            (!spec_last.is_empty() && spec_last == rf.qualifier) ||
-            (!spec_stem.is_empty() && spec_stem == rf.qualifier) ||
-            (!e.specifier.contains("/") && !e.specifier.contains(":") && !spec_dot.is_empty() && !is_known_file_ext(spec_dot) && spec_dot == rf.qualifier)) {
-            return true
+        if (e.specifier.contains(":")) {
+            if (!spec_last.is_empty() && spec_last == rf.qualifier) {
+                return true
+            }
+        } else {
+            let spec_dot = last_dot_segment(spec_last)
+            let spec_stem = strip_ext_stem(spec_last)
+            if ((!e.specifier.is_empty() && e.specifier == rf.qualifier) ||
+                (!spec_last.is_empty() && spec_last == rf.qualifier) ||
+                (!spec_stem.is_empty() && spec_stem == rf.qualifier) ||
+                (!e.specifier.contains("/") && !spec_dot.is_empty() && !is_known_file_ext(spec_dot) && spec_dot == rf.qualifier)) {
+                return true
+            }
         }
         for nm in e.names {
             if (nm == rf.qualifier) {

@@ -609,3 +609,36 @@ test "v32 round3 single-letter uppercase refs and multiline generic type aliases
     let pos_type = extract_file("r3_pos_t.ts", "import type { A } from './a';\nconst x: A = null as any;\n", 0)
     assert(v32ta_has_ref(pos_type.refs, "A"))
 }
+
+test "v32 round4 ts generic calls, arrow lt scope, abstract semi tparams, infer params" {
+    // 1. Generic calls/constructors and `new A` emit refs for A
+    let call_gen = extract_file("r4_call_gen.ts", "A<B>();\n", 0)
+    assert(v32ta_has_ref(call_gen.refs, "A"))
+    let new_gen = extract_file("r4_new_gen.ts", "const x = new A<B>();\n", 0)
+    assert(v32ta_has_ref(new_gen.refs, "A"))
+    let new_bare = extract_file("r4_new_bare.ts", "const x = new A;\n", 0)
+    assert(v32ta_has_ref(new_bare.refs, "A"))
+
+    // 2. Unmatched `<` in an expression-bodied generic arrow must not extend the T scope past `;`
+    let arrow_lt = extract_file("r4_arrow_lt.ts", "const f = <T>(x: T) => x < 1;\nconst y: T = z;\n", 0)
+    let t_ref_lines: Vec<u64> = []
+    for r in arrow_lt.refs {
+        if (r.name == "T") {
+            t_ref_lines.push(r.line)
+        }
+    }
+    assert(t_ref_lines.len() == 1)
+    assert(t_ref_lines[0] == 2)
+
+    // 3. Generic abstract/interface methods ending in `;` keep T in scope
+    let abs_semi = extract_file("r4_abs_semi.ts", "abstract class Base { abstract run<T>(x: T); }\ninterface I { run<T>(x: T); }\n", 0)
+    assert(!v32ta_has_ref(abs_semi.refs, "T"))
+
+    // 4. `infer U` in generic method and arrow return types is a tparam, not a ref
+    let infer_method = extract_file("r4_infer_method.ts", "class M {\n  map<T>(x: T): T extends infer U ? never : U {\n    return x as any;\n  }\n}\n", 0)
+    assert(!v32ta_has_ref(infer_method.refs, "T"))
+    assert(!v32ta_has_ref(infer_method.refs, "U"))
+    let infer_arrow = extract_file("r4_infer_arrow.ts", "const mapArrow = <T>(x: T): T extends infer U ? never : U => x as any;\n", 0)
+    assert(!v32ta_has_ref(infer_arrow.refs, "T"))
+    assert(!v32ta_has_ref(infer_arrow.refs, "U"))
+}

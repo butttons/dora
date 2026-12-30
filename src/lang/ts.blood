@@ -368,6 +368,7 @@ priv fn ts_decl_end_idx(toks: [Token], match_tab: [u64], start_idx: u64, body_br
     let paren_d: u64 = 0
     let bracket_d: u64 = 0
     let angle_d: u64 = 0
+    let seen_fat_arrow = false
     let last_idx = j
     while (j < n) {
         let tk = toks[j].kind
@@ -383,12 +384,13 @@ priv fn ts_decl_end_idx(toks: [Token], match_tab: [u64], start_idx: u64, body_br
         else if (tk == .RBracket) {
             if (bracket_d == 0) { break }
             bracket_d -= 1
-        } else if (tk == .LAngle) { angle_d += 1 }
+        } else if (tk == .LAngle && !seen_fat_arrow) { angle_d += 1 }
         else if (tk == .RAngle) {
             if (angle_d > 0) { angle_d -= 1 }
-        } else if (tk == .Semi && brace_d == 0 && paren_d == 0 && bracket_d == 0 && angle_d == 0) {
+        } else if (tk == .Semi && brace_d == 0 && paren_d == 0 && bracket_d == 0) {
             return j
         }
+        if (tk == .FatArrow) { seen_fat_arrow = true }
         last_idx = j
         if (brace_d == 0 && paren_d == 0 && bracket_d == 0 && angle_d == 0 && j + 1 < n) {
             let nk = toks[j + 1].kind
@@ -721,6 +723,9 @@ priv fn ts_is_generic_fn_or_method_tparams(src: str, toks: [Token], match_tab: [
         return .None
     }
     let ak = toks[after_p].kind
+    if (ak == .Semi) {
+        return .Some(after_p)
+    }
     if (ak == .FatArrow && ang_idx > 0) {
         let pk = toks[ang_idx - 1].kind
         let is_start = pk == .Eq || pk == .Colon || pk == .LParen ||
@@ -822,7 +827,8 @@ priv fn ts_should_skip_ref(src: str, toks: [Token], i: u64, tparam_mask: u64) ->
         let is_tparam = (tparam_mask & bit) != 0
         if (i + 1 < n) {
             let nk = toks[i + 1].kind
-            if (nk == .Dot || nk == .LParen || nk == .QuestionDot || ts_is_template_str(src, toks[i + 1])) {
+            if (nk == .Dot || nk == .LParen || nk == .QuestionDot || ts_is_template_str(src, toks[i + 1]) ||
+                (nk == .LAngle && !is_tparam)) {
                 return false
             }
             if (i > 0 && toks[i - 1].kind == .LAngle && nk == .Slash) {
@@ -837,7 +843,8 @@ priv fn ts_should_skip_ref(src: str, toks: [Token], i: u64, tparam_mask: u64) ->
             if (pk == .LAngle || pk == .Colon || pk == .Pipe || pk == .Amp) {
                 return false
             }
-            if (pk == .Ident && (tok_is(src, toks[i - 1], "extends") || tok_is(src, toks[i - 1], "implements"))) {
+            if (pk == .Ident && (tok_is(src, toks[i - 1], "extends") || tok_is(src, toks[i - 1], "implements") ||
+                tok_is(src, toks[i - 1], "new"))) {
                 return false
             }
         }
@@ -1356,9 +1363,10 @@ pub fn extract_ts(src: str, toks: [Token], lang: Lang) -> (Vec<SymbolDef>, Vec<I
                             let tp_idx = eq_idx + 1
                             if (tp_idx < n && tok_is(src, toks[tp_idx], "async")) { tp_idx += 1 }
                             if (tp_idx < n && toks[tp_idx].kind == .LAngle) {
-                                let tmask = ts_type_param_mask(src, toks, match_tab, tp_idx)
+                                let tend = if (is_block && body_e < n) { body_e } else if (body_s < n) { ts_expr_end_idx(toks, body_s) } else { tp_idx }
+                                let tmask = ts_type_param_mask(src, toks, match_tab, tp_idx) |
+                                    ts_infer_param_mask(src, toks, tp_idx, tend)
                                 if (tmask != 0) {
-                                    let tend = if (is_block && body_e < n) { body_e } else if (body_s < n) { ts_expr_end_idx(toks, body_s) } else { tp_idx }
                                     tparam_scopes.push((tend, tmask))
                                 }
                             }
@@ -1432,9 +1440,10 @@ pub fn extract_ts(src: str, toks: [Token], lang: Lang) -> (Vec<SymbolDef>, Vec<I
                     let tp_idx = expr_start
                     if (tp_idx < n && tok_is(src, toks[tp_idx], "async")) { tp_idx += 1 }
                     if (tp_idx < n && toks[tp_idx].kind == .LAngle) {
-                        let tmask = ts_type_param_mask(src, toks, match_tab, tp_idx)
+                        let tend = if (is_block && body_e < n) { body_e } else if (body_s < n) { ts_expr_end_idx(toks, body_s) } else { tp_idx }
+                        let tmask = ts_type_param_mask(src, toks, match_tab, tp_idx) |
+                            ts_infer_param_mask(src, toks, tp_idx, tend)
                         if (tmask != 0) {
-                            let tend = if (is_block && body_e < n) { body_e } else if (body_s < n) { ts_expr_end_idx(toks, body_s) } else { tp_idx }
                             tparam_scopes.push((tend, tmask))
                         }
                     }
@@ -1756,9 +1765,10 @@ pub fn extract_ts(src: str, toks: [Token], lang: Lang) -> (Vec<SymbolDef>, Vec<I
                         let tp_idx = eq_idx + 1
                         if (tp_idx < n && tok_is(src, toks[tp_idx], "async")) { tp_idx += 1 }
                         if (tp_idx < n && toks[tp_idx].kind == .LAngle) {
-                            let tmask = ts_type_param_mask(src, toks, match_tab, tp_idx)
+                            let tend = if (is_block && body_e < n) { body_e } else if (body_s < n) { ts_expr_end_idx(toks, body_s) } else { tp_idx }
+                            let tmask = ts_type_param_mask(src, toks, match_tab, tp_idx) |
+                                ts_infer_param_mask(src, toks, tp_idx, tend)
                             if (tmask != 0) {
-                                let tend = if (is_block && body_e < n) { body_e } else if (body_s < n) { ts_expr_end_idx(toks, body_s) } else { tp_idx }
                                 tparam_scopes.push((tend, tmask))
                             }
                         }
@@ -1895,7 +1905,8 @@ pub fn extract_ts(src: str, toks: [Token], lang: Lang) -> (Vec<SymbolDef>, Vec<I
 
         if (t.kind == .LAngle) {
             if (ts_is_generic_fn_or_method_tparams(src, toks, match_tab, i) is .Some(tend)) {
-                let tmask = ts_type_param_mask(src, toks, match_tab, i)
+                let tmask = ts_type_param_mask(src, toks, match_tab, i) |
+                    ts_infer_param_mask(src, toks, i, tend)
                 if (tmask != 0) {
                     tparam_scopes.push((tend, tmask))
                 }

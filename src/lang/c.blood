@@ -194,7 +194,6 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
             let is_struct = false
             let is_enum = false
             let saw_paren_decl = false
-            let after_brace = false
             let base_macro_idxs: Vec<u64> = []
             let k = i + 1
             let last_ident = ""
@@ -208,7 +207,6 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
                 if (tk.kind == .LBrace) {
                     let close_b = match_delim(toks, k, .LBrace, .RBrace) ?? k
                     c_scan_macro_refs(src, toks, k + 1, close_b, is_enum, "", mut refs)
-                    after_brace = true
                     k = close_b + 1
                     continue
                 }
@@ -222,16 +220,19 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
                     let close_p = match_delim(toks, k, .LParen, .RParen) ?? k
                     let extracted_decl = false
                     if (!saw_paren_decl) {
-                        let starts_with_star = k + 1 < close_p && toks[k + 1].kind == .Star
+                        let starts_with_star_or_paren = k + 1 < close_p &&
+                            (toks[k + 1].kind == .Star || toks[k + 1].kind == .LParen)
                         let after_k = close_p + 1
-                        let followed_by_call_or_arr = after_k < n && (toks[after_k].kind == .LParen || toks[after_k].kind == .LBracket)
-                        let prev_is_type_or_ptr = k > i + 1 && (toks[k - 1].kind == .Star || c_is_builtin_type_kw(src, toks[k - 1]))
-                        let prev_is_tag = k > i + 2 && c_is_type_decl_kw(src, toks[k - 2])
+                        let prev_is_type_or_ptr = k > i + 1 &&
+                            (toks[k - 1].kind == .Star || toks[k - 1].kind == .RBrace ||
+                             c_is_builtin_type_kw(src, toks[k - 1]) || tok_is(src, toks[k - 1], "void"))
+                        let prev_is_tag = k > i + 2 && c_is_type_decl_kw(src, toks[k - 2]) &&
+                            toks[k - 1].kind == .Ident
                         let single_non_kw_ident = close_p == k + 2 && toks[k + 1].kind == .Ident &&
                             !c_is_control_kw(src, toks[k + 1]) && !c_is_builtin_type_kw(src, toks[k + 1])
-                        let single_after_base = single_non_kw_ident &&
-                            (k == i + 2 || (k > i + 2 && c_is_control_kw(src, toks[k - 2])))
-                        if (starts_with_star || followed_by_call_or_arr || prev_is_type_or_ptr || prev_is_tag || after_brace || single_after_base) {
+                        let single_after_base = single_non_kw_ident && k == i + 2 &&
+                            after_k < n && (toks[after_k].kind == .Semi || toks[after_k].kind == .LBracket)
+                        if (starts_with_star_or_paren || prev_is_type_or_ptr || prev_is_tag || single_after_base) {
                             let inner = c_extract_paren_ident(src, toks, k, close_p)
                             if (!inner.is_empty()) {
                                 last_ident = inner
