@@ -68,7 +68,18 @@ priv fn spec_matches_deleted_path(from_file: str, spec: str, deleted_path: str) 
         return false
     }
     let s_noext = strip_path_ext(s)
-    s == d || s == d_noext || s_noext == d_noext
+    if (s == d || s == d_noext || s_noext == d_noext) {
+        return true
+    }
+    if (!trimmed.starts_with("/")) {
+        let base_dir = dir_of(norm_path(from_file))
+        let rel_resolved = strip_leading_dot_slash(norm_path(join_norm(base_dir, trimmed)))
+        let rel_noext = strip_path_ext(rel_resolved)
+        if (rel_resolved == d || rel_resolved == d_noext || rel_noext == d_noext) {
+            return true
+        }
+    }
+    false
 }
 
 priv fn collect_deleted_importers(g: CodeGraph, deleted_path: str, mut out: Vec<u64>, mut seen_del: Set<u64>) {

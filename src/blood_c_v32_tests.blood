@@ -363,7 +363,7 @@ typedef int (*cmp_fn)(const void *, const void *);
     assert(!has_def(facts.defs, "void", .TypeAlias))
 }
 
-test "blood layer needs header keeps method scope and emits no header self refs" {
+test "blood layer needs header keeps method scope and emits header type refs" {
     let src = """
 namespace demo.srv
 pub service StoreListener default StoreListener.Silent {
@@ -379,18 +379,17 @@ pub layer Server.Live(cfg: Config) needs { Clock, Db } fails { IoError } {
     let .Some(serve_m) = find_def(facts.defs, "serve") else { assert(false); return }
     assert(serve_m.kind == .Method)
     assert(serve_m.enclosing == "Server.Live")
-
     let .Some(on_write_m) = find_def(facts.defs, "on_write") else { assert(false); return }
     assert(on_write_m.kind == .Method)
     assert(on_write_m.enclosing == "StoreListener")
-
-    // Header tokens must not emit bogus self-refs or header refs
+    // Header type/service refs emitted; self-refs skipped
+    assert(has_ref(facts.refs, "Config"))
+    assert(has_ref(facts.refs, "Clock"))
+    assert(has_ref(facts.refs, "Db"))
     assert(!has_ref(facts.refs, "Silent"))
     assert(!has_ref(facts.refs, "StoreListener"))
     assert(!has_ref(facts.refs, "Server"))
-    assert(!has_ref(facts.refs, "Config"))
-    assert(!has_ref(facts.refs, "Clock"))
-    assert(!has_ref(facts.refs, "Db"))
+    assert(!has_ref(facts.refs, "Live"))
 }
 
 test "blood full dotted qualifier chain resolves namespace edges" {
@@ -465,4 +464,116 @@ Package {
         assert(resolved.workspace_packages.len() == 1)
         assert(resolved.workspace_packages[0] == "alpha_svc")
     }
+}
+
+test "ref_is_exact matches dotted python blood and ts qualifiers" {
+    let py_mod = extract_file("pkg/mod.py", "def py_foo():\n    return 1\n", 0)
+    let py_use = extract_file("main.py", "import pkg.mod\n\ndef run():\n    return pkg.mod.py_foo()\n", 1)
+    let bl_def = extract_file("app/resp.blood", "namespace demo.app\npub struct HttpResponse { pub status: u64 }\n", 2)
+    let bl_use = extract_file("client/main.blood", "namespace demo.client\npub fn handle(r: demo.app.HttpResponse) -> u64 { r.status }\n", 3)
+    let ts_def = extract_file("utils.ts", "export function ts_bar() { return 1 }\n", 4)
+    let ts_use = extract_file("index.ts", "import * as utils from \"./utils.ts\"\nexport const v = utils.ts_bar()\n", 5)
+
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-exact-qual-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        let files: Vec<FileFacts> = [py_mod, py_use, bl_def, bl_use, ts_def, ts_use]
+        let resolved = resolve_project(root, files)
+        let scan = ScanSummary {
+            files: files, total_files: 6, cached: 0, reparsed: 6,
+            cache_path: "", cache_hit: false, manifest_sig: "", is_dirty: false,
+        }
+        let g = build_code_graph(root, move scan, move resolved)
+
+        let py_refs = find_refs(g, "py_foo")
+        assert(py_refs.len() == 1 && py_refs[0].is_exact)
+        let bl_refs = find_refs(g, "HttpResponse")
+        assert(bl_refs.len() == 1 && bl_refs[0].is_exact)
+        let ts_refs = find_refs(g, "ts_bar")
+        assert(ts_refs.len() == 1 && ts_refs[0].is_exact)
+    }
+}
+
+test "blood pkg sub ns relative import and multiline deps name order" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-blood-r2-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        ensure_write("$root/package.blood", """
+Package {
+    deps: [
+        Dep {
+            name: "dep_a"
+            source: .Blood
+        }
+    ]
+    name: "real_pkg"
+    version: "0.1.0"
+}
+""")?
+        let a_src = "namespace sub\npub struct CustomType { pub v: u64 }\n"
+        let b_src = "use ./a\npub fn use_ct(x: real_pkg.sub.CustomType) -> u64 { x.v }\n"
+        ensure_write("$root/src/a.blood", a_src)?
+        ensure_write("$root/src/b.blood", b_src)?
+        let resolved = resolve_project(root, [
+            extract_file("src/a.blood", a_src, 0),
+            extract_file("src/b.blood", b_src, 1),
+        ])
+        assert(resolved.workspace_packages.len() == 1)
+        assert(resolved.workspace_packages[0] == "real_pkg")
+        assert(resolved.unresolved_internal.len() == 0)
+        let found_rel = false
+        let found_pkg_sub = false
+        for e in resolved.edges {
+            if (e.from_idx == 1 && e.to_idx == 0 && e.specifier == "./a") { found_rel = true }
+            if (e.from_idx == 1 && e.to_idx == 0 && e.specifier == "qual:real_pkg.sub") {
+                for nm in e.names {
+                    if (nm == "CustomType") { found_pkg_sub = true }
+                }
+            }
+        }
+        assert(found_rel)
+        assert(found_pkg_sub)
+    }
+}
+
+test "c parenthesized typedefs and macro refs at top level and struct enum" {
+    let src = """
+#define X 8
+#define MAX_LEN 64
+typedef int (my_int);
+typedef int (*intptr);
+typedef int (*arr)[10];
+typedef void (*cb)(int);
+static int g_buf[MAX_LEN];
+struct S { int a[X]; char b[MAX_LEN]; };
+enum E { K_ONE = 1, K_TWO = X };
+typedef struct { char data[MAX_LEN]; } Holder;
+"""
+    let facts = extract_file("macros.h", src, 0)
+    assert(has_def(facts.defs, "my_int", .TypeAlias))
+    assert(has_def(facts.defs, "intptr", .TypeAlias))
+    assert(has_def(facts.defs, "arr", .TypeAlias))
+    assert(has_def(facts.defs, "cb", .TypeAlias))
+    assert(!has_def(facts.defs, "int", .TypeAlias))
+    assert(!has_def(facts.defs, "void", .TypeAlias))
+    assert(has_def(facts.defs, "Holder", .Struct))
+
+    let x_refs: u64 = 0
+    let ml_refs: u64 = 0
+    for rf in facts.refs {
+        if (rf.name == "X") { x_refs += 1 }
+        if (rf.name == "MAX_LEN") { ml_refs += 1 }
+    }
+    assert(x_refs >= 2)
+    assert(ml_refs >= 3)
+    assert(!has_ref(facts.refs, "K_ONE"))
+    assert(!has_ref(facts.refs, "K_TWO"))
+}
+
+test "impact matches bare relative specs for deleted markdown and sql files" {
+    assert(spec_matches_deleted_path("docs/index.md", "guide/missing.md", "docs/guide/missing.md"))
+    assert(spec_matches_deleted_path("sql/schema.sql", "sub/foo.sql", "sql/sub/foo.sql"))
+    assert(!spec_matches_deleted_path("docs/index.md", "/guide/missing.md", "docs/guide/missing.md"))
 }

@@ -195,6 +195,8 @@ package sample
 type Reader interface {
     io.Closer
     Read(p []byte) (int, error)
+    Do(args ...Item)
+    DoMulti(a, b ...pkg.Item)
 }
 
 type Service struct {
@@ -223,6 +225,9 @@ const maxCount = computeMax()
     let has_new_svc = false
     let has_make_cfg = false
     let has_compute_max = false
+    let has_item = false
+    let has_pkg_item = false
+    let has_bogus_variadic_param = false
     for rf in facts.refs {
         if (rf.name == "Closer" && rf.qualifier == "io") { has_closer = true }
         if (rf.name == "Base") { has_base = true }
@@ -230,6 +235,11 @@ const maxCount = computeMax()
         if (rf.name == "newService") { has_new_svc = true }
         if (rf.name == "MakeConfig" && rf.qualifier == "pkg") { has_make_cfg = true }
         if (rf.name == "computeMax") { has_compute_max = true }
+        if (rf.name == "Item" && rf.qualifier == "" && rf.enclosing == "Do") { has_item = true }
+        if (rf.name == "Item" && rf.qualifier == "pkg" && rf.enclosing == "DoMulti") { has_pkg_item = true }
+        if ((rf.name == "args" && rf.enclosing == "Do") || ((rf.name == "a" || rf.name == "b") && rf.enclosing == "DoMulti")) {
+            has_bogus_variadic_param = true
+        }
     }
     assert(has_closer)
     assert(has_base)
@@ -237,6 +247,9 @@ const maxCount = computeMax()
     assert(has_new_svc)
     assert(has_make_cfg)
     assert(has_compute_max)
+    assert(has_item)
+    assert(has_pkg_item)
+    assert(!has_bogus_variadic_param)
 }
 
 test "go v32 multi-file package resolve build tags and go.work replace" {
@@ -344,5 +357,28 @@ test "python v32 nested pyproject discovery and no parent init fallback" {
         assert(missing.status == .UnresolvedInternal)
         let ext = resolve_py_import(res, mod_p, "external_lib.sub")
         assert(ext.status == .External)
+    }
+}
+
+test "python v32 single-segment PEP 420 namespace package" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("dora-py-ns-v32")?
+        let root = tmp.path()
+        defer { tmp.close_quiet() }
+        let sub_p = join_norm(root, "src/myns/sub.py")
+        ensure_write(sub_p, "VALUE = 1\n")?
+
+        let map: Map<str, u64> = Map.new()
+        map.insert(sub_p.clone(), 0)
+        let res = build_py_resolver(root, map, [sub_p.clone()])
+
+        let missing = resolve_py_imports(res, sub_p, "myns", ["missing"])
+        assert(missing.len() == 1 && missing[0].status == .UnresolvedInternal)
+        let bare = resolve_py_import(res, sub_p, "myns")
+        assert(bare.status == .UnresolvedInternal)
+        let ok = resolve_py_imports(res, sub_p, "myns", ["sub"])
+        assert(ok.len() == 1 && ok[0].status == .Resolved && ok[0].target_idx == 0)
+        let ext = resolve_py_imports(res, sub_p, "external_pkg", ["missing"])
+        assert(ext.len() == 1 && ext[0].status == .External)
     }
 }

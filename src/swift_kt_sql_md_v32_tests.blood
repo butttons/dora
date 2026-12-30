@@ -342,6 +342,94 @@ $$$$;
     assert(defs[fi].end_line == 6)
 }
 
+test "sql v32 non-dollar-quoted trigger and top-level BEGIN track CASE END" {
+    let trig_src = """
+CREATE TRIGGER audit_case
+AFTER INSERT ON orders
+BEGIN
+    SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END;
+    INSERT INTO audit VALUES (1);
+END;
+"""
+    let (tdefs, _, trefs) = extract_sql(trig_src, lex(trig_src, .Sql))
+    let .Some(ti) = v32_find_def(tdefs, "audit_case") else { assert(false); return }
+    assert(tdefs[ti].start_line == 1)
+    assert(tdefs[ti].end_line == 6)
+    let has_audit_scoped = false
+    for rf in trefs {
+        if (rf.name == "audit" && rf.enclosing == "audit_case") {
+            has_audit_scoped = true
+        }
+    }
+    assert(has_audit_scoped)
+
+    let block_src = """
+WITH scoped_cte AS (SELECT 1)
+BEGIN
+    SELECT CASE WHEN x > 0 THEN 1 ELSE 0 END;
+    SELECT * FROM scoped_cte;
+END;
+SELECT * FROM scoped_cte;
+"""
+    let (_, _, brefs) = extract_sql(block_src, lex(block_src, .Sql))
+    let cte_ref_lines: Vec<u64> = []
+    for rf in brefs {
+        if (rf.name == "scoped_cte") {
+            cte_ref_lines.push(rf.line)
+        }
+    }
+    assert(cte_ref_lines.len() == 1 && cte_ref_lines[0] == 6)
+}
+
+test "sql v32 transaction BEGIN forms do not stick begin_depth" {
+    let src = """
+WITH tx_cte AS (SELECT 1)
+BEGIN IMMEDIATE;
+SELECT * FROM tx_cte;
+SELECT * FROM users;
+WITH tx_cte2 AS (SELECT 1)
+BEGIN DEFERRED;
+SELECT * FROM tx_cte2;
+SELECT * FROM orders;
+WITH tx_cte3 AS (SELECT 1)
+BEGIN NOT DEFERRABLE;
+SELECT * FROM tx_cte3;
+"""
+    let (_, _, refs) = extract_sql(src, lex(src, .Sql))
+    assert(v32_has_ref(refs, "tx_cte"))
+    assert(v32_has_ref(refs, "users"))
+    assert(v32_has_ref(refs, "tx_cte2"))
+    assert(v32_has_ref(refs, "orders"))
+    assert(v32_has_ref(refs, "tx_cte3"))
+}
+
+test "sql v32 dollar-quoted BEGIN and CASE literals do not pollute depth" {
+    let src = """
+WITH c1 AS (SELECT 1)
+SELECT $$$$ BEGIN $$$$;
+SELECT $$$$ CASE $$$$;
+SELECT $$$$BEGIN$$$$;
+SELECT $$$$CASE$$$$;
+SELECT * FROM c1;
+SELECT * FROM users;
+CREATE TRIGGER t_after_lit
+AFTER INSERT ON orders
+BEGIN
+    SELECT * FROM items;
+    INSERT INTO audit VALUES (1);
+END;
+WITH c2 AS (SELECT 1)
+SELECT * FROM items;
+SELECT * FROM c2;
+"""
+    let (defs, _, refs) = extract_sql(src, lex(src, .Sql))
+    assert(v32_has_ref(refs, "c1"))
+    assert(v32_has_ref(refs, "users"))
+    let .Some(ti) = v32_find_def(defs, "t_after_lit") else { assert(false); return }
+    assert(defs[ti].end_line == 13)
+    assert(v32_has_ref(refs, "c2"))
+}
+
 test "sql v32 ignores nested block comments and commented includes" {
     let src = """
 /* outer /* inner */ CREATE TABLE fake (id int); */

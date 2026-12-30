@@ -278,6 +278,17 @@ priv fn last_spec_segment(spec: str) -> str {
     if (start >= n) { spec.clone() } else { spec[start..n].clone() }
 }
 
+priv fn last_dot_segment(spec: str) -> str {
+    let n = spec.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if (spec.byte(i) == 46) {
+            start = i + 1
+        }
+    }
+    if (start >= n) { spec.clone() } else { spec[start..n].clone() }
+}
+
 priv fn swift_target_prefix(path: str) -> str {
     let p = norm_path(path)
     let marker = "Sources/"
@@ -370,8 +381,13 @@ priv fn ref_is_exact(
         if (e.from_idx != file_idx || !def_files.contains(e.to_idx)) {
             continue
         }
-        let spec_stem = strip_ext_stem(last_spec_segment(e.specifier))
-        if (!spec_stem.is_empty() && spec_stem == rf.qualifier) {
+        let spec_last = last_spec_segment(e.specifier)
+        let spec_dot = last_dot_segment(spec_last)
+        let spec_stem = strip_ext_stem(spec_last)
+        if ((!e.specifier.is_empty() && e.specifier == rf.qualifier) ||
+            (!spec_last.is_empty() && spec_last == rf.qualifier) ||
+            (!spec_stem.is_empty() && spec_stem == rf.qualifier) ||
+            (!e.specifier.contains("/") && !spec_dot.is_empty() && spec_dot == rf.qualifier)) {
             return true
         }
         for nm in e.names {

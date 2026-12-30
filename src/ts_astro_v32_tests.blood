@@ -471,3 +471,91 @@ const realRef = 1;
         assert(base_count >= 2)
     }
 }
+
+test "v32 round2 ts regressions" {
+    // 1. Conditional object return type starting with `{a:1} extends ...`
+    // 2. Ternary `:` after a real function body must not be treated as a return type
+    let ret_src = """
+export function condObj<T>(): { a: 1 } extends T ? { b: 2 } : { c: 3 } {
+  if (true) {
+    return { b: 2 } as any;
+  }
+  return { c: 3 } as any;
+}
+const maybeFn = cond ? function inner(): number {
+  return 1;
+} : null;
+"""
+    let rfacts = extract_file("r2_ret.ts", ret_src, 0)
+    let .Some(co) = v32ta_find_def(rfacts.defs, "condObj") else { assert(false); return }
+    assert(co.end_line == 6)
+    assert(co.complexity == 2)
+    let .Some(infn) = v32ta_find_def(rfacts.defs, "inner") else { assert(false); return }
+    assert(infn.end_line == 9)
+
+    // 3. Multiline typed expression-bodied arrows (local, exported, default)
+    let arrow_src = """
+const localArrow = (
+  x: number,
+):
+  | "a"
+  | "b" => x > 0 ? "a" : "b";
+
+export const exportArrow = (
+  y: number,
+):
+  | "c"
+  | "d" =>
+  y > 0 ? "c" : "d";
+
+export default (
+  z: number,
+):
+  | "e"
+  | "f" => z > 0 ? "e" : "f";
+"""
+    let afacts = extract_file("r2_arrow.ts", arrow_src, 0)
+    let .Some(la) = v32ta_find_def(afacts.defs, "localArrow") else { assert(false); return }
+    assert(la.kind == .ArrowFn)
+    assert(la.end_line == 5)
+    let .Some(ea) = v32ta_find_def(afacts.defs, "exportArrow") else { assert(false); return }
+    assert(ea.kind == .ArrowFn)
+    assert(ea.end_line == 12)
+    let .Some(da) = v32ta_find_def(afacts.defs, "default") else { assert(false); return }
+    assert(da.kind == .ArrowFn)
+    assert(da.end_line == 18)
+
+    // 4. Single-letter uppercase refs: member access, JSX, and type annotations
+    let ref_member = extract_file("r2_ref_m.ts", "import * as A from './a';\nA.foo();\n", 0)
+    assert(v32ta_has_ref(ref_member.refs, "A"))
+    let ref_jsx = extract_file("r2_ref_j.tsx", "import { A } from './a';\nexport const view = () => <A/>;\n", 0)
+    assert(v32ta_has_ref(ref_jsx.refs, "A"))
+    let ref_type = extract_file("r2_ref_t.ts", "import type { A } from './a';\nexport const x: A = null as any;\n", 0)
+    assert(v32ta_has_ref(ref_type.refs, "A"))
+    let ref_local_type = extract_file("r2_ref_lt.ts", "import type { A } from './a';\nconst x: A = null as any;\n", 0)
+    assert(v32ta_has_ref(ref_local_type.refs, "A"))
+    let ref_arrow_type = extract_file("r2_ref_at.ts", "import type { A } from './a';\nexport const fn: A = () => {};\n", 0)
+    assert(v32ta_has_ref(ref_arrow_type.refs, "A"))
+
+    // 5. Decorated class generator methods (`@dec\n*foo() {}` and `@dec()\n*bar() {}`)
+    let dec_src = """
+class DecoratedGen {
+  @dec
+  *foo() {
+    yield 1;
+  }
+  @dec()
+  *bar() {
+    yield 2;
+  }
+  @dec() *baz() {
+    yield 3;
+  }
+}
+"""
+    let dfacts = extract_file("r2_dec.ts", dec_src, 0)
+    assert(!v32ta_has_def(dfacts.defs, "dec", .Method))
+    assert(v32ta_has_def(dfacts.defs, "foo", .Method))
+    assert(v32ta_has_def(dfacts.defs, "bar", .Method))
+    assert(v32ta_has_def(dfacts.defs, "baz", .Method))
+}

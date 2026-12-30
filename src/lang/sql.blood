@@ -411,6 +411,24 @@ priv fn skip_sql_only_if_exists(src: str, toks: [Token], start_idx: u64) -> u64 
     p
 }
 
+priv fn is_sql_tx_begin(src: str, toks: [Token], idx: u64) -> bool {
+    let n = toks.len()
+    if (idx + 1 >= n) {
+        return true
+    }
+    let next = toks[idx + 1]
+    next.kind == .Semi ||
+    tok_is_ci(src, next, "TRANSACTION") ||
+    tok_is_ci(src, next, "WORK") ||
+    tok_is_ci(src, next, "ISOLATION") ||
+    tok_is_ci(src, next, "READ") ||
+    tok_is_ci(src, next, "IMMEDIATE") ||
+    tok_is_ci(src, next, "EXCLUSIVE") ||
+    tok_is_ci(src, next, "DEFERRED") ||
+    tok_is_ci(src, next, "DEFERRABLE") ||
+    tok_is_ci(src, next, "NOT")
+}
+
 pub fn extract_sql(src: str, raw_toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
     let defs: Vec<SymbolDef> = []
     let imports: Vec<ImportEntry> = []
@@ -437,33 +455,32 @@ pub fn extract_sql(src: str, raw_toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEn
     let from_fn_stack: Vec<bool> = []
     let begin_depth: u64 = 0
     let case_depth: u64 = 0
+    let skip_cursor: u64 = 0
 
     while (i < n) {
         let t = toks[i]
+        let in_skip = sql_pos_in_ranges(skip_ranges, t.start, mut skip_cursor)
 
-        // Track PL/pgSQL BEGIN/END block depth, excluding transaction BEGIN and IF/LOOP/CASE END
-        if (t.kind == .Ident && tok_is_ci(src, t, "BEGIN")) {
-            let is_tx = i + 1 >= n || toks[i + 1].kind == .Semi ||
-                tok_is_ci(src, toks[i + 1], "TRANSACTION") ||
-                tok_is_ci(src, toks[i + 1], "WORK") ||
-                tok_is_ci(src, toks[i + 1], "ISOLATION") ||
-                tok_is_ci(src, toks[i + 1], "READ")
-            if (!is_tx) {
-                begin_depth += 1
-            }
-        } else if (t.kind == .Ident && tok_is_ci(src, t, "CASE")) {
-            case_depth += 1
-        } else if (t.kind == .Ident && tok_is_ci(src, t, "END")) {
-            if (i + 1 < n && (tok_is_ci(src, toks[i + 1], "IF") || tok_is_ci(src, toks[i + 1], "LOOP"))) {
-                // END IF / END LOOP do not close a BEGIN block
-            } else if (i + 1 < n && tok_is_ci(src, toks[i + 1], "CASE")) {
-                if (case_depth > 0) {
-                    case_depth -= 1
+        // Track PL/pgSQL BEGIN/END block depth, excluding dollar-quoted literals, transaction BEGIN, and IF/LOOP/CASE END
+        if (!in_skip) {
+            if (t.kind == .Ident && tok_is_ci(src, t, "BEGIN")) {
+                if (!is_sql_tx_begin(src, toks, i)) {
+                    begin_depth += 1
                 }
-            } else if (case_depth > 0) {
-                case_depth -= 1
-            } else if (begin_depth > 0) {
-                begin_depth -= 1
+            } else if (t.kind == .Ident && tok_is_ci(src, t, "CASE")) {
+                case_depth += 1
+            } else if (t.kind == .Ident && tok_is_ci(src, t, "END")) {
+                if (i + 1 < n && (tok_is_ci(src, toks[i + 1], "IF") || tok_is_ci(src, toks[i + 1], "LOOP"))) {
+                    // END IF / END LOOP do not close a BEGIN block
+                } else if (i + 1 < n && tok_is_ci(src, toks[i + 1], "CASE")) {
+                    if (case_depth > 0) {
+                        case_depth -= 1
+                    }
+                } else if (case_depth > 0) {
+                    case_depth -= 1
+                } else if (begin_depth > 0) {
+                    begin_depth -= 1
+                }
             }
         }
 
@@ -480,7 +497,7 @@ pub fn extract_sql(src: str, raw_toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEn
         }
 
         if (t.kind == .Semi) {
-            if (begin_depth == 0) {
+            if (!in_skip && begin_depth == 0) {
                 pending_ddl_on = false
                 in_create_trigger = false
                 current_enclosing = ""
@@ -602,12 +619,13 @@ pub fn extract_sql(src: str, raw_toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEn
                         while (q < n) {
                             let qt = toks[q]
                             if (in_dq) {
-                                end_line = qt.line
                                 if (qt.start >= dq_end) {
                                     in_dq = false
+                                } else {
+                                    end_line = qt.line
+                                    q += 1
+                                    continue
                                 }
-                                q += 1
-                                continue
                             }
                             if (src.byte(qt.start) == 36) {
                                 if (sql_match_dollar_tag(src, qt.start, src.len()) is .Some(tag)) {
@@ -635,12 +653,7 @@ pub fn extract_sql(src: str, raw_toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEn
                                 }
                             }
                             if (qt.kind == .Ident && tok_is_ci(src, qt, "BEGIN")) {
-                                let is_tx = q + 1 >= n || toks[q + 1].kind == .Semi ||
-                                    tok_is_ci(src, toks[q + 1], "TRANSACTION") ||
-                                    tok_is_ci(src, toks[q + 1], "WORK") ||
-                                    tok_is_ci(src, toks[q + 1], "ISOLATION") ||
-                                    tok_is_ci(src, toks[q + 1], "READ")
-                                if (!is_tx) {
+                                if (!is_sql_tx_begin(src, toks, q)) {
                                     scan_begin += 1
                                 }
                             } else if (qt.kind == .Ident && tok_is_ci(src, qt, "CASE")) {

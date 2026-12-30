@@ -154,29 +154,56 @@ priv fn parse_blood_workspace_dirs(ws_path: str, norm_root: str) -> Vec<str> nee
     dirs
 }
 
+priv fn bl_update_depth(line: str, depth: u64) -> u64 {
+    let d = depth
+    let in_str = false
+    let esc = false
+    let i: u64 = 0
+    let n = line.len()
+    while (i < n) {
+        let b = line.byte(i)
+        if (in_str) {
+            if (esc) { esc = false }
+            else if (b == 92) { esc = true }
+            else if (b == 34) { in_str = false }
+        } else {
+            if (b == 47 && i + 1 < n && line.byte(i + 1) == 47) { break }
+            else if (b == 34) { in_str = true }
+            else if (b == 123 || b == 91) { d += 1 }
+            else if ((b == 125 || b == 93) && d > 0) { d -= 1 }
+        }
+        i += 1
+    }
+    d
+}
+
 priv fn parse_blood_package(pkg_path: str, dir: str) -> Option<BloodPackage> needs { std.sys.Fs } {
     let .Some(text) = bl_read_text_opt(pkg_path) else { return .None }
     let name = ""
     let src_rel = ""
     let has_src_field = false
     let entry = ""
+    let depth: u64 = 0
     for raw_line in text.lines() {
         let line = raw_line.trim()
         if (line.is_empty() || line.starts_with("//")) {
             continue
         }
-        if (bl_extract_field_str(line, "name") is .Some(v)) {
-            if (name.is_empty()) {
-                name = v
+        if (depth == 1) {
+            if (bl_extract_field_str(line, "name") is .Some(v)) {
+                if (name.is_empty()) {
+                    name = v
+                }
+            } else if (bl_extract_field_str(line, "src") is .Some(v)) {
+                if (!v.is_empty()) {
+                    src_rel = v
+                    has_src_field = true
+                }
+            } else if (bl_extract_field_str(line, "entry") is .Some(v)) {
+                entry = v
             }
-        } else if (bl_extract_field_str(line, "src") is .Some(v)) {
-            if (!v.is_empty()) {
-                src_rel = v
-                has_src_field = true
-            }
-        } else if (bl_extract_field_str(line, "entry") is .Some(v)) {
-            entry = v
         }
+        depth = bl_update_depth(line, depth)
     }
     if (name.is_empty()) {
         return .None
@@ -209,10 +236,33 @@ priv fn bl_normalize_spec(raw: str) -> str {
     if (s.ends_with(".*")) {
         s = s[0..s.len() - 2].clone()
     }
+    let rel_prefix = ""
+    while (s.starts_with("./") || s.starts_with("../")) {
+        if (s.starts_with("./")) {
+            if (rel_prefix.is_empty()) {
+                rel_prefix = "./"
+            }
+            s = s[2..s.len()].clone()
+        } else {
+            if (rel_prefix == "./") {
+                rel_prefix = "../"
+            } else {
+                rel_prefix.push("../")
+            }
+            s = s[3..s.len()].clone()
+        }
+    }
     s = s.replace("::", ".")
     s = s.replace("/", ".")
     while (s.ends_with(".")) {
         s = s[0..s.len() - 1].clone()
+    }
+    if (!rel_prefix.is_empty()) {
+        if (s.is_empty()) {
+            return ""
+        }
+        let tail = s.replace(".", "/")
+        return "${rel_prefix}${tail}"
     }
     s
 }
@@ -317,11 +367,15 @@ pub fn build_blood_resolver(
     }
 }
 
-priv fn try_blood_file(file_by_path: Map<str, u64>, base: str, dotted: str) -> Option<u64> {
-    if (dotted.is_empty()) {
+priv fn try_blood_file(file_by_path: Map<str, u64>, base: str, spec: str) -> Option<u64> {
+    if (spec.is_empty()) {
         return .None
     }
-    let rel = dotted.replace(".", "/")
+    let rel = if (spec.starts_with("./") || spec.starts_with("../")) {
+        spec.clone()
+    } else {
+        spec.replace(".", "/")
+    }
     let direct = join_norm(base, "$rel.blood")
     if (file_by_path.lookup(direct) is .Some(idx)) {
         return .Some(idx)
@@ -359,6 +413,13 @@ pub fn resolve_blood_import(res: BloodResolver, from_file: str, raw_spec: str) -
     if (spec.is_empty() || spec == "std" || spec.starts_with("std.")) {
         return ResolveOutcome { status: .External, target_idx: 0 }
     }
+    let from_dir = dir_of(norm_path(from_file))
+    if (spec.starts_with("./") || spec.starts_with("../")) {
+        if (try_blood_file(res.file_by_path, from_dir, spec) is .Some(idx)) {
+            return ResolveOutcome { status: .Resolved, target_idx: idx }
+        }
+        return ResolveOutcome { status: .UnresolvedInternal, target_idx: 0 }
+    }
     for pkg in res.packages {
         let pkg_prefix = "${pkg.name}."
         if (spec == pkg.name) {
@@ -378,7 +439,6 @@ pub fn resolve_blood_import(res: BloodResolver, from_file: str, raw_spec: str) -
             return ResolveOutcome { status: .Resolved, target_idx: idx }
         }
     }
-    let from_dir = dir_of(norm_path(from_file))
     if (try_blood_file(res.file_by_path, from_dir, spec) is .Some(idx)) {
         return ResolveOutcome { status: .Resolved, target_idx: idx }
     }
@@ -459,6 +519,9 @@ pub fn emit_blood_namespace_edges(
             }
             if (!pkg.is_empty() && pkg != ns) {
                 bl_register_qual_sym("${pkg}::${d.name}", fidx, mut qual_owner, mut qual_ambig)
+            }
+            if (!pkg.is_empty() && !ns.is_empty() && pkg != ns && !ns.starts_with("${pkg}.")) {
+                bl_register_qual_sym("${pkg}.${ns}::${d.name}", fidx, mut qual_owner, mut qual_ambig)
             }
         }
     }

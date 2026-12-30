@@ -42,7 +42,7 @@ priv fn c_is_func_prefix_kw(src: str, tok: Token) -> bool {
 }
 
 priv fn c_is_upper_macro(src: str, tok: Token) -> bool {
-    if (tok.kind != .Ident || tok.end <= tok.start + 1) {
+    if (tok.kind != .Ident || tok.end <= tok.start) {
         return false
     }
     let has_upper = false
@@ -55,6 +55,52 @@ priv fn c_is_upper_macro(src: str, tok: Token) -> bool {
         }
     }
     has_upper
+}
+
+priv fn c_scan_macro_refs(
+    src: str,
+    toks: [Token],
+    start_idx: u64,
+    end_idx: u64,
+    is_enum: bool,
+    mut refs: Vec<RefSite>,
+) {
+    let i = start_idx
+    while (i < end_idx && i < toks.len()) {
+        let tk = toks[i]
+        if (tk.kind == .Ident && !c_is_control_kw(src, tk) && c_is_upper_macro(src, tk)) {
+            let skip_enum_decl = is_enum &&
+                (i == start_idx || toks[i - 1].kind == .LBrace || toks[i - 1].kind == .Comma) &&
+                (i + 1 >= end_idx || toks[i + 1].kind == .Eq || toks[i + 1].kind == .Comma || toks[i + 1].kind == .RBrace)
+            if (!skip_enum_decl) {
+                refs.push(RefSite { name: tok_text(src, tk), qualifier: "", line: tk.line, enclosing: "" })
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn c_extract_paren_ident(src: str, toks: [Token], open_p: u64, close_p: u64) -> str {
+    let p = open_p + 1
+    let inner = ""
+    while (p < close_p) {
+        if (toks[p].kind == .LParen) {
+            let ic = match_delim(toks, p, .LParen, .RParen) ?? p
+            if (inner.is_empty()) {
+                let nested = c_extract_paren_ident(src, toks, p, ic)
+                if (!nested.is_empty()) {
+                    inner = nested
+                }
+            }
+            p = ic + 1
+            continue
+        }
+        if (toks[p].kind == .Ident && !c_is_control_kw(src, toks[p])) {
+            inner = tok_text(src, toks[p])
+        }
+        p += 1
+    }
+    inner
 }
 
 pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, Vec<RefSite>) {
@@ -127,13 +173,15 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
             continue
         }
 
-        // Top-level typedef: `typedef struct { ... } Name;`, `typedef int my_int;`, or `typedef void (*cb)(int);`
+        // Top-level typedef: `typedef struct { ... } Name;`, `typedef int (my_int);`, `typedef int (*arr)[10];`, `typedef void (*cb)(int);`
         if (brace_depth == 0 && t.kind == .Ident && tok_is(src, t, "typedef")) {
             let start_line = t.line
             let start_pos = t.start
             let is_struct = false
             let is_enum = false
-            let saw_fn_ptr = false
+            let saw_paren_decl = false
+            let after_brace = false
+            let ident_count: u64 = 0
             let k = i + 1
             let last_ident = ""
             while (k < n && toks[k].kind != .Semi) {
@@ -144,26 +192,40 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
                     is_enum = true
                 }
                 if (tk.kind == .LBrace) {
-                    k = (match_delim(toks, k, .LBrace, .RBrace) ?? k) + 1
+                    let close_b = match_delim(toks, k, .LBrace, .RBrace) ?? k
+                    c_scan_macro_refs(src, toks, k + 1, close_b, is_enum, mut refs)
+                    after_brace = true
+                    k = close_b + 1
+                    continue
+                }
+                if (tk.kind == .LBracket) {
+                    let close_br = match_delim(toks, k, .LBracket, .RBracket) ?? k
+                    c_scan_macro_refs(src, toks, k + 1, close_br, false, mut refs)
+                    k = close_br + 1
                     continue
                 }
                 if (tk.kind == .LParen) {
                     let close_p = match_delim(toks, k, .LParen, .RParen) ?? k
-                    if (!saw_fn_ptr && close_p + 1 < n && toks[close_p + 1].kind == .LParen) {
-                        let p = k + 1
-                        while (p < close_p) {
-                            if (toks[p].kind == .Ident && !c_is_control_kw(src, toks[p])) {
-                                last_ident = tok_text(src, toks[p])
+                    if (!saw_paren_decl) {
+                        let starts_with_star = k + 1 < close_p && toks[k + 1].kind == .Star
+                        let after_k = close_p + 1
+                        let followed_by_call_or_arr = after_k < n && (toks[after_k].kind == .LParen || toks[after_k].kind == .LBracket)
+                        if (starts_with_star || followed_by_call_or_arr || ident_count <= 1 || after_brace) {
+                            let inner = c_extract_paren_ident(src, toks, k, close_p)
+                            if (!inner.is_empty()) {
+                                last_ident = inner
+                                saw_paren_decl = true
                             }
-                            p += 1
                         }
-                        saw_fn_ptr = true
                     }
                     k = close_p + 1
                     continue
                 }
                 if (tk.kind == .Ident) {
                     last_ident = tok_text(src, tk)
+                    if (!c_is_control_kw(src, tk)) {
+                        ident_count += 1
+                    }
                 }
                 k += 1
             }
@@ -205,6 +267,7 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
                 complexity: 1,
                 param_count: 0,
             })
+            c_scan_macro_refs(src, toks, i + 3, close, kind == .Enum, mut refs)
             i = close + 1
             continue
         }
@@ -263,15 +326,25 @@ pub fn extract_c(src: str, toks: [Token]) -> (Vec<SymbolDef>, Vec<ImportEntry>, 
             }
         }
 
-        // Call refs and uppercase macro/constant refs inside function bodies
-        if (brace_depth > 0 && t.kind == .Ident && !c_is_control_kw(src, t)) {
-            if ((i + 1 < n && toks[i + 1].kind == .LParen) || c_is_upper_macro(src, t)) {
+        // Call refs inside function bodies, and uppercase macro/constant refs anywhere
+        if (t.kind == .Ident && !c_is_control_kw(src, t)) {
+            if (brace_depth > 0 && i + 1 < n && toks[i + 1].kind == .LParen) {
                 refs.push(RefSite {
                     name: tok_text(src, t),
                     qualifier: "",
                     line: t.line,
                     enclosing: cur_fn.clone(),
                 })
+            } else if (c_is_upper_macro(src, t)) {
+                let is_top_decl = brace_depth == 0 && i + 1 < n && toks[i + 1].kind == .Eq
+                if (!is_top_decl) {
+                    refs.push(RefSite {
+                        name: tok_text(src, t),
+                        qualifier: "",
+                        line: t.line,
+                        enclosing: cur_fn.clone(),
+                    })
+                }
             }
         }
 

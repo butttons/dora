@@ -199,7 +199,7 @@ priv fn try_py_module(file_by_path: Map<str, u64>, base: str, dotted: str) -> Op
 
 priv fn py_has_local_package(file_by_path: Map<str, u64>, base: str, dotted: str) -> bool {
     let parts = dotted.split(".")
-    if (parts.len() <= 1) {
+    if (parts.is_empty() || parts[0].is_empty()) {
         return false
     }
     if (try_py_module_exact(file_by_path, base, parts[0]).is_some()) {

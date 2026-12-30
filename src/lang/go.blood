@@ -140,7 +140,10 @@ priv fn go_scan_param_list_type_refs(
         if (e - s >= 2 && toks[s].kind == .Ident && !go_is_builtin_type(tok_text(src, toks[s])) && !go_is_control_kw(src, toks[s])) {
             let next_k = toks[s + 1].kind
             if (next_k == .Dot) {
-                continue
+                let is_ellipsis = s + 3 < e && toks[s + 2].kind == .Dot && toks[s + 3].kind == .Dot
+                if (!is_ellipsis) {
+                    continue
+                }
             }
             if (next_k == .LBracket) {
                 if (match_delim(toks, s + 1, .LBracket, .RBracket) is .Some(cb)) {
